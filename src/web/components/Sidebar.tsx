@@ -1,0 +1,103 @@
+import {
+  Activity,
+  History,
+  LayoutGrid,
+  Moon,
+  Settings,
+  ShieldCheck,
+  Sun,
+} from "lucide-react";
+import { Badge } from "./Badge";
+
+export type NavTab = "overview" | "plugins" | "rules" | "settings" | "history";
+
+const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
+  { id: "overview", label: "总览与联调", icon: Activity },
+  { id: "plugins", label: "插件中心", icon: LayoutGrid },
+  { id: "rules", label: "过滤与隐私规则", icon: ShieldCheck },
+  { id: "settings", label: "飞书与 AI 配置", icon: Settings },
+  { id: "history", label: "事件历史", icon: History },
+];
+
+export function Sidebar({
+  activeTab,
+  onSelectTab,
+  platform,
+  version,
+  hostname,
+  sseConnected,
+  dark,
+  onToggleDark,
+}: {
+  activeTab: NavTab;
+  onSelectTab: (tab: NavTab) => void;
+  platform: string;
+  version: string;
+  hostname: string;
+  sseConnected: boolean;
+  dark: boolean;
+  onToggleDark: () => void;
+}) {
+  const platLabel =
+    platform === "darwin" ? "macOS" : platform === "windows" ? "Windows" : platform || "...";
+
+  return (
+    <aside className="flex w-full shrink-0 flex-col border-b border-zinc-200 bg-white px-4 py-5 dark:border-zinc-800 dark:bg-zinc-900 lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:border-r lg:border-b-0">
+      <div className="flex items-center gap-3 px-2">
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-zinc-900 text-lg font-bold tracking-tight text-white dark:bg-zinc-100 dark:text-zinc-950">
+          N
+        </div>
+        <div>
+          <div className="text-base font-bold tracking-tight">Nudge</div>
+          <div className="text-xs text-zinc-500 dark:text-zinc-400">
+            个人消息中枢 v{version || "0.1.0"}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-4 flex flex-wrap gap-1.5 px-2">
+        <Badge tone="neutral">运行于 {platLabel}</Badge>
+        <Badge tone={sseConnected ? "live" : "standby"}>
+          ● {sseConnected ? "实时已连" : "重连中"}
+        </Badge>
+      </div>
+
+      <nav className="mt-5 flex flex-1 flex-row gap-1 overflow-x-auto lg:flex-col">
+        {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+          const active = activeTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => onSelectTab(id)}
+              className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
+                active
+                  ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
+                  : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              }`}
+            >
+              <Icon className="h-4 w-4 shrink-0" />
+              <span>{label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <div className="mt-4 hidden border-t border-zinc-200 pt-3 dark:border-zinc-800 lg:block">
+        <button
+          type="button"
+          onClick={onToggleDark}
+          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+        >
+          {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+          <span>{dark ? "切换浅色模式" : "切换深色模式"}</span>
+        </button>
+        {hostname && (
+          <div className="mt-2 truncate px-2.5 text-[11px] text-zinc-400 dark:text-zinc-500">
+            主机：{hostname}
+          </div>
+        )}
+      </div>
+    </aside>
+  );
+}

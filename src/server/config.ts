@@ -1,0 +1,174 @@
+import fs from "node:fs";
+import path from "node:path";
+import {
+  AppConfigSchema,
+  type AppConfig,
+  type SafeAppConfig,
+} from "../shared/schemas.js";
+import type { Storage } from "./storage.js";
+
+const CONFIG_KV_KEY = "app_config";
+const SECRET_KEEP_SENTINEL = "__KEEP_EXISTING__";
+
+export function loadDotenv(envPath: string): void {
+  if (!fs.existsSync(envPath)) return;
+  const content = fs.readFileSync(envPath, "utf-8");
+  for (const rawLine of content.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const eqIdx = line.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const key = line.slice(0, eqIdx).trim();
+    const val = line
+      .slice(eqIdx + 1)
+      .trim()
+      .replace(/^["']|["']$/g, "");
+    if (key && !(key in process.env)) {
+      process.env[key] = val;
+    }
+  }
+}
+
+export function resolveDataDir(explicit?: string): string {
+  if (explicit && explicit.trim()) {
+    return path.resolve(explicit.trim());
+  }
+  const envDir = process.env.NUDGE_DATA_DIR?.trim();
+  if (envDir) {
+    return path.resolve(envDir);
+  }
+  return path.resolve(process.cwd(), "data");
+}
+
+export function maskSecret(secret: string): string {
+  if (!secret) return "";
+  if (secret.length <= 8) return "••••";
+  return `${secret.slice(0, 3)}••••${secret.slice(-3)}`;
+}
+
+function configFromEnv(): AppConfig {
+  const base = AppConfigSchema.parse({});
+  const env = process.env;
+
+  if (env.NUDGE_HOST) base.server.host = env.NUDGE_HOST.trim();
+  if (env.NUDGE_PORT) {
+    const parsed = Number.parseInt(env.NUDGE_PORT, 10);
+    if (Number.isFinite(parsed) && parsed > 0 && parsed < 65536) {
+      base.server.port = parsed;
+    }
+  }
+
+  if (env.NUDGE_FEISHU_DOMAIN === "feishu" || env.NUDGE_FEISHU_DOMAIN === "lark") {
+    base.feishu.domain = env.NUDGE_FEISHU_DOMAIN;
+  }
+  if (env.NUDGE_FEISHU_APP_ID) base.feishu.appId = env.NUDGE_FEISHU_APP_ID.trim();
+  if (env.NUDGE_FEISHU_APP_SECRET) base.feishu.appSecret = env.NUDGE_FEISHU_APP_SECRET.trim();
+  if (env.NUDGE_FEISHU_RECEIVE_ID) base.feishu.receiveId = env.NUDGE_FEISHU_RECEIVE_ID.trim();
+  if (
+    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "open_id" ||
+    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "chat_id" ||
+    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "user_id" ||
+    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "email"
+  ) {
+    base.feishu.receiveIdType = env.NUDGE_FEISHU_RECEIVE_ID_TYPE;
+  }
+
+  if (env.NUDGE_AI_ENABLED) {
+    base.ai.enabled = ["1", "true", "yes", "on"].includes(
+      env.NUDGE_AI_ENABLED.trim().toLowerCase(),
+    );
+  }
+  if (env.NUDGE_AI_BASE_URL) base.ai.baseUrl = env.NUDGE_AI_BASE_URL.trim().replace(/\/+$/, "");
+  if (env.NUDGE_AI_API_KEY) base.ai.apiKey = env.NUDGE_AI_API_KEY.trim();
+  if (env.NUDGE_AI_MODEL) base.ai.model = env.NUDGE_AI_MODEL.trim();
+
+  return base;
+}
+
+export class ConfigManager {
+  private storage: Storage;
+  private current: AppConfig;
+
+  constructor(storage: Storage) {
+    this.storage = storage;
+    this.current = this.loadInitial();
+  }
+
+  private loadInitial(): AppConfig {
+    const envCfg = configFromEnv();
+    const saved = this.storage.getKv<Record<string, unknown>>(CONFIG_KV_KEY);
+    if (!saved || typeof saved !== "object") {
+      this.storage.setKv(CONFIG_KV_KEY, envCfg);
+      return envCfg;
+    }
+
+    const merged = AppConfigSchema.parse(saved);
+    if (!merged.feishu.appId && envCfg.feishu.appId) merged.feishu.appId = envCfg.feishu.appId;
+    if (!merged.feishu.appSecret && envCfg.feishu.appSecret) {
+      merged.feishu.appSecret = envCfg.feishu.appSecret;
+    }
+    if (!merged.feishu.receiveId && envCfg.feishu.receiveId) {
+      merged.feishu.receiveId = envCfg.feishu.receiveId;
+    }
+    if (!merged.ai.apiKey && envCfg.ai.apiKey) merged.ai.apiKey = envCfg.ai.apiKey;
+    return merged;
+  }
+
+  get config(): AppConfig {
+    return this.current;
+  }
+
+  save(next: AppConfig): AppConfig {
+    const validated = AppConfigSchema.parse(next);
+    this.current = validated;
+    this.storage.setKv(CONFIG_KV_KEY, validated);
+    return validated;
+  }
+
+  updateFromPatch(patch: Record<string, unknown>): AppConfig {
+    const draft = structuredClone(this.current) as Record<string, Record<string, unknown>>;
+
+    for (const [section, values] of Object.entries(patch)) {
+      if (!(section in draft) || !values || typeof values !== "object" || Array.isArray(values)) {
+        continue;
+      }
+      for (const [key, val] of Object.entries(values as Record<string, unknown>)) {
+        if (section === "feishu" && key === "appSecret") {
+          if (val === "" || val === null || val === undefined || val === SECRET_KEEP_SENTINEL) {
+            continue;
+          }
+        }
+        if (section === "ai" && key === "apiKey") {
+          if (val === "" || val === null || val === undefined || val === SECRET_KEEP_SENTINEL) {
+            continue;
+          }
+        }
+        draft[section][key] = val;
+      }
+    }
+
+    return this.save(AppConfigSchema.parse(draft));
+  }
+
+  toSafeConfig(): SafeAppConfig {
+    const clone = structuredClone(this.current);
+    const appSecret = clone.feishu.appSecret;
+    const apiKey = clone.ai.apiKey;
+
+    return {
+      ...clone,
+      feishu: {
+        ...clone.feishu,
+        appSecret: "",
+        hasAppSecret: Boolean(appSecret),
+        appSecretPreview: maskSecret(appSecret),
+      },
+      ai: {
+        ...clone.ai,
+        apiKey: "",
+        hasApiKey: Boolean(apiKey),
+        apiKeyPreview: maskSecret(apiKey),
+      },
+    };
+  }
+}

@@ -1,0 +1,18 @@
+# Dependencies & build output
+node_modules/
+dist/
+coverage/
+
+# Local runtime state & secrets (never commit)
+.env
+data/
+*.db
+*.db-wal
+*.db-shm
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

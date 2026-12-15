@@ -1,0 +1,121 @@
+import { useCallback, useEffect, useState } from "react";
+import { RefreshCw, Trash2 } from "lucide-react";
+import type { EventRecord } from "../../shared/schemas.js";
+import { api } from "../lib/api";
+import { EventRow } from "../components/EventRow";
+
+const STATUS_TABS = [
+  { id: "all", label: "全部" },
+  { id: "forwarded", label: "已转发" },
+  { id: "filtered", label: "已拦截" },
+  { id: "failed", label: "发送失败" },
+  { id: "dry_run", label: "仅演练" },
+];
+
+export function HistoryPage({
+  refreshSignal,
+  onCleared,
+  onToast,
+}: {
+  refreshSignal: number;
+  onCleared: () => Promise<void>;
+  onToast: (msg: string, tone?: "ok" | "err") => void;
+}) {
+  const [status, setStatus] = useState("all");
+  const [search, setSearch] = useState("");
+  const [items, setItems] = useState<EventRecord[]>([]);
+
+  const load = useCallback(async () => {
+    try {
+      const res = await api.listEvents({ limit: 150, status, search });
+      setItems(res.items);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    }
+  }, [status, search, onToast]);
+
+  useEffect(() => {
+    const timer = setTimeout(() => void load(), search ? 200 : 0);
+    return () => clearTimeout(timer);
+  }, [load, refreshSignal, search]);
+
+  async function handleClear() {
+    if (!window.confirm("确定清空所有事件历史记录吗？")) return;
+    try {
+      await api.clearEvents();
+      await Promise.all([load(), onCleared()]);
+      onToast("历史记录已清空", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    }
+  }
+
+  return (
+    <div className="space-y-5">
+      <div className="flex flex-wrap items-start justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">事件历史</h1>
+          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+            留痕每一条被捕获、过滤、转发或失败的消息，支持按状态和关键词检索。
+          </p>
+        </div>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+          >
+            <RefreshCw className="h-4 w-4" />
+            刷新
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleClear()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:bg-rose-950/40"
+          >
+            <Trash2 className="h-4 w-4" />
+            清空日志
+          </button>
+        </div>
+      </div>
+
+      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap gap-1.5">
+            {STATUS_TABS.map((t) => (
+              <button
+                key={t.id}
+                type="button"
+                onClick={() => setStatus(t.id)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  status === t.id
+                    ? "bg-blue-600 text-white"
+                    : "border border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                }`}
+              >
+                {t.label}
+              </button>
+            ))}
+          </div>
+          <input
+            type="search"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="搜索发送人、正文或决策原因..."
+            className="w-full max-w-xs rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+          />
+        </div>
+
+        <div className="mt-4 space-y-2.5">
+          {items.length === 0 ? (
+            <div className="py-12 text-center text-sm text-zinc-400">
+              当前筛选条件下暂无事件记录
+            </div>
+          ) : (
+            items.map((item) => <EventRow key={item.id} item={item} />)
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
