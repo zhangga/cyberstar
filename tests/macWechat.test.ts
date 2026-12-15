@@ -18,7 +18,7 @@ import { Storage } from "../src/server/storage.js";
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-test-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-test-"));
   tmpDirs.push(dir);
   return dir;
 }
@@ -113,7 +113,7 @@ describe("macOS Notification Center SQLite + bplist watcher", () => {
     const db = createSyntheticMacDb(ncPath);
     insertNotif(db, 1, { title: "历史联系人", body: "旧通知", iden: "hist-1" });
 
-    const storage = new Storage(path.join(dir, "nudge.db"));
+    const storage = new Storage(path.join(dir, "cyberstar.db"));
     const cfgMgr = new ConfigManager(storage);
     const feishu = new FeishuClient(() => cfgMgr.config.feishu);
     const ai = new AITriageClient(() => cfgMgr.config.ai);

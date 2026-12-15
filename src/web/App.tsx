@@ -22,11 +22,11 @@ export function App() {
   const [sseConnected, setSseConnected] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [dark, setDark] = useState(() => localStorage.getItem("nudge-theme") === "dark");
+  const [dark, setDark] = useState(() => localStorage.getItem("cyberstar-theme") === "dark");
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
-    localStorage.setItem("nudge-theme", dark ? "dark" : "light");
+    localStorage.setItem("cyberstar-theme", dark ? "dark" : "light");
   }, [dark]);
 
   const pushToast = useCallback((msg: string, tone?: "ok" | "err") => {

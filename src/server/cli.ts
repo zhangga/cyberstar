@@ -1,7 +1,7 @@
 import { exec } from "node:child_process";
 import { serve } from "@hono/node-server";
 import { diagnoseMacosDb } from "./plugins/macWechat.js";
-import { NUDGE_VERSION, NudgeRuntime } from "./runtime.js";
+import { CYBERSTAR_VERSION, CyberStarRuntime } from "./runtime.js";
 import { createApp } from "./web/app.js";
 
 function parseArgs(argv: string[]): {
@@ -45,13 +45,13 @@ function openUrlInBrowser(url: string): void {
 
 async function main(): Promise<void> {
   const opts = parseArgs(process.argv);
-  const rt = new NudgeRuntime({ dataDir: opts.dataDir });
+  const rt = new CyberStarRuntime({ dataDir: opts.dataDir });
 
   if (opts.command === "doctor") {
     try {
       const cfg = rt.configManager.config;
       const report = {
-        version: NUDGE_VERSION,
+        version: CYBERSTAR_VERSION,
         runtime: `Node ${process.version}`,
         dataDir: rt.dataDir,
         feishuConfigured: rt.feishu.isConfigured(),
@@ -91,7 +91,7 @@ async function main(): Promise<void> {
 
   const server = serve({ fetch: app.fetch, hostname: host, port }, () => {
     console.log(
-      `\n  Nudge v${NUDGE_VERSION} (TypeScript) 已启动：${url}\n  本地数据目录：${rt.dataDir}\n`,
+      `\n  CyberStar v${CYBERSTAR_VERSION} (TypeScript) 已启动：${url}\n  本地数据目录：${rt.dataDir}\n`,
     );
     if (opts.openBrowser) {
       openUrlInBrowser(url);
@@ -99,7 +99,7 @@ async function main(): Promise<void> {
   });
 
   const shutdown = async () => {
-    console.log("\n正在停止 Nudge...");
+    console.log("\n正在停止 CyberStar...");
     server.close();
     await rt.stop();
     process.exit(0);

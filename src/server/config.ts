@@ -33,7 +33,7 @@ export function resolveDataDir(explicit?: string): string {
   if (explicit && explicit.trim()) {
     return path.resolve(explicit.trim());
   }
-  const envDir = process.env.NUDGE_DATA_DIR?.trim();
+  const envDir = process.env.CYBERSTAR_DATA_DIR?.trim();
   if (envDir) {
     return path.resolve(envDir);
   }
@@ -50,37 +50,43 @@ function configFromEnv(): AppConfig {
   const base = AppConfigSchema.parse({});
   const env = process.env;
 
-  if (env.NUDGE_HOST) base.server.host = env.NUDGE_HOST.trim();
-  if (env.NUDGE_PORT) {
-    const parsed = Number.parseInt(env.NUDGE_PORT, 10);
+  if (env.CYBERSTAR_HOST) base.server.host = env.CYBERSTAR_HOST.trim();
+  if (env.CYBERSTAR_PORT) {
+    const parsed = Number.parseInt(env.CYBERSTAR_PORT, 10);
     if (Number.isFinite(parsed) && parsed > 0 && parsed < 65536) {
       base.server.port = parsed;
     }
   }
 
-  if (env.NUDGE_FEISHU_DOMAIN === "feishu" || env.NUDGE_FEISHU_DOMAIN === "lark") {
-    base.feishu.domain = env.NUDGE_FEISHU_DOMAIN;
+  if (env.CYBERSTAR_FEISHU_DOMAIN === "feishu" || env.CYBERSTAR_FEISHU_DOMAIN === "lark") {
+    base.feishu.domain = env.CYBERSTAR_FEISHU_DOMAIN;
   }
-  if (env.NUDGE_FEISHU_APP_ID) base.feishu.appId = env.NUDGE_FEISHU_APP_ID.trim();
-  if (env.NUDGE_FEISHU_APP_SECRET) base.feishu.appSecret = env.NUDGE_FEISHU_APP_SECRET.trim();
-  if (env.NUDGE_FEISHU_RECEIVE_ID) base.feishu.receiveId = env.NUDGE_FEISHU_RECEIVE_ID.trim();
+  if (env.CYBERSTAR_FEISHU_APP_ID) base.feishu.appId = env.CYBERSTAR_FEISHU_APP_ID.trim();
+  if (env.CYBERSTAR_FEISHU_APP_SECRET) {
+    base.feishu.appSecret = env.CYBERSTAR_FEISHU_APP_SECRET.trim();
+  }
+  if (env.CYBERSTAR_FEISHU_RECEIVE_ID) {
+    base.feishu.receiveId = env.CYBERSTAR_FEISHU_RECEIVE_ID.trim();
+  }
   if (
-    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "open_id" ||
-    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "chat_id" ||
-    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "user_id" ||
-    env.NUDGE_FEISHU_RECEIVE_ID_TYPE === "email"
+    env.CYBERSTAR_FEISHU_RECEIVE_ID_TYPE === "open_id" ||
+    env.CYBERSTAR_FEISHU_RECEIVE_ID_TYPE === "chat_id" ||
+    env.CYBERSTAR_FEISHU_RECEIVE_ID_TYPE === "user_id" ||
+    env.CYBERSTAR_FEISHU_RECEIVE_ID_TYPE === "email"
   ) {
-    base.feishu.receiveIdType = env.NUDGE_FEISHU_RECEIVE_ID_TYPE;
+    base.feishu.receiveIdType = env.CYBERSTAR_FEISHU_RECEIVE_ID_TYPE;
   }
 
-  if (env.NUDGE_AI_ENABLED) {
+  if (env.CYBERSTAR_AI_ENABLED) {
     base.ai.enabled = ["1", "true", "yes", "on"].includes(
-      env.NUDGE_AI_ENABLED.trim().toLowerCase(),
+      env.CYBERSTAR_AI_ENABLED.trim().toLowerCase(),
     );
   }
-  if (env.NUDGE_AI_BASE_URL) base.ai.baseUrl = env.NUDGE_AI_BASE_URL.trim().replace(/\/+$/, "");
-  if (env.NUDGE_AI_API_KEY) base.ai.apiKey = env.NUDGE_AI_API_KEY.trim();
-  if (env.NUDGE_AI_MODEL) base.ai.model = env.NUDGE_AI_MODEL.trim();
+  if (env.CYBERSTAR_AI_BASE_URL) {
+    base.ai.baseUrl = env.CYBERSTAR_AI_BASE_URL.trim().replace(/\/+$/, "");
+  }
+  if (env.CYBERSTAR_AI_API_KEY) base.ai.apiKey = env.CYBERSTAR_AI_API_KEY.trim();
+  if (env.CYBERSTAR_AI_MODEL) base.ai.model = env.CYBERSTAR_AI_MODEL.trim();
 
   return base;
 }

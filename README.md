@@ -1,8 +1,10 @@
-# Nudge
+# CyberStar
 
-**个人消息中枢、Mac 微信通知转发与可扩展 AI 副驾（TypeScript 全栈）。**
+**你的个人数字助理与数字记忆底座（TypeScript 全栈）。**
 
-平时静默待命，只在重要微信消息、需要确认的飞书回复草稿或快漏打卡时“轻轻戳你一下”。支持 **macOS + Windows 双端运行**，前后端共享 TypeScript 类型，自带现代 **React + Tailwind 管理后台**，统一接入**飞书开放平台官方 Node SDK**（零 C++ 原生编译依赖）。
+> 每个人都是一颗星星，都会闪闪发亮——持续汇聚个人信号、沉淀数字记忆，点亮属于自己的数字星体。
+
+支持 **macOS + Windows 双端运行**，前后端共享 TypeScript 类型，自带现代 **React + Tailwind 管理后台**，统一接入**飞书开放平台官方 Node SDK**（零 C++ 原生编译依赖）。
 
 ---
 
@@ -20,10 +22,10 @@
   - **统一插件框架与事件总线**：`PluginManager` + `EventBus` + Node 22 SQLite（WAL）持久化 + SSE 实时流。
   - **React 管理后台**：总览与微信通知全链路模拟器、插件中心、过滤与隐私脱敏规则、飞书凭证校验/测试卡片/自动查 `open_id` 与群聊列表、AI 研判配置、实时事件历史、深浅色模式。
   - **Mac 微信通知监听插件（`mac_wechat`）**：WAL 安全只读解析 macOS 通知中心 SQLite + 二进制 `bplist`（兼容 macOS 15 Sequoia 与旧版 Sonoma），**不注入微信进程、零封号风险**。
-- **二期（骨架已预留：`feishu_copilot`）**
-  - 飞书用户态 OAuth + `WSClient` 长连接卡片回调：未读消息 AI 分级摘要 + 草稿卡片一键确认发送。
-- **三期（骨架已预留：`attendance_guard`）**
-  - 飞书官方考勤接口上下班状态检查 + 仅漏打卡时触发强提醒（合规零风控，不做外挂代打）。
+- **后续演进**
+  - **数字记忆层（Memory Core）**：本地 SQLite FTS5 + 结构化人物/偏好/待办记忆沉淀与可视化星图。
+  - **飞书消息 AI 副驾（`feishu_copilot`）**：飞书用户态 OAuth + `WSClient` 长连接卡片回调：未读消息 AI 分级摘要 + 草稿卡片一键确认发送。
+  - **飞书漏打卡守卫（`attendance_guard`）**：飞书官方考勤接口上下班状态检查 + 仅漏打卡时触发强提醒（合规零风控，不做外挂代打）。
 
 ---
 
@@ -32,7 +34,7 @@
 ### 1. Windows 启动（本机联调与管理后台）
 
 ```powershell
-cd C:\work\github\nudge
+cd C:\work\github\cyberstar
 .\scripts\start-win.ps1
 ```
 
@@ -46,16 +48,17 @@ npm run dev
 
 ### 2. macOS 启动（挂微信的 Mac）
 
-将本仓库同步到 Mac（需 Node 22.5+）后执行：
+将本仓库克隆到 Mac（需 Node 22.5+）后执行：
 
 ```bash
-cd /path/to/nudge
+git clone https://github.com/zhangga/cyberstar.git
+cd cyberstar
 chmod +x scripts/start-mac.sh
 ./scripts/start-mac.sh
 ```
 
 **macOS 首次运行必做 3 步：**
-1. 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限（Full Disk Access）**，将运行 Nudge 的终端（Terminal / iTerm2）加入白名单后重启终端。
+1. 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限（Full Disk Access）**，将运行 CyberStar 的终端（Terminal / iTerm2）加入白名单后重启终端。
 2. 确认 Mac 微信已开启系统通知，且微信设置中开启「通知显示消息详情」。
 3. 日常挂机时**不要让微信停留在当前焦点激活窗口**（最小化或切到其他窗口），来消息时 macOS 才会正常写入通知中心并触发转发。
 

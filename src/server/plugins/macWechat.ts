@@ -139,7 +139,7 @@ function queryReadonlySqlite<T extends Record<string, unknown>>(
     }
   } catch {
     // WAL-safe snapshot fallback: copy db + db-wal + db-shm into a private temp directory
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-nc-"));
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-nc-"));
     try {
       const dstDb = path.join(tmpDir, "db");
       fs.copyFileSync(dbPath, dstDb);
@@ -269,7 +269,7 @@ export function diagnoseMacosDb(
       error: err instanceof Error ? err.message : String(err),
       hint:
         "读取通知数据库被拒绝！请打开 Mac「系统设置 → 隐私与安全性 → 完全磁盘访问权限」，" +
-        "将运行 Nudge 的终端（Terminal / iTerm2）加入白名单并重启终端。",
+        "将运行 CyberStar 的终端（Terminal / iTerm2）加入白名单并重启终端。",
     };
   }
 }

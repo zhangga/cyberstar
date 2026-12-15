@@ -1,9 +1,9 @@
 {
-  "name": "nudge-hub",
+  "name": "cyberstar",
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Nudge — 个人消息中枢、Mac 微信通知转发与可扩展 AI 副驾（TypeScript 全栈）",
+  "description": "CyberStar — 个人数字助理与数字记忆底座：每个人都是闪闪发亮的星（TypeScript 全栈）",
   "engines": {
     "node": ">=22.5.0"
   },

@@ -261,7 +261,7 @@ export class FeishuClient {
             {
               tag: "plain_text",
               content:
-                `Nudge · ${formatLocalTime(event.receivedAt)}` +
+                `CyberStar · ${formatLocalTime(event.receivedAt)}` +
                 (opts.reason ? ` · ${opts.reason}` : ""),
             },
           ],
@@ -288,7 +288,7 @@ export class FeishuClient {
       config: { wide_screen_mode: true },
       header: {
         template: "green",
-        title: { tag: "plain_text", content: "✅ Nudge 飞书通道连通测试成功" },
+        title: { tag: "plain_text", content: "✅ CyberStar 飞书通道连通测试成功" },
       },
       elements: [
         {
@@ -296,7 +296,7 @@ export class FeishuClient {
           text: {
             tag: "lark_md",
             content:
-              "你好！这是来自 **Nudge 个人消息中枢（TypeScript）** 的测试卡片。\n" +
+              "你好！这是来自 **CyberStar 个人数字助理** 的测试卡片。\n" +
               "飞书开放平台自建应用凭证与接收通道配置正常，现在你可以放心开启 **Mac 微信通知监听** 或继续扩展二期插件。",
           },
         },

@@ -7,7 +7,7 @@ import { streamSSE } from "hono/streaming";
 import type { OverviewResponse } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
 import { diagnoseMacosDb } from "../plugins/macWechat.js";
-import { NUDGE_VERSION, type NudgeRuntime } from "../runtime.js";
+import { CYBERSTAR_VERSION, type CyberStarRuntime } from "../runtime.js";
 
 const MIME_TYPES: Record<string, string> = {
   ".html": "text/html; charset=utf-8",
@@ -34,7 +34,7 @@ function resolveWebDistDir(): string {
   return candidates[1];
 }
 
-export function createApp(rt: NudgeRuntime): Hono {
+export function createApp(rt: CyberStarRuntime): Hono {
   const app = new Hono();
 
   app.get("/api/overview", (c) => {
@@ -44,7 +44,7 @@ export function createApp(rt: NudgeRuntime): Hono {
       cfg.macWechat.bundleIds,
     );
     const payload: OverviewResponse = {
-      version: NUDGE_VERSION,
+      version: CYBERSTAR_VERSION,
       platform: currentPlatformName(),
       hostname: os.hostname(),
       dataDir: rt.dataDir,
@@ -225,7 +225,7 @@ export function createApp(rt: NudgeRuntime): Hono {
     if (!fs.existsSync(indexHtmlPath)) {
       return c.html(
         `<html><body style="font-family:sans-serif;padding:40px">
-          <h2>Nudge API 运行中</h2>
+          <h2>CyberStar API 运行中</h2>
           <p>管理后台尚未构建，请运行 <code>npm run build</code>（或开发模式运行 <code>npm run dev</code> 访问 <code>http://127.0.0.1:5173</code>）。</p>
         </body></html>`,
       );

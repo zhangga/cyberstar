@@ -9,9 +9,9 @@ import { FeishuCopilotPlugin } from "./plugins/feishuCopilot.js";
 import { MacWeChatWatcherPlugin } from "./plugins/macWechat.js";
 import { Storage } from "./storage.js";
 
-export const NUDGE_VERSION = "0.1.0";
+export const CYBERSTAR_VERSION = "0.1.0";
 
-export class NudgeRuntime {
+export class CyberStarRuntime {
   readonly dataDir: string;
   readonly storage: Storage;
   readonly configManager: ConfigManager;
@@ -23,7 +23,7 @@ export class NudgeRuntime {
   constructor(opts: { dataDir?: string } = {}) {
     loadDotenv(path.resolve(process.cwd(), ".env"));
     this.dataDir = resolveDataDir(opts.dataDir);
-    this.storage = new Storage(path.join(this.dataDir, "nudge.db"));
+    this.storage = new Storage(path.join(this.dataDir, "cyberstar.db"));
     this.configManager = new ConfigManager(this.storage);
     this.feishu = new FeishuClient(() => this.configManager.config.feishu);
     this.ai = new AITriageClient(() => this.configManager.config.ai);

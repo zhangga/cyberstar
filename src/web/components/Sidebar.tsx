@@ -5,6 +5,7 @@ import {
   Moon,
   Settings,
   ShieldCheck,
+  Sparkles,
   Sun,
 } from "lucide-react";
 import { Badge } from "./Badge";
@@ -44,13 +45,13 @@ export function Sidebar({
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-zinc-200 bg-white px-4 py-5 dark:border-zinc-800 dark:bg-zinc-900 lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:border-r lg:border-b-0">
       <div className="flex items-center gap-3 px-2">
-        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-zinc-900 text-lg font-bold tracking-tight text-white dark:bg-zinc-100 dark:text-zinc-950">
-          N
+        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs">
+          <Sparkles className="h-5 w-5" />
         </div>
         <div>
-          <div className="text-base font-bold tracking-tight">Nudge</div>
+          <div className="text-base font-bold tracking-tight">CyberStar</div>
           <div className="text-xs text-zinc-500 dark:text-zinc-400">
-            个人消息中枢 v{version || "0.1.0"}
+            个人数字星体 v{version || "0.1.0"}
           </div>
         </div>
       </div>

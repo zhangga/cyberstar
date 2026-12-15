@@ -2,13 +2,13 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { NudgeRuntime } from "../src/server/runtime.js";
+import { CyberStarRuntime } from "../src/server/runtime.js";
 import { createApp } from "../src/server/web/app.js";
 
 const tmpDirs: string[] = [];
 
 function makeTmpDir(): string {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nudge-api-"));
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-api-"));
   tmpDirs.push(dir);
   return dir;
 }
@@ -19,9 +19,9 @@ afterEach(() => {
   }
 });
 
-describe("Nudge Hono API end-to-end", () => {
+describe("CyberStar Hono API end-to-end", () => {
   it("handles overview, secret redaction/preservation, simulator, and history", async () => {
-    const rt = new NudgeRuntime({ dataDir: makeTmpDir() });
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
     await rt.start();
     const app = createApp(rt);
 
