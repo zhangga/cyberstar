@@ -1,14 +1,28 @@
-import { useEffect, useState, type FormEvent } from "react";
-import { CheckCircle2, ListFilter, Search, Send, Sparkles, Users } from "lucide-react";
+import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import {
+  CheckCircle2,
+  Download,
+  ListFilter,
+  Lock,
+  Search,
+  Send,
+  Sparkles,
+  Upload,
+  Users,
+} from "lucide-react";
 import type {
   AIProvider,
+  CyberStarBackupPayload,
   FeishuDomain,
+  OverviewResponse,
   ReasoningEffort,
   ReceiveIdType,
   SafeAppConfig,
+  UiMode,
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Switch } from "../components/Badge";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 const AI_PRESETS = [
   { label: "DeepSeek", baseUrl: "https://api.deepseek.com/v1", model: "deepseek-chat" },
@@ -19,10 +33,12 @@ const AI_PRESETS = [
 
 export function SettingsPage({
   config,
+  overview,
   onReload,
   onToast,
 }: {
   config: SafeAppConfig | null;
+  overview?: OverviewResponse | null;
   onReload: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
@@ -51,6 +67,94 @@ export function SettingsPage({
   const [aiModels, setAiModels] = useState<string[]>([]);
 
   const [busy, setBusy] = useState<string | null>(null);
+  const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
+  const [pendingBackup, setPendingBackup] = useState<CyberStarBackupPayload | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const uiMode: UiMode = config?.ui?.mode ?? "developer";
+
+  async function handleSwitchUiMode(nextMode: UiMode) {
+    if (nextMode === uiMode) return;
+    setBusy("ui-mode");
+    try {
+      await api.updateConfig({ ui: { mode: nextMode } });
+      await onReload();
+      onToast(
+        nextMode === "standard"
+          ? "已切换为「通用办公模式」（隐藏代码开发功能）"
+          : "已切换为「研发工程师模式」（开启 /ai 代码助手与本地工程）",
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleExportBackup() {
+    setBusy("backup-export");
+    try {
+      const data = await api.exportBackup();
+      const blob = new Blob([JSON.stringify(data, null, 2)], {
+        type: "application/json;charset=utf-8",
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `cyberstar-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      onToast(
+        `已导出备份（${data.memories.length} 条记忆 / ${data.contactProfiles.length} 个联系人画像 / ${data.replySamples.length} 条回复样本，不含密钥）`,
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handlePickBackupFile(e: ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    e.target.value = "";
+    if (!file) return;
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Partial<CyberStarBackupPayload>;
+      if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1) {
+        onToast("无法识别的备份文件（需要 CyberStar v1 备份 JSON）", "err");
+        return;
+      }
+      setPendingBackup(parsed as CyberStarBackupPayload);
+    } catch {
+      onToast("备份文件不是有效的 JSON 格式", "err");
+    }
+  }
+
+  async function handleConfirmRestore() {
+    if (!pendingBackup) return;
+    setBusy("backup-restore");
+    try {
+      const res = await api.restoreBackup({
+        backup: pendingBackup,
+        mode: restoreMode,
+        restoreConfig: true,
+      });
+      setPendingBackup(null);
+      await onReload();
+      onToast(
+        `恢复完成（${res.mode === "replace" ? "覆盖" : "合并"}）：导入 ${res.importedMemories} 条记忆、${res.importedContacts} 个联系人、${res.importedSamples} 条样本`,
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
 
   useEffect(() => {
     if (!config) return;
@@ -673,6 +777,131 @@ export function SettingsPage({
           </div>
         </form>
       </div>
+
+      {/* Product Mode, Secret Encryption Status & Data Backup/Restore */}
+      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold">使用模式、凭证安全与数据迁移</h2>
+            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+              按身份切换清爽界面；一键导出/导入你的数字记忆、联系人画像与回复样本（自动剔除密钥，换机迁移更安全）。
+            </p>
+          </div>
+          <span
+            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
+              overview?.secretEncryptionActive
+                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
+                : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
+            }`}
+          >
+            <Lock className="h-3.5 w-3.5" />
+            {overview?.secretEncryptionActive
+              ? `OS 硬件级凭证加密已启用 (${overview.secretEncryptionBackend || "safeStorage"})`
+              : "CLI 纯节点模式（安装桌面版自动启用 DPAPI / Keychain 加密）"}
+          </span>
+        </div>
+
+        <div className="mt-4 grid gap-4 md:grid-cols-2">
+          {/* UI Mode Switch */}
+          <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">界面使用模式</div>
+            <p className="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              「通用办公模式」隐藏 /ai 代码助手与本地代码仓库，适合非研发岗位日常办公；「研发工程师模式」保留全部代码排查与自动修复能力。
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleSwitchUiMode("standard")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  uiMode === "standard"
+                    ? "bg-blue-600 text-white"
+                    : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                }`}
+              >
+                通用办公模式（清爽）
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleSwitchUiMode("developer")}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+                  uiMode === "developer"
+                    ? "bg-blue-600 text-white"
+                    : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                }`}
+              >
+                研发工程师模式（全功能）
+              </button>
+            </div>
+          </div>
+
+          {/* Backup & Restore */}
+          <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
+              数字记忆与配置备份 / 恢复
+            </div>
+            <p className="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+              导出的 JSON 包含记忆、联系人画像、风格样本与规则配置，<strong>不含</strong>飞书密钥、AI API Key 或 OAuth Token；导入恢复时不会覆盖当前机器已保存的密钥。
+            </p>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleExportBackup()}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" />
+                {busy === "backup-export" ? "导出中..." : "导出备份 (.json)"}
+              </button>
+              <select
+                value={restoreMode}
+                onChange={(e) => setRestoreMode(e.target.value as "merge" | "replace")}
+                aria-label="备份导入模式"
+                className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-900"
+              >
+                <option value="merge">导入策略：合并去重（推荐）</option>
+                <option value="replace">导入策略：清空后覆盖</option>
+              </select>
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => fileInputRef.current?.click()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                导入备份恢复
+              </button>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".json,application/json"
+                onChange={(e) => void handlePickBackupFile(e)}
+                className="hidden"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <ConfirmDialog
+        open={pendingBackup !== null}
+        danger={restoreMode === "replace"}
+        title={restoreMode === "replace" ? "确认覆盖恢复备份？" : "确认合并导入备份？"}
+        description={
+          pendingBackup
+            ? `备份时间：${pendingBackup.exportedAt || "未知"}\n包含：${pendingBackup.memories?.length ?? 0} 条记忆、${pendingBackup.contactProfiles?.length ?? 0} 个联系人画像、${pendingBackup.replySamples?.length ?? 0} 条风格样本。\n${
+                restoreMode === "replace"
+                  ? "⚠️ 覆盖模式将先清空本机现有记忆、联系人与样本，再导入备份（本机已保存的密钥不受影响）。"
+                  : "合并模式将保留本机现有数据并自动去重，同时恢复规则与非密钥配置。"
+              }`
+            : ""
+        }
+        confirmLabel={restoreMode === "replace" ? "确认覆盖恢复" : "确认合并导入"}
+        busy={busy === "backup-restore"}
+        onCancel={() => setPendingBackup(null)}
+        onConfirm={() => void handleConfirmRestore()}
+      />
     </div>
   );
 }

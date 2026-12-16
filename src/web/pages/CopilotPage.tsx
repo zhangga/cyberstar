@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  BellOff,
   Bot,
   ChevronDown,
   ChevronRight,
@@ -126,6 +127,11 @@ export function CopilotPage({
   const [lowUrgencyDigestEnabled, setLowUrgencyDigestEnabled] = useState(true);
   const [digestIntervalMinutes, setDigestIntervalMinutes] = useState(60);
   const [draftRetentionHours, setDraftRetentionHours] = useState(24);
+  const [quietHoursEnabled, setQuietHoursEnabled] = useState(false);
+  const [quietWorkStart, setQuietWorkStart] = useState("09:00");
+  const [quietWorkEnd, setQuietWorkEnd] = useState("20:30");
+  const [quietWeekends, setQuietWeekends] = useState(true);
+  const [quietAllowUrgentMentions, setQuietAllowUrgentMentions] = useState(true);
   const [replyDeliveryMode, setReplyDeliveryMode] = useState<ReplyDeliveryMode>("web_browser");
   const [webMessengerUrl, setWebMessengerUrl] = useState("https://www.feishu.cn/messenger/");
   const [webBrowserChannel, setWebBrowserChannel] = useState<WebBrowserChannel>("auto");
@@ -229,6 +235,11 @@ export function CopilotPage({
     setLowUrgencyDigestEnabled(c.lowUrgencyDigestEnabled);
     setDigestIntervalMinutes(c.digestIntervalMinutes);
     setDraftRetentionHours(c.draftRetentionHours ?? 24);
+    setQuietHoursEnabled(c.quietHoursEnabled ?? false);
+    setQuietWorkStart(c.quietWorkStart || "09:00");
+    setQuietWorkEnd(c.quietWorkEnd || "20:30");
+    setQuietWeekends(c.quietWeekends ?? true);
+    setQuietAllowUrgentMentions(c.quietAllowUrgentMentions ?? true);
     setReplyDeliveryMode(c.replyDeliveryMode);
     setWebMessengerUrl(c.webMessengerUrl);
     setWebBrowserChannel(c.webBrowserChannel);
@@ -565,6 +576,25 @@ export function CopilotPage({
     }
   }
 
+  async function handleSetFocusMute(minutes: number) {
+    setBusy("focus-mute");
+    try {
+      const res = await api.setCopilotFocus(minutes);
+      onToast(
+        minutes > 0
+          ? `已开启专注静音 ${minutes} 分钟（普通消息将暂存汇总队列）`
+          : "已解除手动专注静音",
+        "ok",
+      );
+      setStatus((prev) => (prev ? { ...prev, focus: res.focus } : prev));
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleFlushDigest() {
     setBusy("flush-digest");
     try {
@@ -766,6 +796,11 @@ export function CopilotPage({
           lowUrgencyDigestEnabled,
           digestIntervalMinutes: Number(digestIntervalMinutes) || 60,
           draftRetentionHours: Math.max(0, Math.min(720, Math.round(Number(draftRetentionHours) || 0))),
+          quietHoursEnabled,
+          quietWorkStart: quietWorkStart.trim() || "09:00",
+          quietWorkEnd: quietWorkEnd.trim() || "20:30",
+          quietWeekends,
+          quietAllowUrgentMentions,
           replyDeliveryMode,
           webMessengerUrl: webMessengerUrl.trim() || "https://www.feishu.cn/messenger/",
           webBrowserChannel,
@@ -789,6 +824,8 @@ export function CopilotPage({
   const webSender = status?.webSender;
   const webMeta = WEB_SENDER_LABELS[webSender?.state ?? "closed"] ?? WEB_SENDER_LABELS.closed;
   const pluginEnabled = Boolean(config?.feishuCopilot.enabled);
+  const isDeveloperMode = (config?.ui?.mode ?? "developer") === "developer";
+  const focus = status?.focus;
   const applinkHost =
     config?.feishu.domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
 
@@ -832,6 +869,69 @@ export function CopilotPage({
             <RefreshCw className="h-4 w-4" />
             刷新
           </button>
+        </div>
+      </div>
+
+      {/* Focus Mute / DND Quick Strip */}
+      <div
+        className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs shadow-xs ${
+          focus?.active
+            ? "border-amber-200 bg-amber-50/70 dark:border-amber-500/30 dark:bg-amber-500/10"
+            : "border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900"
+        }`}
+      >
+        <div className="flex flex-wrap items-center gap-2">
+          <BellOff
+            className={`h-4 w-4 ${
+              focus?.active
+                ? "text-amber-600 dark:text-amber-400"
+                : "text-zinc-400 dark:text-zinc-500"
+            }`}
+          />
+          <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+            {focus?.active
+              ? focus.reason === "manual"
+                ? `专注静音中（剩余约 ${focus.remainingMinutes} 分钟）`
+                : focus.reason === "weekend"
+                  ? "周末自动免打扰中"
+                  : `非工作时段免打扰中（工作时段 ${quietWorkStart}–${quietWorkEnd}）`
+              : "专注静音 & 工作时段免打扰"}
+          </span>
+          <span className="text-zinc-500 dark:text-zinc-400">
+            {focus?.active
+              ? quietAllowUrgentMentions
+                ? "普通消息暂存汇总队列，@我 与高优消息仍可穿透提醒"
+                : "所有新消息均暂存汇总队列，不弹打扰卡片"
+              : "开会或深度工作时可一键静音，结束后合并推送汇总卡"}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleSetFocusMute(60)}
+            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            专注 1 小时
+          </button>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleSetFocusMute(120)}
+            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+          >
+            专注 2 小时
+          </button>
+          {focus?.reason === "manual" && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleSetFocusMute(0)}
+              className="rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+            >
+              解除静音
+            </button>
+          )}
         </div>
       </div>
 
@@ -1495,6 +1595,53 @@ export function CopilotPage({
                 />
                 低优未读消息防打扰：折叠进定时汇总卡（不逐条弹窗提醒）
               </label>
+              <div className="col-span-2 space-y-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={quietHoursEnabled}
+                    onChange={(e) => setQuietHoursEnabled(e.target.checked)}
+                  />
+                  启用工作时段免打扰（非工作时段自动暂存汇总队列，不逐条弹卡片）
+                </label>
+                <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-600 dark:text-zinc-300">
+                  <label className="inline-flex items-center gap-1.5">
+                    <span>工作时间</span>
+                    <input
+                      type="time"
+                      value={quietWorkStart}
+                      disabled={!quietHoursEnabled}
+                      onChange={(e) => setQuietWorkStart(e.target.value)}
+                      className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-xs disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                    <span>至</span>
+                    <input
+                      type="time"
+                      value={quietWorkEnd}
+                      disabled={!quietHoursEnabled}
+                      onChange={(e) => setQuietWorkEnd(e.target.value)}
+                      className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-xs disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={quietWeekends}
+                      disabled={!quietHoursEnabled}
+                      onChange={(e) => setQuietWeekends(e.target.checked)}
+                    />
+                    周末自动免打扰
+                  </label>
+                  <label className="inline-flex items-center gap-1.5">
+                    <input
+                      type="checkbox"
+                      checked={quietAllowUrgentMentions}
+                      onChange={(e) => setQuietAllowUrgentMentions(e.target.checked)}
+                    />
+                    允许 @我 与高优消息穿透静音
+                  </label>
+                </div>
+              </div>
               <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
                 <input
                   type="checkbox"
@@ -1841,24 +1988,28 @@ export function CopilotPage({
                               >
                                 ⏰ 稍后处理
                               </button>
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => void handleInvestigateDraft(d)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
-                              >
-                                <Code2 className="h-3.5 w-3.5" />
-                                {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => void handleDispatchDraftToAi(d)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
-                              >
-                                <Terminal className="h-3.5 w-3.5" />
-                                {busy === `aicmd-${d.id}` ? "派发中..." : "/ai 直接修复"}
-                              </button>
+                              {isDeveloperMode && (
+                                <>
+                                  <button
+                                    type="button"
+                                    disabled={busy !== null}
+                                    onClick={() => void handleInvestigateDraft(d)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+                                  >
+                                    <Code2 className="h-3.5 w-3.5" />
+                                    {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
+                                  </button>
+                                  <button
+                                    type="button"
+                                    disabled={busy !== null}
+                                    onClick={() => void handleDispatchDraftToAi(d)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+                                  >
+                                    <Terminal className="h-3.5 w-3.5" />
+                                    {busy === `aicmd-${d.id}` ? "派发中..." : "/ai 直接修复"}
+                                  </button>
+                                </>
+                              )}
                               <button
                                 type="button"
                                 disabled={busy !== null}

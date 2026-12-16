@@ -183,11 +183,20 @@ export function App() {
     return () => es.close();
   }, [loadStatus]);
 
+  const uiMode = config?.ui?.mode ?? "developer";
+
+  useEffect(() => {
+    if (uiMode === "standard" && tab === "ai-commands") {
+      setTab("overview");
+    }
+  }, [uiMode, tab]);
+
   return (
     <div className="flex min-h-screen flex-col lg:flex-row">
       <Sidebar
         activeTab={tab}
         onSelectTab={setTab}
+        uiMode={uiMode}
         platform={overview?.platform ?? ""}
         version={overview?.version ?? "0.1.0"}
         hostname={overview?.hostname ?? ""}
@@ -208,8 +217,10 @@ export function App() {
             {tab === "overview" && (
               <OverviewPage
                 overview={overview}
+                config={config}
                 recentEvents={recentEvents}
                 onRefresh={loadAll}
+                onReloadConfig={reloadApp}
                 onNavigate={setTab}
                 onToast={pushToast}
               />
@@ -250,7 +261,12 @@ export function App() {
               <RulesPage config={config} onReload={reloadApp} onToast={pushToast} />
             )}
             {tab === "settings" && (
-              <SettingsPage config={config} onReload={reloadApp} onToast={pushToast} />
+              <SettingsPage
+                config={config}
+                overview={overview}
+                onReload={reloadApp}
+                onToast={pushToast}
+              />
             )}
             {tab === "history" && (
               <HistoryPage

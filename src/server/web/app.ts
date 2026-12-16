@@ -4,7 +4,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import type { DaemonServiceStatus, OverviewResponse } from "../../shared/schemas.js";
+import type {
+  BackupRestoreResult,
+  CyberStarBackupPayload,
+  DaemonServiceStatus,
+  OverviewResponse,
+} from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
 import { escapeHtml } from "../core/security.js";
 import {
@@ -139,6 +144,8 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       aiReady: rt.ai.isReady(),
       copilotAuthorized: rt.feishuUser.getSafeStatus().authorized,
       projectCount: rt.storage.listLocalProjects().length,
+      secretEncryptionActive: rt.secretCipher.available,
+      secretEncryptionBackend: rt.secretCipher.backend,
       stats: rt.storage.getStats(),
       plugins: rt.plugins.listInfo(),
       macDiagnostics,
@@ -363,6 +370,20 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
   app.get("/api/copilot/status", (c) => {
     return c.json(rt.copilot.getStatus(resolveCopilotCallbackUrl(c.req.url)));
+  });
+
+  app.post("/api/copilot/focus", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { minutes?: number };
+      const minutes = typeof body.minutes === "number" ? body.minutes : 0;
+      const focus = rt.copilot.setFocusMute(minutes);
+      return c.json({ ok: true, focus });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
   });
 
   app.post("/api/copilot/ws/connect", (c) => {
@@ -1391,6 +1412,75 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
           ? installAutostart(rt.dataDir)
           : uninstallAutostart(rt.dataDir);
       return c.json({ ok: true, service });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.get("/api/system/backup", (c) => {
+    const data = rt.storage.exportMemoryBackupData();
+    const payload: CyberStarBackupPayload = {
+      schemaVersion: 1,
+      exportedAt: new Date().toISOString(),
+      appVersion: CYBERSTAR_VERSION,
+      includesSecrets: false,
+      config: rt.configManager.exportSanitizedConfig(),
+      memories: data.memories,
+      contactProfiles: data.contactProfiles,
+      replySamples: data.replySamples,
+    };
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    return c.body(JSON.stringify(payload, null, 2), 200, {
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Disposition": `attachment; filename="cyberstar-backup-${dateStamp}.json"`,
+      "Cache-Control": "no-store",
+    });
+  });
+
+  app.post("/api/system/restore", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        mode?: "merge" | "replace";
+        restoreConfig?: boolean;
+        backup?: Partial<CyberStarBackupPayload>;
+      };
+      const backup = body.backup;
+      if (!backup || typeof backup !== "object" || backup.schemaVersion !== 1) {
+        return c.json({ ok: false, error: "无效的 CyberStar 备份文件（schemaVersion 需为 1）" }, 400);
+      }
+      const mode = body.mode === "replace" ? "replace" : "merge";
+      const imported = rt.storage.importMemoryBackupData(
+        {
+          memories: Array.isArray(backup.memories) ? backup.memories : [],
+          contactProfiles: Array.isArray(backup.contactProfiles) ? backup.contactProfiles : [],
+          replySamples: Array.isArray(backup.replySamples) ? backup.replySamples : [],
+        },
+        mode,
+      );
+
+      let configUpdated = false;
+      if (body.restoreConfig !== false && backup.config && typeof backup.config === "object") {
+        // Never overwrite local secrets from a backup file
+        const safePatch = structuredClone(backup.config) as Record<string, Record<string, unknown>>;
+        if (safePatch.feishu) delete safePatch.feishu.appSecret;
+        if (safePatch.ai) delete safePatch.ai.apiKey;
+        rt.configManager.updateFromPatch(safePatch);
+        configUpdated = true;
+      }
+
+      rt.bus.emit({ type: "memory", data: { event: "backup_restored", ...imported } });
+      const result: BackupRestoreResult = {
+        ok: true,
+        mode,
+        importedMemories: imported.importedMemories,
+        importedContacts: imported.importedContacts,
+        importedSamples: imported.importedSamples,
+        configUpdated,
+      };
+      return c.json(result);
     } catch (err) {
       return c.json(
         { ok: false, error: err instanceof Error ? err.message : String(err) },

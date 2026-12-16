@@ -2,12 +2,15 @@ import type {
   AiCommandCounts,
   AiCommandRecord,
   AppUpgradeSessionView,
+  BackupRestoreResult,
   ContactProfileRecord,
   CopilotChatType,
   CopilotDraftCounts,
   CopilotDraftRecord,
+  CopilotFocusState,
   CopilotRewriteStyle,
   CopilotStatusResponse,
+  CyberStarBackupPayload,
   DaemonServiceStatus,
   DeviceAuthSessionView,
   EventRecord,
@@ -603,4 +606,24 @@ export const api = {
     }),
   clearAiCommands: () =>
     request<{ deleted: number }>("/api/ai-commands", { method: "DELETE" }),
+
+  // ---- Focus Mute & System Backup/Restore ----
+
+  setCopilotFocus: (minutes: number) =>
+    request<{ ok: boolean; focus: CopilotFocusState }>("/api/copilot/focus", {
+      method: "POST",
+      body: JSON.stringify({ minutes }),
+    }),
+
+  exportBackup: () => request<CyberStarBackupPayload>("/api/system/backup"),
+
+  restoreBackup: (payload: {
+    backup: CyberStarBackupPayload;
+    mode?: "merge" | "replace";
+    restoreConfig?: boolean;
+  }) =>
+    request<BackupRestoreResult>("/api/system/restore", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

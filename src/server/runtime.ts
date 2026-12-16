@@ -10,6 +10,7 @@ import { PluginManager } from "./core/plugin.js";
 import { LocalProjectIndex } from "./core/projectIndex.js";
 import { ProjectInvestigator } from "./core/projectInvestigator.js";
 import { AiCommandRunner } from "./core/aiCommandRunner.js";
+import { NOOP_SECRET_CIPHER, type SecretCipher } from "./core/secretStore.js";
 import { resolveLogPath, rotateLogFile } from "./core/serviceManager.js";
 import { FeishuCopilotPlugin } from "./plugins/feishuCopilot.js";
 import { MacWeChatWatcherPlugin } from "./plugins/macWechat.js";
@@ -19,6 +20,7 @@ export const CYBERSTAR_VERSION = "0.1.0";
 
 export class CyberStarRuntime {
   readonly dataDir: string;
+  readonly secretCipher: SecretCipher;
   readonly storage: Storage;
   readonly configManager: ConfigManager;
   readonly feishu: FeishuClient;
@@ -34,16 +36,21 @@ export class CyberStarRuntime {
   readonly copilot: FeishuCopilotPlugin;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
-  constructor(opts: { dataDir?: string; loadEnv?: boolean } = {}) {
+  constructor(opts: { dataDir?: string; loadEnv?: boolean; secretCipher?: SecretCipher } = {}) {
     const shouldLoadEnv = opts.loadEnv ?? !process.env.VITEST;
     if (shouldLoadEnv) {
       loadDotenv(path.resolve(process.cwd(), ".env"));
     }
     this.dataDir = resolveDataDir(opts.dataDir);
+    this.secretCipher = opts.secretCipher ?? NOOP_SECRET_CIPHER;
     this.storage = new Storage(path.join(this.dataDir, "cyberstar.db"));
-    this.configManager = new ConfigManager(this.storage);
+    this.configManager = new ConfigManager(this.storage, this.secretCipher);
     this.feishu = new FeishuClient(() => this.configManager.config.feishu);
-    this.feishuUser = new FeishuUserClient(() => this.configManager.config.feishu, this.storage);
+    this.feishuUser = new FeishuUserClient(
+      () => this.configManager.config.feishu,
+      this.storage,
+      this.secretCipher,
+    );
     this.feishuWebSender = new FeishuWebSender(
       this.dataDir,
       () => this.configManager.config.feishuCopilot,

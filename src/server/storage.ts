@@ -2472,6 +2472,217 @@ export class Storage {
     return Number(res.changes ?? 0);
   }
 
+  exportMemoryBackupData(): {
+    memories: Array<Omit<MemoryRecord, "id">>;
+    contactProfiles: Array<Omit<ContactProfileRecord, "id">>;
+    replySamples: Array<Omit<ReplySampleRecord, "id">>;
+  } {
+    const memRows = this.db
+      .prepare("SELECT * FROM memories ORDER BY id ASC")
+      .all() as Array<Record<string, unknown>>;
+    const contactRows = this.db
+      .prepare("SELECT * FROM contact_profiles ORDER BY id ASC")
+      .all() as Array<Record<string, unknown>>;
+    const sampleRows = this.db
+      .prepare("SELECT * FROM reply_samples ORDER BY id ASC")
+      .all() as Array<Record<string, unknown>>;
+
+    return {
+      memories: memRows.map((r) => {
+        const { id: _id, ...rest } = this.mapMemoryRow(r);
+        return rest;
+      }),
+      contactProfiles: contactRows.map((r) => {
+        const { id: _id, ...rest } = this.mapContactProfileRow(r);
+        return rest;
+      }),
+      replySamples: sampleRows.map((r) => {
+        const { id: _id, ...rest } = this.mapReplySampleRow(r);
+        return rest;
+      }),
+    };
+  }
+
+  importMemoryBackupData(
+    input: {
+      memories?: Array<Partial<Omit<MemoryRecord, "id">>>;
+      contactProfiles?: Array<Partial<Omit<ContactProfileRecord, "id">>>;
+      replySamples?: Array<Partial<Omit<ReplySampleRecord, "id">>>;
+    },
+    mode: "merge" | "replace" = "merge",
+  ): {
+    importedMemories: number;
+    importedContacts: number;
+    importedSamples: number;
+  } {
+    const res = this.transaction(() => {
+      if (mode === "replace") {
+        this.db.exec("DELETE FROM memories; DELETE FROM contact_profiles; DELETE FROM reply_samples;");
+      }
+
+      let importedMemories = 0;
+      const existingMemKeys = new Set<string>();
+      if (mode === "merge") {
+        const curRows = this.db
+          .prepare("SELECT category, title, contact_name, created_at FROM memories")
+          .all() as Array<Record<string, unknown>>;
+        for (const r of curRows) {
+          existingMemKeys.add(
+            `${r.category ?? ""}|${r.title ?? ""}|${r.contact_name ?? ""}|${r.created_at ?? ""}`,
+          );
+        }
+      }
+
+      const memInsert = this.db.prepare(
+        `
+        INSERT INTO memories (
+          category, title, content, contact_name, chat_id, chat_name,
+          source_type, source_ref, due_text, status, importance, tags,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      );
+      for (const m of (input.memories ?? []).slice(0, 5000)) {
+        const title = String(m.title ?? "").trim();
+        if (!title) continue;
+        const category =
+          m.category === "commitment" ||
+          m.category === "fact" ||
+          m.category === "preference" ||
+          m.category === "contact_note"
+            ? m.category
+            : "fact";
+        const contactName = String(m.contactName ?? "").trim();
+        const now = new Date().toISOString();
+        const createdAt = String(m.createdAt || now);
+        const updatedAt = String(m.updatedAt || createdAt);
+        const key = `${category}|${title}|${contactName}|${createdAt}`;
+        if (mode === "merge" && existingMemKeys.has(key)) continue;
+        existingMemKeys.add(key);
+
+        const status =
+          m.status === "open" || m.status === "done" || m.status === "archived"
+            ? m.status
+            : "open";
+        const importance =
+          m.importance === "high" || m.importance === "normal" || m.importance === "low"
+            ? m.importance
+            : "normal";
+        const sourceType =
+          m.sourceType === "copilot_sent" ||
+          m.sourceType === "copilot_incoming" ||
+          m.sourceType === "manual"
+            ? m.sourceType
+            : "manual";
+        const cleanTags = Array.isArray(m.tags)
+          ? Array.from(new Set(m.tags.map((t) => String(t).trim()).filter(Boolean)))
+          : [];
+
+        memInsert.run(
+          category,
+          title,
+          String(m.content ?? "").trim(),
+          contactName,
+          String(m.chatId ?? "").trim(),
+          String(m.chatName ?? "").trim(),
+          sourceType,
+          String(m.sourceRef ?? "").trim(),
+          String(m.dueText ?? "").trim(),
+          status,
+          importance,
+          JSON.stringify(cleanTags),
+          createdAt,
+          updatedAt,
+        );
+        importedMemories += 1;
+      }
+
+      let importedContacts = 0;
+      const contactUpsert = this.db.prepare(
+        `
+        INSERT INTO contact_profiles (
+          chat_id, contact_name, chat_type, relationship, tone_preference, notes,
+          sample_count, last_interaction_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(chat_id, contact_name) DO UPDATE SET
+          chat_type = excluded.chat_type,
+          relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE contact_profiles.relationship END,
+          tone_preference = CASE WHEN excluded.tone_preference != '' THEN excluded.tone_preference ELSE contact_profiles.tone_preference END,
+          notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE contact_profiles.notes END,
+          sample_count = MAX(contact_profiles.sample_count, excluded.sample_count),
+          last_interaction_at = MAX(contact_profiles.last_interaction_at, excluded.last_interaction_at),
+          updated_at = excluded.updated_at
+        `,
+      );
+      for (const c of (input.contactProfiles ?? []).slice(0, 2000)) {
+        const contactName = String(c.contactName ?? "").trim();
+        if (!contactName) continue;
+        const now = new Date().toISOString();
+        contactUpsert.run(
+          String(c.chatId ?? "").trim(),
+          contactName,
+          c.chatType === "group" ? "group" : "p2p",
+          String(c.relationship ?? "").trim(),
+          String(c.tonePreference ?? "").trim(),
+          String(c.notes ?? "").trim(),
+          Math.max(0, Math.floor(Number(c.sampleCount ?? 0) || 0)),
+          String(c.lastInteractionAt || now),
+          String(c.updatedAt || now),
+        );
+        importedContacts += 1;
+      }
+
+      let importedSamples = 0;
+      const existingSampleKeys = new Set<string>();
+      if (mode === "merge") {
+        const curSamples = this.db
+          .prepare("SELECT contact_name, final_reply, created_at FROM reply_samples")
+          .all() as Array<Record<string, unknown>>;
+        for (const s of curSamples) {
+          existingSampleKeys.add(
+            `${s.contact_name ?? ""}|${s.final_reply ?? ""}|${s.created_at ?? ""}`,
+          );
+        }
+      }
+      const sampleInsert = this.db.prepare(
+        `
+        INSERT INTO reply_samples (
+          chat_id, chat_name, chat_type, contact_name,
+          incoming_text, ai_draft, final_reply, was_edited, draft_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      );
+      for (const s of (input.replySamples ?? []).slice(0, 5000)) {
+        const finalReply = String(s.finalReply ?? "").trim();
+        if (!finalReply) continue;
+        const contactName = String(s.contactName ?? "").trim();
+        const createdAt = String(s.createdAt || new Date().toISOString());
+        const key = `${contactName}|${finalReply}|${createdAt}`;
+        if (mode === "merge" && existingSampleKeys.has(key)) continue;
+        existingSampleKeys.add(key);
+
+        sampleInsert.run(
+          String(s.chatId ?? "").trim(),
+          String(s.chatName ?? "").trim(),
+          s.chatType === "group" ? "group" : "p2p",
+          contactName,
+          String(s.incomingText ?? "").trim(),
+          String(s.aiDraft ?? "").trim(),
+          finalReply,
+          s.wasEdited ? 1 : 0,
+          Math.max(0, Math.floor(Number(s.draftId ?? 0) || 0)),
+          createdAt,
+        );
+        importedSamples += 1;
+      }
+
+      return { importedMemories, importedContacts, importedSamples };
+    });
+
+    this.rebuildMemorySearchIndex();
+    return res;
+  }
+
   /**
    * Prune old terminal `/ai` command records (preserving queued/running/awaiting_confirm/committing).
    */

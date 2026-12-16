@@ -10,6 +10,7 @@ import {
   Sun,
   Terminal,
 } from "lucide-react";
+import type { UiMode } from "../../shared/schemas.js";
 import { Badge } from "./Badge";
 import { BrandIcon } from "./BrandIcon";
 
@@ -23,10 +24,15 @@ export type NavTab =
   | "settings"
   | "history";
 
-const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
+const NAV_ITEMS: Array<{
+  id: NavTab;
+  label: string;
+  icon: typeof Activity;
+  developerOnly?: boolean;
+}> = [
   { id: "overview", label: "总览与联调", icon: Activity },
   { id: "copilot", label: "飞书 AI 副驾", icon: Bot },
-  { id: "ai-commands", label: "/ai 代码助手", icon: Terminal },
+  { id: "ai-commands", label: "/ai 代码助手", icon: Terminal, developerOnly: true },
   { id: "memory", label: "数字记忆", icon: Brain },
   { id: "plugins", label: "插件中心", icon: LayoutGrid },
   { id: "rules", label: "过滤与隐私规则", icon: ShieldCheck },
@@ -37,6 +43,7 @@ const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
 export function Sidebar({
   activeTab,
   onSelectTab,
+  uiMode = "developer",
   platform,
   version,
   hostname,
@@ -46,6 +53,7 @@ export function Sidebar({
 }: {
   activeTab: NavTab;
   onSelectTab: (tab: NavTab) => void;
+  uiMode?: UiMode;
   platform: string;
   version: string;
   hostname: string;
@@ -55,6 +63,7 @@ export function Sidebar({
 }) {
   const platLabel =
     platform === "darwin" ? "macOS" : platform === "windows" ? "Windows" : platform || "...";
+  const visibleItems = NAV_ITEMS.filter((item) => uiMode === "developer" || !item.developerOnly);
 
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-zinc-200 bg-white px-4 py-5 dark:border-zinc-800 dark:bg-zinc-900 lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:border-r lg:border-b-0">
@@ -87,7 +96,7 @@ export function Sidebar({
       </div>
 
       <nav aria-label="主导航" className="mt-5 flex flex-1 flex-row gap-1 overflow-x-auto lg:flex-col">
-        {NAV_ITEMS.map(({ id, label, icon: Icon }) => {
+        {visibleItems.map(({ id, label, icon: Icon }) => {
           const active = activeTab === id;
           return (
             <button

@@ -6,6 +6,12 @@ import {
   type SafeAppConfig,
 } from "../shared/schemas.js";
 import type { Storage } from "./storage.js";
+import {
+  NOOP_SECRET_CIPHER,
+  protectSecret,
+  unprotectSecret,
+  type SecretCipher,
+} from "./core/secretStore.js";
 
 const CONFIG_KV_KEY = "app_config";
 const SECRET_KEEP_SENTINEL = "__KEEP_EXISTING__";
@@ -93,18 +99,27 @@ function configFromEnv(): AppConfig {
 
 export class ConfigManager {
   private storage: Storage;
+  private secretCipher: SecretCipher;
   private current: AppConfig;
 
-  constructor(storage: Storage) {
+  constructor(storage: Storage, secretCipher: SecretCipher = NOOP_SECRET_CIPHER) {
     this.storage = storage;
+    this.secretCipher = secretCipher;
     this.current = this.loadInitial();
+  }
+
+  private serializeForStorage(cfg: AppConfig): AppConfig {
+    const copy = structuredClone(cfg);
+    copy.feishu.appSecret = protectSecret(copy.feishu.appSecret, this.secretCipher);
+    copy.ai.apiKey = protectSecret(copy.ai.apiKey, this.secretCipher);
+    return copy;
   }
 
   private loadInitial(): AppConfig {
     const envCfg = configFromEnv();
     const saved = this.storage.getKv<Record<string, unknown>>(CONFIG_KV_KEY);
     if (!saved || typeof saved !== "object") {
-      this.storage.setKv(CONFIG_KV_KEY, envCfg);
+      this.storage.setKv(CONFIG_KV_KEY, this.serializeForStorage(envCfg));
       return envCfg;
     }
 
@@ -116,6 +131,15 @@ export class ConfigManager {
         parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
       );
     }
+
+    // Transparently decrypt OS-protected secrets (or safely clear undecryptable enc:v1: blobs)
+    const rawAppSecret = merged.feishu.appSecret;
+    const rawApiKey = merged.ai.apiKey;
+    const decAppSecret = unprotectSecret(rawAppSecret, this.secretCipher);
+    const decApiKey = unprotectSecret(rawApiKey, this.secretCipher);
+    merged.feishu.appSecret = decAppSecret.value;
+    merged.ai.apiKey = decApiKey.value;
+
     if (!merged.feishu.appId && envCfg.feishu.appId) merged.feishu.appId = envCfg.feishu.appId;
     if (!merged.feishu.appSecret && envCfg.feishu.appSecret) {
       merged.feishu.appSecret = envCfg.feishu.appSecret;
@@ -124,6 +148,16 @@ export class ConfigManager {
       merged.feishu.receiveId = envCfg.feishu.receiveId;
     }
     if (!merged.ai.apiKey && envCfg.ai.apiKey) merged.ai.apiKey = envCfg.ai.apiKey;
+
+    // Auto-upgrade legacy plaintext secrets on disk when OS encryption becomes available
+    if (
+      this.secretCipher.available &&
+      ((merged.feishu.appSecret && !decAppSecret.wasEncrypted) ||
+        (merged.ai.apiKey && !decApiKey.wasEncrypted))
+    ) {
+      this.storage.setKv(CONFIG_KV_KEY, this.serializeForStorage(merged));
+    }
+
     return merged;
   }
 
@@ -134,8 +168,20 @@ export class ConfigManager {
   save(next: AppConfig): AppConfig {
     const validated = AppConfigSchema.parse(next);
     this.current = validated;
-    this.storage.setKv(CONFIG_KV_KEY, validated);
+    this.storage.setKv(CONFIG_KV_KEY, this.serializeForStorage(validated));
     return validated;
+  }
+
+  exportSanitizedConfig(): Omit<AppConfig, "feishu" | "ai"> & {
+    feishu: Omit<AppConfig["feishu"], "appSecret"> & { appSecret: "" };
+    ai: Omit<AppConfig["ai"], "apiKey"> & { apiKey: "" };
+  } {
+    const clone = structuredClone(this.current);
+    return {
+      ...clone,
+      feishu: { ...clone.feishu, appSecret: "" },
+      ai: { ...clone.ai, apiKey: "" },
+    };
   }
 
   updateFromPatch(patch: Record<string, unknown>): AppConfig {

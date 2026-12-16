@@ -6,8 +6,10 @@ import {
   normalizeFeishuEmojiType,
   type CopilotChatType,
   type CopilotDraftRecord,
+  type CopilotFocusState,
   type CopilotRewriteStyle,
   type CopilotStatusResponse,
+  type FeishuCopilotConfig,
 } from "../../shared/schemas.js";
 import type { ConfigManager } from "../config.js";
 import { getRewriteStyleMeta, type AITriageClient } from "../core/ai.js";
@@ -91,6 +93,70 @@ export interface CopilotScanResult {
   drafts: CopilotDraftRecord[];
   message: string;
   error?: string;
+}
+
+const FOCUS_UNTIL_KV_KEY = "copilot_focus_until_ms";
+
+function parseClockMinutes(hhmm: string, fallbackMinutes: number): number {
+  const m = String(hhmm ?? "")
+    .trim()
+    .match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return fallbackMinutes;
+  const h = Number.parseInt(m[1], 10);
+  const min = Number.parseInt(m[2], 10);
+  if (h < 0 || h > 23 || min < 0 || min > 59) return fallbackMinutes;
+  return h * 60 + min;
+}
+
+export function evaluateCopilotFocusState(
+  cfg: Pick<
+    FeishuCopilotConfig,
+    "quietHoursEnabled" | "quietWorkStart" | "quietWorkEnd" | "quietWeekends"
+  >,
+  manualMutedUntilMs: number | null,
+  now: Date = new Date(),
+): CopilotFocusState {
+  const nowMs = now.getTime();
+  if (manualMutedUntilMs && manualMutedUntilMs > nowMs) {
+    return {
+      active: true,
+      reason: "manual",
+      mutedUntil: new Date(manualMutedUntilMs).toISOString(),
+      remainingMinutes: Math.max(1, Math.ceil((manualMutedUntilMs - nowMs) / 60_000)),
+    };
+  }
+  if (cfg.quietHoursEnabled) {
+    const day = now.getDay();
+    if (cfg.quietWeekends && (day === 0 || day === 6)) {
+      return {
+        active: true,
+        reason: "weekend",
+        mutedUntil: null,
+        remainingMinutes: 0,
+      };
+    }
+    const startMin = parseClockMinutes(cfg.quietWorkStart, 9 * 60);
+    const endMin = parseClockMinutes(cfg.quietWorkEnd, 20 * 60 + 30);
+    const curMin = now.getHours() * 60 + now.getMinutes();
+    const inWorkWindow =
+      startMin <= endMin
+        ? curMin >= startMin && curMin < endMin
+        : curMin >= startMin || curMin < endMin;
+    if (!inWorkWindow) {
+      return {
+        active: true,
+        reason: "off_hours",
+        mutedUntil: null,
+        remainingMinutes: 0,
+      };
+    }
+  }
+  return {
+    active: false,
+    reason: "none",
+    mutedUntil: null,
+    remainingMinutes: 0,
+  };
 }
 
 export class FeishuCopilotPlugin extends BasePlugin {
@@ -178,6 +244,28 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return { wsState: this.wsState, wsError: this.wsError };
   }
 
+  getFocusState(now: Date = new Date()): CopilotFocusState {
+    const untilMs = this.storage.getKv<number>(FOCUS_UNTIL_KV_KEY);
+    const validUntil = typeof untilMs === "number" && Number.isFinite(untilMs) ? untilMs : null;
+    if (validUntil && validUntil <= now.getTime()) {
+      this.storage.deleteKv(FOCUS_UNTIL_KV_KEY);
+    }
+    return evaluateCopilotFocusState(this.configManager.config.feishuCopilot, validUntil, now);
+  }
+
+  setFocusMute(minutes: number): CopilotFocusState {
+    const clean = Number.isFinite(minutes) ? Math.round(minutes) : 0;
+    if (clean <= 0) {
+      this.storage.deleteKv(FOCUS_UNTIL_KV_KEY);
+    } else {
+      const clamped = Math.min(24 * 60, clean);
+      this.storage.setKv(FOCUS_UNTIL_KV_KEY, Date.now() + clamped * 60_000);
+    }
+    const state = this.getFocusState();
+    this.bus.emit({ type: "copilot", data: { event: "focus_updated", focus: state } });
+    return state;
+  }
+
   getStatus(redirectCallbackUrl: string): CopilotStatusResponse {
     const ws = this.getWsState();
     return {
@@ -187,6 +275,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       webSender: this.webSender.getStatus(),
       plugin: this.info(),
       counts: this.storage.getCopilotDraftCounts(),
+      focus: this.getFocusState(),
       lastScanAt: this.lastScanAt,
       lastScanSummary: this.lastScanSummary,
       lastDigestAt: this.lastDigestAt,
@@ -1813,11 +1902,17 @@ export class FeishuCopilotPlugin extends BasePlugin {
         if (!shouldNotify) {
           skippedByAi += 1;
         }
-        const deferToDigest =
-          !isForceMention &&
+        const focusState = this.getFocusState();
+        const deferredByFocus =
+          focusState.active &&
           shouldNotify &&
-          finalUrgency === "low" &&
-          cfg.lowUrgencyDigestEnabled;
+          !(cfg.quietAllowUrgentMentions && (isForceMention || finalUrgency === "high"));
+        const deferToDigest =
+          deferredByFocus ||
+          (!isForceMention &&
+            shouldNotify &&
+            finalUrgency === "low" &&
+            cfg.lowUrgencyDigestEnabled);
 
         const mentionPrefix = hasDirectMention
           ? `[@我${entry.chat.isMuted ? "·免打扰群" : ""}] `
@@ -1838,9 +1933,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
           urgency: finalUrgency,
           aiSummary: aiRes.summary,
           aiReason: shouldNotify
-            ? deferToDigest
-              ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）${projectSuffix}`
-              : `${mentionPrefix}${aiRes.reason}${projectSuffix}`
+            ? deferredByFocus
+              ? `${mentionPrefix}${aiRes.reason}（专注/免打扰模式已暂存汇总队列）${projectSuffix}`
+              : deferToDigest
+                ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）${projectSuffix}`
+                : `${mentionPrefix}${aiRes.reason}${projectSuffix}`
             : `AI 判定低噪跳过：${aiRes.reason}`,
           suggestedReply: aiRes.suggestedReply,
           suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
@@ -2109,8 +2206,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
           const res = await this.scanUnreadMessages({ signal });
           this.lastError = null;
 
-          // Flush queued low-urgency digest automatically when interval elapses
-          if (cfg.lowUrgencyDigestEnabled) {
+          // Flush queued digest automatically when not in Focus/Quiet mode
+          const focusNow = this.getFocusState();
+          if (!focusNow.active && cfg.lowUrgencyDigestEnabled) {
             const intervalMs = Math.max(5, cfg.digestIntervalMinutes) * 60_000;
             if (this.lastDigestMs === 0) {
               this.lastDigestMs = Date.now();

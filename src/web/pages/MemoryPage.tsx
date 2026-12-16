@@ -144,6 +144,14 @@ export function MemoryPage({
   const [dailyRecapEnabled, setDailyRecapEnabled] = useState(false);
   const [dailyRecapTime, setDailyRecapTime] = useState("18:30");
 
+  const isDeveloperMode = (config?.ui?.mode ?? "developer") === "developer";
+
+  useEffect(() => {
+    if (!isDeveloperMode && subTab === "projects") {
+      setSubTab("memories");
+    }
+  }, [isDeveloperMode, subTab]);
+
   useEffect(() => {
     if (!config?.memory) return;
     const m = config.memory;
@@ -698,14 +706,27 @@ export function MemoryPage({
           </div>
         </div>
         <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">已关联本地工程 / 联系人</div>
+          <div className="text-xs text-zinc-500">
+            {isDeveloperMode ? "已关联本地工程 / 联系人" : "联系人风格画像"}
+          </div>
           <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-              {stats?.totalProjects ?? projects.length}
-            </span>
-            <span className="text-xs text-zinc-400">
-              工程 · {stats?.totalContacts ?? 0} 联系人画像
-            </span>
+            {isDeveloperMode ? (
+              <>
+                <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+                  {stats?.totalProjects ?? projects.length}
+                </span>
+                <span className="text-xs text-zinc-400">
+                  工程 · {stats?.totalContacts ?? 0} 联系人画像
+                </span>
+              </>
+            ) : (
+              <>
+                <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
+                  {stats?.totalContacts ?? 0}
+                </span>
+                <span className="text-xs text-zinc-400">个联系人 / 群风格画像</span>
+              </>
+            )}
           </div>
         </div>
       </div>
@@ -821,7 +842,9 @@ export function MemoryPage({
           {(
             [
               { id: "memories", label: "待办与记忆库", icon: BookMarked },
-              { id: "projects", label: "关联本地工程", icon: FolderGit2 },
+              ...(isDeveloperMode
+                ? [{ id: "projects" as const, label: "关联本地工程", icon: FolderGit2 }]
+                : []),
               { id: "contacts", label: "联系人风格画像", icon: Users },
               { id: "samples", label: "回复风格样本与策略", icon: MessageSquareQuote },
             ] as const
@@ -1780,22 +1803,26 @@ export function MemoryPage({
                   />
                   起草 / 改写回复时，自动注入我的真实风格样本与相关记忆
                 </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={injectProjectsIntoDrafts}
-                    onChange={(e) => setInjectProjectsIntoDrafts(e.target.checked)}
-                  />
-                  飞书消息自动关联本地工程与疑似文件
-                </label>
-                <label className="flex items-center gap-2">
-                  <input
-                    type="checkbox"
-                    checked={autoInvestigateOnDraft}
-                    onChange={(e) => setAutoInvestigateOnDraft(e.target.checked)}
-                  />
-                  命中本地工程提问时，自动查提交记录/代码并把真实答案直接填入草稿
-                </label>
+                {isDeveloperMode && (
+                  <>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={injectProjectsIntoDrafts}
+                        onChange={(e) => setInjectProjectsIntoDrafts(e.target.checked)}
+                      />
+                      飞书消息自动关联本地工程与疑似文件
+                    </label>
+                    <label className="flex items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={autoInvestigateOnDraft}
+                        onChange={(e) => setAutoInvestigateOnDraft(e.target.checked)}
+                      />
+                      命中本地工程提问时，自动查提交记录/代码并把真实答案直接填入草稿
+                    </label>
+                  </>
+                )}
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"

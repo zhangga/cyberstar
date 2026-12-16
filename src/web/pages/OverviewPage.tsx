@@ -9,21 +9,25 @@ import {
   RefreshCw,
   Rocket,
 } from "lucide-react";
-import type { EventRecord, OverviewResponse } from "../../shared/schemas.js";
+import type { EventRecord, OverviewResponse, SafeAppConfig, UiMode } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { EventRow } from "../components/EventRow";
 import type { NavTab } from "../components/Sidebar";
 
 export function OverviewPage({
   overview,
+  config,
   recentEvents,
   onRefresh,
+  onReloadConfig,
   onNavigate,
   onToast,
 }: {
   overview: OverviewResponse | null;
+  config: SafeAppConfig | null;
   recentEvents: EventRecord[];
   onRefresh: () => Promise<boolean>;
+  onReloadConfig: () => Promise<void>;
   onNavigate: (tab: NavTab) => void;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
@@ -32,7 +36,28 @@ export function OverviewPage({
   const [body, setBody] = useState("下午 2 点紧急评审上线方案，看到麻烦飞书回我一下！");
   const [dryRun, setDryRun] = useState(false);
   const [running, setRunning] = useState(false);
+  const [switchingMode, setSwitchingMode] = useState(false);
   const [lastResult, setLastResult] = useState<EventRecord | null>(null);
+  const uiMode: UiMode = config?.ui?.mode ?? "developer";
+
+  async function handleSwitchUiMode(nextMode: UiMode) {
+    if (nextMode === uiMode || switchingMode) return;
+    setSwitchingMode(true);
+    try {
+      await api.updateConfig({ ui: { mode: nextMode } });
+      await onReloadConfig();
+      onToast(
+        nextMode === "standard"
+          ? "已切换为「通用办公模式」（隐藏代码开发功能，界面更清爽）"
+          : "已切换为「研发工程师模式」（启用 /ai 代码助手与本地工程定位）",
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setSwitchingMode(false);
+    }
+  }
   const [guideOpenOverride, setGuideOpenOverride] = useState<boolean | null>(() => {
     try {
       const saved = localStorage.getItem("cyberstar-onboarding-open");
@@ -80,15 +105,19 @@ export function OverviewPage({
       actionLabel: "前往飞书副驾",
       target: "copilot",
     },
-    {
-      id: "projects",
-      title: "4. 登记本地代码工程（可选）",
-      desc: "关联常用本地仓库后，副驾自动排查代码位置，并支持飞书发 /ai 指令自动改代码验证。",
-      done: (overview?.projectCount ?? 0) > 0,
-      optional: true,
-      actionLabel: "去关联工程",
-      target: "memory",
-    },
+    ...(uiMode === "developer"
+      ? [
+          {
+            id: "projects",
+            title: "4. 登记本地代码工程（可选）",
+            desc: "关联常用本地仓库后，副驾自动排查代码位置，并支持飞书发 /ai 指令自动改代码验证。",
+            done: (overview?.projectCount ?? 0) > 0,
+            optional: true,
+            actionLabel: "去关联工程",
+            target: "memory" as NavTab,
+          },
+        ]
+      : []),
   ];
   const completedSteps = onboardingSteps.filter((s) => s.done).length;
   const coreReady =
@@ -178,7 +207,39 @@ export function OverviewPage({
           </button>
 
           {showGuideBody && (
-            <div className="grid gap-3 border-t border-blue-200/60 px-5 py-4 sm:grid-cols-2 dark:border-blue-500/20">
+            <div className="space-y-3 border-t border-blue-200/60 px-5 py-4 dark:border-blue-500/20">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200/60 bg-white/80 px-3.5 py-2.5 text-xs dark:border-blue-500/20 dark:bg-zinc-900/70">
+                <span className="font-medium text-zinc-700 dark:text-zinc-300">
+                  使用场景模式（可随时在设置中切换）：
+                </span>
+                <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 dark:border-zinc-700 dark:bg-zinc-800">
+                  <button
+                    type="button"
+                    disabled={switchingMode}
+                    onClick={() => void handleSwitchUiMode("standard")}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      uiMode === "standard"
+                        ? "bg-white text-blue-600 shadow-xs dark:bg-zinc-900 dark:text-blue-400"
+                        : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-100"
+                    }`}
+                  >
+                    通用办公模式（清爽）
+                  </button>
+                  <button
+                    type="button"
+                    disabled={switchingMode}
+                    onClick={() => void handleSwitchUiMode("developer")}
+                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      uiMode === "developer"
+                        ? "bg-white text-blue-600 shadow-xs dark:bg-zinc-900 dark:text-blue-400"
+                        : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-100"
+                    }`}
+                  >
+                    研发工程师模式（含代码与 /ai）
+                  </button>
+                </div>
+              </div>
+              <div className="grid gap-3 sm:grid-cols-2">
               {onboardingSteps.map((step) => (
                 <div
                   key={step.id}
@@ -216,6 +277,7 @@ export function OverviewPage({
                   </button>
                 </div>
               ))}
+              </div>
             </div>
           )}
         </div>

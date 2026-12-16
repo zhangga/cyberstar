@@ -12,6 +12,12 @@ import {
 } from "../../shared/schemas.js";
 import type { Storage } from "../storage.js";
 import { FeishuAPIError } from "./feishu.js";
+import {
+  NOOP_SECRET_CIPHER,
+  protectSecret,
+  unprotectSecret,
+  type SecretCipher,
+} from "./secretStore.js";
 
 const USER_AUTH_KV_KEY = "feishu_user_auth";
 
@@ -376,6 +382,7 @@ export class FeishuUserClient {
   constructor(
     private readonly getConfig: () => FeishuConfig,
     private readonly storage: Storage,
+    private readonly secretCipher: SecretCipher = NOOP_SECRET_CIPHER,
   ) {}
 
   private pruneSessions(): void {
@@ -417,11 +424,32 @@ export class FeishuUserClient {
     if (cfg.appId && raw.appId && raw.appId !== cfg.appId) {
       return null;
     }
-    return raw;
+    const decAccess = unprotectSecret(raw.accessToken, this.secretCipher);
+    const decRefresh = unprotectSecret(raw.refreshToken || "", this.secretCipher);
+    if (decAccess.undecryptable || !decAccess.value) {
+      return null;
+    }
+    const decoded: StoredUserAuth = {
+      ...raw,
+      accessToken: decAccess.value,
+      refreshToken: decRefresh.undecryptable ? "" : decRefresh.value,
+    };
+    if (
+      this.secretCipher.available &&
+      (!decAccess.wasEncrypted || (decoded.refreshToken && !decRefresh.wasEncrypted))
+    ) {
+      this.saveStoredAuth(decoded);
+    }
+    return decoded;
   }
 
   private saveStoredAuth(auth: StoredUserAuth): void {
-    this.storage.setKv(USER_AUTH_KV_KEY, auth);
+    const protectedAuth: StoredUserAuth = {
+      ...auth,
+      accessToken: protectSecret(auth.accessToken, this.secretCipher),
+      refreshToken: protectSecret(auth.refreshToken, this.secretCipher),
+    };
+    this.storage.setKv(USER_AUTH_KV_KEY, protectedAuth);
   }
 
   logout(): void {

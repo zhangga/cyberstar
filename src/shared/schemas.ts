@@ -163,6 +163,11 @@ export const FeishuCopilotConfigSchema = z.object({
   lowUrgencyDigestEnabled: z.boolean().default(true),
   digestIntervalMinutes: z.number().int().min(5).max(720).default(60),
   draftRetentionHours: z.number().int().min(0).max(720).default(24),
+  quietHoursEnabled: z.boolean().default(false),
+  quietWorkStart: z.string().default("09:00"),
+  quietWorkEnd: z.string().default("20:30"),
+  quietWeekends: z.boolean().default(true),
+  quietAllowUrgentMentions: z.boolean().default(true),
   replyDeliveryMode: ReplyDeliveryModeSchema.default("web_browser"),
   webMessengerUrl: z.string().default("https://www.feishu.cn/messenger/"),
   webBrowserChannel: WebBrowserChannelSchema.default("auto"),
@@ -202,8 +207,15 @@ export const AiCommandConfigSchema = z.object({
   extraSystemPrompt: z.string().default(""),
 });
 
+export const UiModeSchema = z.enum(["standard", "developer"]);
+
+export const UiConfigSchema = z.object({
+  mode: UiModeSchema.default("developer"),
+});
+
 export const AppConfigSchema = z.object({
   server: ServerConfigSchema.default({}),
+  ui: UiConfigSchema.default({}),
   feishu: FeishuConfigSchema.default({}),
   ai: AIConfigSchema.default({}),
   filters: FilterConfigSchema.default({}),
@@ -238,6 +250,8 @@ export type AiCommandVcsType = z.infer<typeof AiCommandVcsTypeSchema>;
 export type AiCommandSourceChannel = z.infer<typeof AiCommandSourceChannelSchema>;
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+export type UiMode = z.infer<typeof UiModeSchema>;
+export type UiConfig = z.infer<typeof UiConfigSchema>;
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>;
 export type AIConfig = z.infer<typeof AIConfigSchema>;
 export type FilterConfig = z.infer<typeof FilterConfigSchema>;
@@ -348,6 +362,8 @@ export interface OverviewResponse {
   aiReady: boolean;
   copilotAuthorized?: boolean;
   projectCount?: number;
+  secretEncryptionActive?: boolean;
+  secretEncryptionBackend?: string;
   stats: EventStats;
   plugins: PluginInfo[];
   macDiagnostics: MacDiagnostics;
@@ -446,6 +462,13 @@ export interface AppUpgradeSessionView {
   error?: string;
 }
 
+export interface CopilotFocusState {
+  active: boolean;
+  reason: "none" | "manual" | "off_hours" | "weekend";
+  mutedUntil: string | null;
+  remainingMinutes: number;
+}
+
 export interface CopilotStatusResponse {
   auth: SafeFeishuUserAuthStatus;
   wsState: string;
@@ -453,6 +476,7 @@ export interface CopilotStatusResponse {
   webSender: FeishuWebSenderStatus;
   plugin: PluginInfo | null;
   counts: CopilotDraftCounts;
+  focus?: CopilotFocusState;
   lastScanAt: string | null;
   lastScanSummary: string;
   lastDigestAt: string | null;
@@ -669,4 +693,27 @@ export interface AiCommandCounts {
   committed: number;
   completed: number;
   failed: number;
+}
+
+export interface CyberStarBackupPayload {
+  schemaVersion: 1;
+  exportedAt: string;
+  appVersion: string;
+  includesSecrets: false;
+  config: Omit<AppConfig, "feishu" | "ai"> & {
+    feishu: Omit<FeishuConfig, "appSecret"> & { appSecret: "" };
+    ai: Omit<AIConfig, "apiKey"> & { apiKey: "" };
+  };
+  memories: Array<Omit<MemoryRecord, "id">>;
+  contactProfiles: Array<Omit<ContactProfileRecord, "id">>;
+  replySamples: Array<Omit<ReplySampleRecord, "id">>;
+}
+
+export interface BackupRestoreResult {
+  ok: boolean;
+  mode: "merge" | "replace";
+  importedMemories: number;
+  importedContacts: number;
+  importedSamples: number;
+  configUpdated: boolean;
 }

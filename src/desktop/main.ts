@@ -8,12 +8,14 @@ import {
   dialog,
   Menu,
   nativeImage,
+  safeStorage,
   shell,
   Tray,
   type NativeImage,
 } from "electron";
 import type { DaemonServiceStatus } from "../shared/schemas.js";
 import { currentPlatformName } from "../server/core/plugin.js";
+import { NOOP_SECRET_CIPHER, type SecretCipher } from "../server/core/secretStore.js";
 import { resolveLogPath } from "../server/core/serviceManager.js";
 import { CYBERSTAR_VERSION, CyberStarRuntime } from "../server/runtime.js";
 import { createApp } from "../server/web/app.js";
@@ -33,6 +35,31 @@ let consoleUrl = "";
 let isQuitting = false;
 let hasShownTrayHint = false;
 let cleanupStarted = false;
+
+function createElectronSecretCipher(): SecretCipher {
+  try {
+    if (!safeStorage.isEncryptionAvailable()) {
+      return NOOP_SECRET_CIPHER;
+    }
+    const backend =
+      process.platform === "win32"
+        ? "Windows DPAPI"
+        : process.platform === "darwin"
+          ? "macOS Keychain"
+          : typeof safeStorage.getSelectedStorageBackend === "function"
+            ? safeStorage.getSelectedStorageBackend()
+            : "safeStorage";
+    return {
+      backend,
+      available: true,
+      encrypt: (plain: string) => safeStorage.encryptString(plain).toString("base64"),
+      decrypt: (base64Payload: string) =>
+        safeStorage.decryptString(Buffer.from(base64Payload, "base64")),
+    };
+  } catch {
+    return NOOP_SECRET_CIPHER;
+  }
+}
 
 function resolveDesktopDataDir(): string {
   const envDir = process.env.CYBERSTAR_DATA_DIR?.trim();
@@ -268,7 +295,16 @@ function refreshTrayMenu(): void {
   const dataDir = runtime.dataDir;
   const autostart = getDesktopAutostartStatus(dataDir);
   const pendingDrafts = runtime.storage.getCopilotDraftCounts().pending;
-  const statusLabel = pendingDrafts > 0 ? `待确认飞书草稿：${pendingDrafts} 条` : "后台守护运行中";
+  const focus = runtime.copilot.getFocusState();
+  const statusLabel = focus.active
+    ? focus.reason === "manual"
+      ? `专注静音中（剩余约 ${focus.remainingMinutes} 分钟）`
+      : focus.reason === "weekend"
+        ? "周末免打扰中"
+        : "非工作时段免打扰中"
+    : pendingDrafts > 0
+      ? `待确认飞书草稿：${pendingDrafts} 条`
+      : "后台守护运行中";
 
   tray.setToolTip(`${APP_NAME} v${CYBERSTAR_VERSION} · ${statusLabel}`);
   const menu = Menu.buildFromTemplate([
@@ -287,6 +323,34 @@ function refreshTrayMenu(): void {
           console.error("[Desktop] 手动扫描失败：", err);
         });
       },
+    },
+    {
+      label: focus.reason === "manual" ? `专注静音中（剩余 ${focus.remainingMinutes}m）` : "专注静音",
+      submenu: [
+        {
+          label: "专注静音 1 小时",
+          click: () => {
+            runtime?.copilot.setFocusMute(60);
+            refreshTrayMenu();
+          },
+        },
+        {
+          label: "专注静音 2 小时",
+          click: () => {
+            runtime?.copilot.setFocusMute(120);
+            refreshTrayMenu();
+          },
+        },
+        { type: "separator" },
+        {
+          label: "解除专注静音",
+          enabled: focus.reason === "manual",
+          click: () => {
+            runtime?.copilot.setFocusMute(0);
+            refreshTrayMenu();
+          },
+        },
+      ],
     },
     {
       label: `在系统浏览器中打开 (${consoleUrl.replace(/^http:\/\//, "")})`,
@@ -429,8 +493,9 @@ if (!gotLock) {
     try {
       const dataDir = resolveDesktopDataDir();
       attachFileLogger(resolveLogPath(dataDir));
+      const secretCipher = createElectronSecretCipher();
 
-      const rt = new CyberStarRuntime({ dataDir });
+      const rt = new CyberStarRuntime({ dataDir, secretCipher });
       runtime = rt;
       await rt.start();
 
@@ -470,9 +535,14 @@ if (!gotLock) {
 
       if (SMOKE_TEST) {
         const res = await fetch(`${consoleUrl}/api/overview`);
-        const ov = (await res.json()) as { version?: string; plugins?: unknown[] };
+        const ov = (await res.json()) as {
+          version?: string;
+          plugins?: unknown[];
+          secretEncryptionActive?: boolean;
+          secretEncryptionBackend?: string;
+        };
         console.log(
-          `DESKTOP_SMOKE_OK status=${res.status} version=${ov.version ?? ""} plugins=${ov.plugins?.length ?? 0} port=${bound.port}`,
+          `DESKTOP_SMOKE_OK status=${res.status} version=${ov.version ?? ""} plugins=${ov.plugins?.length ?? 0} port=${bound.port} secretEnc=${Boolean(ov.secretEncryptionActive)} backend=${ov.secretEncryptionBackend ?? "none"}`,
         );
         isQuitting = true;
         await shutdownAll();
