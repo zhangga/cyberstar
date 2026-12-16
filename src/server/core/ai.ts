@@ -9,6 +9,7 @@ import type {
   CopilotChatType,
   CopilotDraftResult,
   CopilotRewriteStyle,
+  MemoryCategory,
   NotificationEvent,
   Urgency,
 } from "../../shared/schemas.js";
@@ -574,6 +575,7 @@ export class AITriageClient {
     extraInstruction?: string;
     rewriteStyle?: CopilotRewriteStyle;
     mentionHint?: string;
+    memoryContext?: string;
   }): Promise<CopilotDraftResult> {
     const cfg = this.getConfig();
     const preview = input.messageText.replace(/\s+/g, " ").trim();
@@ -622,6 +624,7 @@ export class AITriageClient {
       `会话名称: ${input.chatName || "(未命名会话)"}\n` +
       `发送人: ${input.senderName || "未知发送人"}\n` +
       (input.mentionHint ? `提醒标记: ${input.mentionHint}\n` : "") +
+      (input.memoryContext ? `\n${input.memoryContext}\n\n` : "") +
       (contextLines ? `最近上下文:\n${contextLines}\n` : "") +
       `最新未读消息:\n${input.messageText}\n` +
       (combinedInstruction ? `\n用户改写要求: ${combinedInstruction}\n` : "");
@@ -657,6 +660,86 @@ export class AITriageClient {
         suggestedReply: fallbackReply,
         reason: `AI 草稿生成异常已降级为默认模板（${label}）`,
       };
+    }
+  }
+
+  async extractMemoriesFromConversation(input: {
+    chatName: string;
+    chatType: CopilotChatType;
+    contactName: string;
+    incomingText: string;
+    userReply?: string;
+  }): Promise<
+    Array<{
+      category: MemoryCategory;
+      title: string;
+      content: string;
+      dueText: string;
+      importance: Urgency;
+      tags: string[];
+    }>
+  > {
+    if (!this.isReady()) return [];
+
+    const systemPrompt =
+      "你是个人数字记忆提炼助手。请从下面的飞书工作对话中，仅提取真正值得长期记住的「我的承诺/待办任务(commitment)」「重要项目事实(fact)」「沟通/个人偏好(preference)」。\n" +
+      "普通寒暄、收到/好的、无后续动作的闲聊请返回空数组 items: []，宁缺毋滥。\n" +
+      "严格返回 JSON（不要包含 Markdown 代码块）：\n" +
+      '{"items":[{"category":"commitment"|"fact"|"preference","title":"不超过36字的简洁中文标题","content":"补充上下文要点","due_text":"截止时间原文如明早10点前，没有则为空字符串","importance":"high"|"normal"|"low","tags":["标签1"]}]}';
+
+    const userPrompt =
+      `会话：${input.chatType === "p2p" ? "单聊" : `群聊 ${input.chatName}`}（联系人：${input.contactName}）\n` +
+      `对方消息：\n${input.incomingText.slice(0, 600)}\n` +
+      (input.userReply ? `\n我实际发出的回复：\n${input.userReply.slice(0, 400)}\n` : "");
+
+    try {
+      const raw = await this.completeText({
+        systemPrompt,
+        userPrompt,
+        temperature: 0.1,
+      });
+      const parsed = extractJsonObject(raw);
+      const list = Array.isArray(parsed.items) ? parsed.items : [];
+      const results: Array<{
+        category: MemoryCategory;
+        title: string;
+        content: string;
+        dueText: string;
+        importance: Urgency;
+        tags: string[];
+      }> = [];
+
+      for (const entry of list.slice(0, 3)) {
+        if (!entry || typeof entry !== "object") continue;
+        const item = entry as Record<string, unknown>;
+        const title = String(item.title ?? "").trim();
+        if (!title) continue;
+        const rawCat = String(item.category ?? "fact");
+        const category: MemoryCategory =
+          rawCat === "commitment" ||
+          rawCat === "fact" ||
+          rawCat === "preference" ||
+          rawCat === "contact_note"
+            ? rawCat
+            : "fact";
+        const rawImp = String(item.importance ?? "normal");
+        const importance: Urgency =
+          rawImp === "high" || rawImp === "normal" || rawImp === "low" ? rawImp : "normal";
+        const tags = Array.isArray(item.tags)
+          ? item.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 4)
+          : [];
+        results.push({
+          category,
+          title: title.slice(0, 80),
+          content: String(item.content ?? "").trim().slice(0, 400),
+          dueText: String(item.due_text ?? "").trim().slice(0, 40),
+          importance,
+          tags,
+        });
+      }
+      return results;
+    } catch {
+      return [];
     }
   }
 }

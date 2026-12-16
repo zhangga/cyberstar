@@ -6,7 +6,7 @@ import type { FeishuClient } from "./feishu.js";
 import { buildDisplayBody, evaluateRules } from "./filters.js";
 
 export type StreamMessage = {
-  type: "event" | "status" | "copilot";
+  type: "event" | "status" | "copilot" | "memory";
   data: unknown;
 };
 

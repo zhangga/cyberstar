@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Code2,
   ExternalLink,
   Globe,
   Inbox,
@@ -27,6 +28,7 @@ import type {
   CopilotStatusResponse,
   DaemonServiceStatus,
   DeviceAuthSessionView,
+  ProjectInvestigationResult,
   ReplyDeliveryMode,
   SafeAppConfig,
   WebBrowserChannel,
@@ -77,6 +79,7 @@ export function CopilotPage({
   const [draftInboxOpen, setDraftInboxOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [editMap, setEditMap] = useState<Record<number, string>>({});
+  const [investigateMap, setInvestigateMap] = useState<Record<number, ProjectInvestigationResult>>({});
   const [busy, setBusy] = useState<string | null>(null);
 
   // Device OAuth & App Upgrade active sessions
@@ -488,6 +491,30 @@ export function CopilotPage({
       await api.dismissCopilotDraft(id);
       onToast(`草稿 #${id} 已忽略`, "ok");
       await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleInvestigateDraft(d: CopilotDraftRecord) {
+    setBusy(`inv-${d.id}`);
+    try {
+      const res = await api.investigateLocalProjects({
+        question: d.originalText,
+        chatName: d.chatName,
+        senderName: d.senderName,
+      });
+      setInvestigateMap((prev) => ({ ...prev, [d.id]: res }));
+      if (res.ok) {
+        onToast(
+          `本地工程排查完成（${(res.durationMs / 1000).toFixed(1)}s，定位 ${res.locations.length} 处）`,
+          "ok",
+        );
+      } else {
+        onToast(res.error || "排查失败", "err");
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -1554,6 +1581,15 @@ export function CopilotPage({
                               <button
                                 type="button"
                                 disabled={busy !== null}
+                                onClick={() => void handleInvestigateDraft(d)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                              >
+                                <Code2 className="h-3.5 w-3.5" />
+                                {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
                                 onClick={() => void dismissDraft(d.id)}
                                 className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
                               >
@@ -1578,6 +1614,76 @@ export function CopilotPage({
                           )}
                         </div>
                       </div>
+
+                      {investigateMap[d.id] && (
+                        <div className="mt-3 space-y-2 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 text-xs dark:border-indigo-500/30 dark:bg-indigo-500/10">
+                          {!investigateMap[d.id].ok ? (
+                            <div className="text-rose-600 dark:text-rose-400">
+                              排查失败：{investigateMap[d.id].error}
+                            </div>
+                          ) : (
+                            <>
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-semibold text-indigo-900 dark:text-indigo-200">
+                                  🔍 {investigateMap[d.id].summary}
+                                </span>
+                                {investigateMap[d.id].suggestedReply && editable && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setEditMap((prev) => ({
+                                        ...prev,
+                                        [d.id]: investigateMap[d.id].suggestedReply,
+                                      }));
+                                      onToast("已将排查建议填入回复框", "ok");
+                                    }}
+                                    className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-700"
+                                  >
+                                    填入回复框
+                                  </button>
+                                )}
+                              </div>
+                              <div className="whitespace-pre-wrap text-[11px] text-zinc-700 dark:text-zinc-200">
+                                {investigateMap[d.id].analysis}
+                              </div>
+                              {investigateMap[d.id].locations.length > 0 && (
+                                <div className="flex flex-wrap gap-1.5">
+                                  {investigateMap[d.id].locations.map((loc, idx) => (
+                                    <button
+                                      key={`${loc.absPath}-${loc.line}-${idx}`}
+                                      type="button"
+                                      onClick={() =>
+                                        void api
+                                          .openProjectInEditor({
+                                            absPath: loc.absPath,
+                                            line: loc.line,
+                                            editor: "vscode",
+                                          })
+                                          .then(() =>
+                                            onToast(
+                                              `已在 VS Code 打开 ${loc.relPath}:${loc.line}`,
+                                              "ok",
+                                            ),
+                                          )
+                                          .catch((err) =>
+                                            onToast(
+                                              err instanceof Error ? err.message : String(err),
+                                              "err",
+                                            ),
+                                          )
+                                      }
+                                      className="inline-flex items-center gap-1 rounded bg-blue-600 px-2 py-0.5 font-mono text-[11px] font-medium text-white hover:bg-blue-700"
+                                    >
+                                      <Code2 className="h-3 w-3" />
+                                      {loc.project}/{loc.relPath}:{loc.line}
+                                    </button>
+                                  ))}
+                                </div>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      )}
                     </div>
                   );
                 })}

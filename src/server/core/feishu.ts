@@ -3,6 +3,7 @@ import type {
   CopilotDraftRecord,
   FeishuConfig,
   FeishuDomain,
+  MemoryRecapPayload,
   NotificationEvent,
   Urgency,
 } from "../../shared/schemas.js";
@@ -420,6 +421,25 @@ export class FeishuClient {
               tag: "button",
               type: "default",
               width: "fill",
+              text: { tag: "plain_text", content: "🔍 查本地工程" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "investigate", draftId: String(draft.id) },
+                },
+              ],
+            },
+          ],
+        },
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: "default",
+              width: "fill",
               text: { tag: "plain_text", content: "🙈 忽略此条" },
               behaviors: [
                 {
@@ -723,6 +743,92 @@ export class FeishuClient {
           ],
         },
       ],
+    };
+  }
+
+  static buildMemoryRecapCard(
+    recap: MemoryRecapPayload,
+    opts: { consoleUrl?: string } = {},
+  ): Record<string, unknown> {
+    const elements: Array<Record<string, unknown>> = [];
+
+    elements.push({
+      tag: "markdown",
+      content:
+        `**今日数字足迹：** 发出回复 **${recap.todaySentReplies}** 条 · 新建草稿 **${recap.todayDraftsCreated}** 条 · 待确认 **${recap.pendingDrafts}** 条\n` +
+        `**记忆沉淀：** 今日新增记忆 **${recap.todayMemoriesAdded}** 条 · 学习回复样本 **${recap.todaySamplesLearned}** 条`,
+    });
+
+    elements.push({ tag: "hr" });
+
+    if (recap.openCommitments.length === 0) {
+      elements.push({
+        tag: "markdown",
+        content: "✅ **未闭环承诺与待办：** 当前全部清零，今天收尾很干净！",
+      });
+    } else {
+      const lines = recap.openCommitments.slice(0, 8).map((m, idx) => {
+        const icon = m.importance === "high" ? "🔴" : "📌";
+        const who = m.contactName ? `（${m.contactName}）` : "";
+        const due = m.dueText ? ` · ⏰ ${m.dueText}` : "";
+        return `${idx + 1}. ${icon} **${m.title}**${who}${due}`;
+      });
+      elements.push({
+        tag: "markdown",
+        content: `**未闭环承诺与待办（共 ${recap.openCommitments.length} 项）：**\n${lines.join("\n")}`,
+      });
+    }
+
+    if (recap.recentContacts.length > 0) {
+      const contactLine = recap.recentContacts
+        .slice(0, 5)
+        .map((c) => `${c.contactName}(${c.sampleCount}样本)`)
+        .join(" · ");
+      elements.push({
+        tag: "markdown",
+        content: `<font color='grey'>近期风格画像：${contactLine}</font>`,
+      });
+    }
+
+    if (opts.consoleUrl) {
+      elements.push({
+        tag: "button",
+        text: { tag: "plain_text", content: "打开 CyberStar 数字记忆库" },
+        type: "primary",
+        size: "small",
+        behaviors: [{ type: "open_url", default_url: opts.consoleUrl }],
+      });
+    }
+
+    elements.push({
+      tag: "markdown",
+      content: `<font color='grey'>CyberStar 个人数字星体 · ${recap.dateLabel} 每日星图复盘</font>`,
+    });
+
+    return {
+      schema: "2.0",
+      config: { wide_screen_mode: true },
+      header: {
+        template: recap.openCommitments.length > 0 ? "indigo" : "green",
+        title: {
+          tag: "plain_text",
+          content: `✨ CyberStar 今日星图复盘 · ${recap.dateLabel}`,
+        },
+        text_tag_list: [
+          {
+            tag: "text_tag",
+            text: {
+              tag: "plain_text",
+              content:
+                recap.openCommitments.length > 0
+                  ? `${recap.openCommitments.length} 项待闭环`
+                  : "全部已清零",
+            },
+            color: recap.openCommitments.length > 0 ? "orange" : "green",
+          },
+        ],
+      },
+      body: { elements },
     };
   }
 

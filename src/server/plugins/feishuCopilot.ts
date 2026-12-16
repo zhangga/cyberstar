@@ -13,8 +13,25 @@ import type { EventBus } from "../core/bus.js";
 import { FeishuAPIError, FeishuClient } from "../core/feishu.js";
 import type { FeishuUserClient, FeishuUserMessageItem } from "../core/feishuUser.js";
 import type { FeishuWebSender } from "../core/feishuWebSender.js";
+import type { MemoryCore } from "../core/memory.js";
+import type { ProjectInvestigator } from "../core/projectInvestigator.js";
 import { BasePlugin } from "../core/plugin.js";
 import type { Storage } from "../storage.js";
+
+function shouldAutoInvestigateQuestion(text: string): boolean {
+  const clean = text.replace(/\s+/g, " ").trim();
+  if (clean.length < 4) return false;
+  if (/^(收到|好的|嗯|ok|okay|谢谢|感谢|明白了|了解|辛苦了)[!！。.~～]*$/i.test(clean)) {
+    return false;
+  }
+  return (
+    /[?？]|谁|哪|什么|怎么|为啥|为什么|报错|异常|失败|崩|卡|提交|commit|svn|git|日志|版本|分支|改动|改了|代码|配置|接口|函数|文件|查一下|查下|看下|帮我看|定位|原因|排查/i.test(
+      clean,
+    ) ||
+    /[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|go|py|cpp|h|cs|java|json|yaml|yml|md|ps1|sh)/i.test(clean) ||
+    /[a-z][A-Z][a-z]/.test(clean)
+  );
+}
 
 function sleepWithAbort(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
@@ -90,6 +107,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
     private readonly feishuUser: FeishuUserClient,
     private readonly webSender: FeishuWebSender,
     private readonly ai: AITriageClient,
+    private readonly memory?: MemoryCore,
+    private readonly investigator?: ProjectInvestigator,
   ) {
     super(configManager, storage, bus);
   }
@@ -323,6 +342,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
       };
     }
 
+    if (actionKind === "investigate") {
+      if (!this.investigator) {
+        return { toast: { type: "warning", content: "本地工程排查引擎未启用" } };
+      }
+      void this.investigateAndPatchDraft(draft.id).catch(() => {});
+      return {
+        toast: { type: "info", content: "正在只读排查本地关联工程并更新卡片..." },
+      };
+    }
+
     if (actionKind === "rewrite") {
       const rawStyle = String(actionValue.style ?? "");
       const style: CopilotRewriteStyle =
@@ -507,6 +536,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
 
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
+      if (this.memory) {
+        void this.memory.onReplySent(updated).catch(() => {});
+      }
       return updated;
     } catch (err) {
       const errorMessage = err instanceof Error ? err.message : String(err);
@@ -569,6 +601,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
 
+    const memCtx = this.memory?.buildDraftMemoryContext({
+      chatId: draft.chatId,
+      chatName: draft.chatName,
+      chatType: draft.chatType,
+      senderName: draft.senderName,
+      messageText: draft.originalText,
+    });
+
     const aiRes = await this.ai.draftFeishuReply({
       chatName: draft.chatName,
       chatType: draft.chatType,
@@ -578,6 +618,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
       extraInstruction,
       rewriteStyle,
+      memoryContext: memCtx?.promptBlock,
     });
 
     const updated = this.storage.updateCopilotDraft(draft.id, {
@@ -606,6 +647,51 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
     }
 
+    this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
+    return updated;
+  }
+
+  async investigateAndPatchDraft(draftId: number): Promise<CopilotDraftRecord | null> {
+    if (!this.investigator) return null;
+    const draft = this.storage.getCopilotDraft(draftId);
+    if (!draft) return null;
+
+    const inv = await this.investigator.investigate({
+      question: draft.originalText,
+      chatName: draft.chatName,
+      senderName: draft.senderName,
+      maxSteps: 6,
+    });
+    if (!inv.ok) {
+      return draft;
+    }
+
+    const locText =
+      inv.locations.length > 0
+        ? ` · 定位：${inv.locations
+            .slice(0, 2)
+            .map((l) => `${l.project}/${l.relPath}:${l.line}`)
+            .join("、")}`
+        : "";
+    const projNames = inv.projectsInspected.map((p) => p.name).join("、");
+    const updated = this.storage.updateCopilotDraft(draft.id, {
+      aiSummary: inv.summary || draft.aiSummary,
+      aiReason: `🔍 已查本地工程 ${projNames}（${inv.steps.length}步）${locText}`,
+      suggestedReply: inv.suggestedReply || draft.suggestedReply,
+      editedReply: "",
+    });
+    if (!updated) return null;
+
+    if (updated.cardMessageId && updated.status === "pending" && this.feishu.isConfigured()) {
+      try {
+        await this.feishu.patchCard(
+          updated.cardMessageId,
+          FeishuClient.buildCopilotDraftCard(updated, this.configManager.config.feishu.domain),
+        );
+      } catch {
+        // Ignore patch error
+      }
+    }
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
   }
@@ -881,16 +967,87 @@ export class FeishuCopilotPlugin extends BasePlugin {
             ? `对方在消息中 @了所有人${entry.chat.isMuted ? "（免打扰群因 @所有人 放行）" : ""}`
             : "";
 
-        const aiRes = await this.ai.draftFeishuReply({
+        const memCtx = this.memory?.buildDraftMemoryContext({
+          chatId: entry.chat.chatId,
           chatName: entry.chat.name,
           chatType: entry.chat.chatType,
           senderName: anchor.senderName || entry.chat.name,
           messageText: combinedText,
-          recentContext,
-          urgentKeywords: this.configManager.config.filters.urgentKeywords,
-          customSystemPrompt: cfg.systemPrompt,
-          mentionHint,
         });
+
+        const memCfg = this.configManager.config.memory;
+        const canAutoInvestigate = Boolean(
+          this.investigator &&
+            memCfg.enabled &&
+            memCfg.injectProjectsIntoDrafts &&
+            memCfg.autoInvestigateOnDraft &&
+            (memCtx?.matchedProjects.length ?? 0) > 0 &&
+            this.ai.isReady() &&
+            shouldAutoInvestigateQuestion(combinedText),
+        );
+
+        let aiRes: {
+          shouldNotify: boolean;
+          urgency: "high" | "normal" | "low";
+          summary: string;
+          suggestedReply: string;
+          reason: string;
+        };
+        let autoInvTag = "";
+
+        if (canAutoInvestigate && this.investigator && memCtx) {
+          const inv = await this.investigator.investigate({
+            question: combinedText,
+            chatName: entry.chat.name,
+            senderName: anchor.senderName || entry.chat.name,
+            projectIds: memCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
+            maxSteps: 5,
+          });
+          if (inv.ok && inv.suggestedReply) {
+            const urgentHit = this.configManager.config.filters.urgentKeywords.some(
+              (kw) => kw.trim() && combinedText.includes(kw.trim()),
+            );
+            const locStr =
+              inv.locations.length > 0
+                ? `（${inv.locations
+                    .slice(0, 2)
+                    .map((l) => `${l.relPath}:${l.line}`)
+                    .join("、")}）`
+                : "";
+            autoInvTag = `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`;
+            aiRes = {
+              shouldNotify: true,
+              urgency: isForceMention || urgentHit ? "high" : "normal",
+              summary: inv.summary || combinedText.slice(0, 50),
+              suggestedReply: inv.suggestedReply,
+              reason: autoInvTag,
+            };
+          } else {
+            aiRes = await this.ai.draftFeishuReply({
+              chatName: entry.chat.name,
+              chatType: entry.chat.chatType,
+              senderName: anchor.senderName || entry.chat.name,
+              messageText: combinedText,
+              recentContext,
+              urgentKeywords: this.configManager.config.filters.urgentKeywords,
+              customSystemPrompt: cfg.systemPrompt,
+              mentionHint,
+              memoryContext: memCtx.promptBlock,
+            });
+          }
+        } else {
+          aiRes = await this.ai.draftFeishuReply({
+            chatName: entry.chat.name,
+            chatType: entry.chat.chatType,
+            senderName: anchor.senderName || entry.chat.name,
+            messageText: combinedText,
+            recentContext,
+            urgentKeywords: this.configManager.config.filters.urgentKeywords,
+            customSystemPrompt: cfg.systemPrompt,
+            mentionHint,
+            memoryContext: memCtx?.promptBlock,
+          });
+        }
 
         const nowIso = new Date().toISOString();
         // Hard guarantee: @me (and optional @all) are NEVER suppressed by AI or buried in digest queue
@@ -910,6 +1067,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           : hasMentionAllHit
             ? `[@所有人${entry.chat.isMuted ? "·免打扰群" : ""}] `
             : "";
+        const projectSuffix = !autoInvTag && memCtx?.projectHint ? ` · ${memCtx.projectHint}` : "";
 
         let draft = this.storage.insertCopilotDraft({
           feishuMessageId: anchor.messageId,
@@ -924,8 +1082,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
           aiSummary: aiRes.summary,
           aiReason: shouldNotify
             ? deferToDigest
-              ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）`
-              : `${mentionPrefix}${aiRes.reason}`
+              ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）${projectSuffix}`
+              : `${mentionPrefix}${aiRes.reason}${projectSuffix}`
             : `AI 判定低噪跳过：${aiRes.reason}`,
           suggestedReply: aiRes.suggestedReply,
           editedReply: "",
@@ -944,6 +1102,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
           unreadInChat.map((m) => m.messageId),
           draft.id,
         );
+
+        if (this.memory && draft.urgency === "high" && shouldNotify) {
+          void this.memory.onIncomingImportantDraft(draft).catch(() => {});
+        }
 
         if (shouldNotify && !deferToDigest && !opts.dryRun && this.feishu.canSend()) {
           try {
@@ -1006,20 +1168,89 @@ export class FeishuCopilotPlugin extends BasePlugin {
       (input.messageText ?? "").trim() ||
       "下午 3 点的版本评审你能准时参加吗？另外接口文档这边需要你确认一下字段改动。";
 
-    const aiRes = await this.ai.draftFeishuReply({
+    const memCtx = this.memory?.buildDraftMemoryContext({
       chatName,
       chatType,
       senderName,
       messageText,
-      urgentKeywords: this.configManager.config.filters.urgentKeywords,
-      customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
     });
+
+    const memCfg = this.configManager.config.memory;
+    const canAutoInvestigate = Boolean(
+      this.investigator &&
+        memCfg.enabled &&
+        memCfg.injectProjectsIntoDrafts &&
+        memCfg.autoInvestigateOnDraft &&
+        (memCtx?.matchedProjects.length ?? 0) > 0 &&
+        this.ai.isReady() &&
+        shouldAutoInvestigateQuestion(messageText),
+    );
+
+    let aiRes: {
+      shouldNotify: boolean;
+      urgency: "high" | "normal" | "low";
+      summary: string;
+      suggestedReply: string;
+      reason: string;
+    };
+    let autoInvUsed = false;
+
+    if (canAutoInvestigate && this.investigator && memCtx) {
+      const inv = await this.investigator.investigate({
+        question: messageText,
+        chatName,
+        senderName,
+        projectIds: memCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
+        maxSteps: 5,
+      });
+      if (inv.ok && inv.suggestedReply) {
+        autoInvUsed = true;
+        const urgentHit = this.configManager.config.filters.urgentKeywords.some(
+          (kw) => kw.trim() && messageText.includes(kw.trim()),
+        );
+        const locStr =
+          inv.locations.length > 0
+            ? `（${inv.locations
+                .slice(0, 2)
+                .map((l) => `${l.relPath}:${l.line}`)
+                .join("、")}）`
+            : "";
+        aiRes = {
+          shouldNotify: true,
+          urgency: urgentHit ? "high" : "normal",
+          summary: inv.summary || messageText.slice(0, 50),
+          suggestedReply: inv.suggestedReply,
+          reason: `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`,
+        };
+      } else {
+        aiRes = await this.ai.draftFeishuReply({
+          chatName,
+          chatType,
+          senderName,
+          messageText,
+          urgentKeywords: this.configManager.config.filters.urgentKeywords,
+          customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
+          memoryContext: memCtx.promptBlock,
+        });
+      }
+    } else {
+      aiRes = await this.ai.draftFeishuReply({
+        chatName,
+        chatType,
+        senderName,
+        messageText,
+        urgentKeywords: this.configManager.config.filters.urgentKeywords,
+        customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
+        memoryContext: memCtx?.promptBlock,
+      });
+    }
 
     const cfg = this.configManager.config.feishuCopilot;
     const deferToDigest = Boolean(
       input.respectDigest && aiRes.urgency === "low" && cfg.lowUrgencyDigestEnabled,
     );
 
+    const simProjectSuffix = !autoInvUsed && memCtx?.projectHint ? ` · ${memCtx.projectHint}` : "";
     const nowIso = new Date().toISOString();
     let draft = this.storage.insertCopilotDraft({
       feishuMessageId: `sim_${crypto.randomBytes(8).toString("hex")}`,
@@ -1032,7 +1263,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
       messageCreatedAt: nowIso,
       urgency: aiRes.urgency,
       aiSummary: aiRes.summary,
-      aiReason: deferToDigest ? `${aiRes.reason}（低优已收入定时汇总队列）` : aiRes.reason,
+      aiReason: deferToDigest
+        ? `${aiRes.reason}（低优已收入定时汇总队列）${simProjectSuffix}`
+        : `${aiRes.reason}${simProjectSuffix}`,
       suggestedReply: aiRes.suggestedReply,
       editedReply: "",
       cardMessageId: "",
@@ -1108,6 +1341,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
             } else if (Date.now() - this.lastDigestMs >= intervalMs) {
               await this.flushLowUrgencyDigest().catch(() => {});
             }
+          }
+
+          // Run scheduled daily starlight recap card once per day after configured HH:mm
+          if (this.memory) {
+            await this.memory.maybeRunScheduledDailyRecap().catch(() => {});
           }
 
           this.statusMessage = `${res.message}（WS 长连接：${this.getWsState().wsState}）`;

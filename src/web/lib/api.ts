@@ -1,5 +1,7 @@
 import type {
   AppUpgradeSessionView,
+  ContactProfileRecord,
+  CopilotChatType,
   CopilotDraftCounts,
   CopilotDraftRecord,
   CopilotRewriteStyle,
@@ -9,10 +11,23 @@ import type {
   EventRecord,
   EventStats,
   FeishuWebSenderStatus,
+  LocalProjectRecord,
+  MemoryCategory,
+  MemoryRecapPayload,
+  MemoryRecord,
+  MemoryStats,
+  MemoryStatus,
   OverviewResponse,
   PluginInfo,
+  PreferredEditor,
+  ProjectCodeSearchHit,
+  ProjectInvestigationEngine,
+  ProjectInvestigationResult,
+  ProjectMatchHit,
+  ReplySampleRecord,
   SafeAppConfig,
   SafeFeishuUserAuthStatus,
+  Urgency,
 } from "../../shared/schemas.js";
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
@@ -273,4 +288,222 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),
+
+  // ---- Digital Memory Core ----
+
+  listMemories: (
+    params: {
+      category?: string;
+      status?: string;
+      search?: string;
+      contactName?: string;
+      limit?: number;
+    } = {},
+  ) => {
+    const q = new URLSearchParams();
+    if (params.category && params.category !== "all") q.set("category", params.category);
+    if (params.status && params.status !== "all") q.set("status", params.status);
+    if (params.search?.trim()) q.set("search", params.search.trim());
+    if (params.contactName?.trim()) q.set("contactName", params.contactName.trim());
+    if (params.limit) q.set("limit", String(params.limit));
+    return request<{ items: MemoryRecord[]; stats: MemoryStats }>(
+      `/api/memory/items?${q.toString()}`,
+    );
+  },
+  createMemory: (payload: {
+    category: MemoryCategory;
+    title: string;
+    content?: string;
+    contactName?: string;
+    chatName?: string;
+    dueText?: string;
+    importance?: Urgency;
+    tags?: string[];
+  }) =>
+    request<{ ok: boolean; item: MemoryRecord; stats: MemoryStats }>("/api/memory/items", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateMemory: (
+    id: number,
+    patch: Partial<{
+      category: MemoryCategory;
+      title: string;
+      content: string;
+      contactName: string;
+      chatName: string;
+      dueText: string;
+      status: MemoryStatus;
+      importance: Urgency;
+      tags: string[];
+    }>,
+  ) =>
+    request<{ ok: boolean; item: MemoryRecord; stats: MemoryStats }>(`/api/memory/items/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteMemory: (id: number) =>
+    request<{ ok: boolean; stats: MemoryStats }>(`/api/memory/items/${id}`, {
+      method: "DELETE",
+    }),
+  listMemoryContacts: (search = "") => {
+    const q = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
+    return request<{ items: ContactProfileRecord[] }>(`/api/memory/contacts${q}`);
+  },
+  upsertMemoryContact: (payload: {
+    contactName: string;
+    chatType?: CopilotChatType;
+    relationship?: string;
+    tonePreference?: string;
+    notes?: string;
+  }) =>
+    request<{ ok: boolean; item: ContactProfileRecord }>("/api/memory/contacts", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateMemoryContact: (
+    id: number,
+    patch: Partial<{
+      contactName: string;
+      chatType: CopilotChatType;
+      relationship: string;
+      tonePreference: string;
+      notes: string;
+    }>,
+  ) =>
+    request<{ ok: boolean; item: ContactProfileRecord }>(`/api/memory/contacts/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteMemoryContact: (id: number) =>
+    request<{ ok: boolean }>(`/api/memory/contacts/${id}`, { method: "DELETE" }),
+  listMemorySamples: (contactName = "") => {
+    const q = contactName.trim() ? `?contactName=${encodeURIComponent(contactName.trim())}` : "";
+    return request<{ items: ReplySampleRecord[] }>(`/api/memory/samples${q}`);
+  },
+  deleteMemorySample: (id: number) =>
+    request<{ ok: boolean }>(`/api/memory/samples/${id}`, { method: "DELETE" }),
+  bootstrapMemory: () =>
+    request<{ ok: boolean; importedSamples: number; updatedContacts: number; stats: MemoryStats }>(
+      "/api/memory/bootstrap",
+      { method: "POST" },
+    ),
+  sendDailyMemoryRecap: (dryRun = false) =>
+    request<{ ok: boolean; recap: MemoryRecapPayload; cardMessageId: string; message: string }>(
+      "/api/memory/recap/send",
+      {
+        method: "POST",
+        body: JSON.stringify({ dryRun }),
+      },
+    ),
+  previewMemoryRecall: (payload: {
+    chatName?: string;
+    chatType?: CopilotChatType;
+    senderName?: string;
+    messageText?: string;
+  }) =>
+    request<{
+      ok: boolean;
+      promptBlock: string;
+      usedSamples: number;
+      usedMemories: number;
+      contactProfile: ContactProfileRecord | null;
+      matchedProjects: ProjectMatchHit[];
+      projectHint: string;
+    }>("/api/memory/recall-preview", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  // ---- Local Projects ----
+
+  listLocalProjects: () =>
+    request<{ items: LocalProjectRecord[] }>("/api/memory/projects"),
+  addLocalProject: (payload: {
+    rootPath: string;
+    name?: string;
+    description?: string;
+    aliases?: string[];
+    boundChats?: string[];
+  }) =>
+    request<{ ok: boolean; item: LocalProjectRecord; stats: MemoryStats }>(
+      "/api/memory/projects",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
+  updateLocalProject: (
+    id: number,
+    patch: Partial<{
+      name: string;
+      description: string;
+      aliases: string[];
+      boundChats: string[];
+      enabled: boolean;
+    }>,
+  ) =>
+    request<{ ok: boolean; item: LocalProjectRecord }>(`/api/memory/projects/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteLocalProject: (id: number) =>
+    request<{ ok: boolean; stats: MemoryStats }>(`/api/memory/projects/${id}`, {
+      method: "DELETE",
+    }),
+  reindexLocalProject: (id: number) =>
+    request<{ ok: boolean; item: LocalProjectRecord }>(`/api/memory/projects/${id}/reindex`, {
+      method: "POST",
+    }),
+  discoverLocalProjects: (parentDir: string) =>
+    request<{
+      ok: boolean;
+      items: Array<{
+        name: string;
+        rootPath: string;
+        techStack: string[];
+        gitBranch: string;
+        alreadyRegistered: boolean;
+      }>;
+    }>("/api/memory/projects/discover", {
+      method: "POST",
+      body: JSON.stringify({ parentDir }),
+    }),
+  searchLocalProjects: (q: string, projectId?: number) => {
+    const params = new URLSearchParams({ q });
+    if (projectId) params.set("projectId", String(projectId));
+    return request<{ ok: boolean; items: ProjectCodeSearchHit[] }>(
+      `/api/memory/projects/search?${params.toString()}`,
+    );
+  },
+  investigateLocalProjects: (payload: {
+    question: string;
+    chatName?: string;
+    senderName?: string;
+    projectIds?: number[];
+    engine?: ProjectInvestigationEngine;
+    maxSteps?: number;
+  }) =>
+    request<ProjectInvestigationResult>("/api/memory/projects/investigate", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  normalizeLocalProjectAliases: () =>
+    request<{
+      ok: boolean;
+      changes: Array<{ id: number; name: string; before: string[]; after: string[] }>;
+      items: LocalProjectRecord[];
+    }>("/api/memory/projects/normalize-aliases", { method: "POST" }),
+  openProjectInEditor: (payload: {
+    absPath: string;
+    line?: number;
+    editor?: PreferredEditor;
+  }) =>
+    request<{ ok: boolean; openedPath: string; editor: PreferredEditor }>(
+      "/api/memory/projects/open",
+      {
+        method: "POST",
+        body: JSON.stringify(payload),
+      },
+    ),
 };

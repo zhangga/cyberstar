@@ -5,7 +5,10 @@ import { EventBus } from "./core/bus.js";
 import { FeishuClient } from "./core/feishu.js";
 import { FeishuUserClient } from "./core/feishuUser.js";
 import { FeishuWebSender } from "./core/feishuWebSender.js";
+import { MemoryCore } from "./core/memory.js";
 import { PluginManager } from "./core/plugin.js";
+import { LocalProjectIndex } from "./core/projectIndex.js";
+import { ProjectInvestigator } from "./core/projectInvestigator.js";
 import { FeishuCopilotPlugin } from "./plugins/feishuCopilot.js";
 import { MacWeChatWatcherPlugin } from "./plugins/macWechat.js";
 import { Storage } from "./storage.js";
@@ -21,6 +24,9 @@ export class CyberStarRuntime {
   readonly feishuWebSender: FeishuWebSender;
   readonly ai: AITriageClient;
   readonly bus: EventBus;
+  readonly projects: LocalProjectIndex;
+  readonly investigator: ProjectInvestigator;
+  readonly memory: MemoryCore;
   readonly plugins: PluginManager;
   readonly copilot: FeishuCopilotPlugin;
 
@@ -38,6 +44,16 @@ export class CyberStarRuntime {
     );
     this.ai = new AITriageClient(() => this.configManager.config.ai);
     this.bus = new EventBus(this.configManager, this.storage, this.feishu, this.ai);
+    this.projects = new LocalProjectIndex(this.storage, this.bus);
+    this.investigator = new ProjectInvestigator(this.configManager, this.storage, this.projects);
+    this.memory = new MemoryCore(
+      this.configManager,
+      this.storage,
+      this.ai,
+      this.feishu,
+      this.bus,
+      this.projects,
+    );
     this.plugins = new PluginManager();
 
     this.copilot = new FeishuCopilotPlugin(
@@ -48,6 +64,8 @@ export class CyberStarRuntime {
       this.feishuUser,
       this.feishuWebSender,
       this.ai,
+      this.memory,
+      this.investigator,
     );
 
     this.plugins.register(

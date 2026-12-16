@@ -4,6 +4,7 @@ import { api } from "./lib/api";
 import { Sidebar, type NavTab } from "./components/Sidebar";
 import { OverviewPage } from "./pages/OverviewPage";
 import { CopilotPage } from "./pages/CopilotPage";
+import { MemoryPage } from "./pages/MemoryPage";
 import { PluginsPage } from "./pages/PluginsPage";
 import { RulesPage } from "./pages/RulesPage";
 import { SettingsPage } from "./pages/SettingsPage";
@@ -68,6 +69,9 @@ export function App() {
       void loadAll();
       setRefreshSignal((n) => n + 1);
     });
+    es.addEventListener("memory", () => {
+      setRefreshSignal((n) => n + 1);
+    });
     es.onerror = () => setSseConnected(false);
     return () => es.close();
   }, [loadAll]);
@@ -97,6 +101,14 @@ export function App() {
         )}
         {tab === "copilot" && (
           <CopilotPage
+            config={config}
+            refreshSignal={refreshSignal}
+            onReloadApp={loadAll}
+            onToast={pushToast}
+          />
+        )}
+        {tab === "memory" && (
+          <MemoryPage
             config={config}
             refreshSignal={refreshSignal}
             onReloadApp={loadAll}

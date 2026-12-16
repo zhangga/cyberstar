@@ -607,6 +607,409 @@ export function createApp(rt: CyberStarRuntime): Hono {
     }
   });
 
+  // ---- Digital Memory Core APIs ----
+
+  app.get("/api/memory/items", (c) => {
+    const limit = Number.parseInt(c.req.query("limit") ?? "80", 10);
+    const items = rt.storage.listMemories({
+      category: c.req.query("category"),
+      status: c.req.query("status"),
+      contactName: c.req.query("contactName"),
+      chatId: c.req.query("chatId"),
+      search: c.req.query("search"),
+      limit: Number.isFinite(limit) ? limit : 80,
+    });
+    return c.json({
+      items,
+      stats: rt.storage.getMemoryStats(),
+    });
+  });
+
+  app.post("/api/memory/items", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        category?: "commitment" | "fact" | "preference" | "contact_note";
+        title?: string;
+        content?: string;
+        contactName?: string;
+        chatId?: string;
+        chatName?: string;
+        dueText?: string;
+        importance?: "high" | "normal" | "low";
+        tags?: string[];
+      };
+      const title = (body.title ?? "").trim();
+      if (!title) {
+        return c.json({ ok: false, error: "记忆标题不能为空" }, 400);
+      }
+      const category =
+        body.category === "commitment" ||
+        body.category === "fact" ||
+        body.category === "preference" ||
+        body.category === "contact_note"
+          ? body.category
+          : "fact";
+      const importance =
+        body.importance === "high" || body.importance === "normal" || body.importance === "low"
+          ? body.importance
+          : "normal";
+
+      const item = rt.storage.insertMemory({
+        category,
+        title,
+        content: body.content ?? "",
+        contactName: body.contactName ?? "",
+        chatId: body.chatId ?? "",
+        chatName: body.chatName ?? "",
+        sourceType: "manual",
+        sourceRef: "",
+        dueText: body.dueText ?? "",
+        status: "open",
+        importance,
+        tags: Array.isArray(body.tags) ? body.tags : [],
+      });
+      rt.bus.emit({ type: "memory", data: { event: "memory_created", id: item.id } });
+      return c.json({ ok: true, item, stats: rt.storage.getMemoryStats() });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.patch("/api/memory/items/:id", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效记忆 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json()) as {
+        category?: "commitment" | "fact" | "preference" | "contact_note";
+        title?: string;
+        content?: string;
+        contactName?: string;
+        chatName?: string;
+        dueText?: string;
+        status?: "open" | "done" | "archived";
+        importance?: "high" | "normal" | "low";
+        tags?: string[];
+      };
+      const updated = rt.storage.updateMemory(id, body);
+      if (!updated) {
+        return c.json({ ok: false, error: "记忆不存在" }, 404);
+      }
+      rt.bus.emit({ type: "memory", data: { event: "memory_updated", id } });
+      return c.json({ ok: true, item: updated, stats: rt.storage.getMemoryStats() });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.delete("/api/memory/items/:id", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效记忆 ID" }, 400);
+    }
+    const deleted = rt.storage.deleteMemory(id);
+    if (deleted) {
+      rt.bus.emit({ type: "memory", data: { event: "memory_deleted", id } });
+    }
+    return c.json({ ok: deleted, stats: rt.storage.getMemoryStats() });
+  });
+
+  app.get("/api/memory/contacts", (c) => {
+    const items = rt.storage.listContactProfiles({
+      search: c.req.query("search"),
+      limit: 120,
+    });
+    return c.json({ items });
+  });
+
+  app.post("/api/memory/contacts", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        chatId?: string;
+        contactName?: string;
+        chatType?: "p2p" | "group";
+        relationship?: string;
+        tonePreference?: string;
+        notes?: string;
+      };
+      const contactName = (body.contactName ?? "").trim();
+      if (!contactName) {
+        return c.json({ ok: false, error: "联系人或群名称不能为空" }, 400);
+      }
+      const item = rt.storage.upsertContactProfile({
+        chatId: body.chatId ?? "",
+        contactName,
+        chatType: body.chatType === "group" ? "group" : "p2p",
+        relationship: body.relationship ?? "",
+        tonePreference: body.tonePreference ?? "",
+        notes: body.notes ?? "",
+      });
+      rt.bus.emit({ type: "memory", data: { event: "contact_updated", id: item.id } });
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.patch("/api/memory/contacts/:id", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效联系人画像 ID" }, 400);
+    }
+    const body = (await c.req.json()) as {
+      contactName?: string;
+      chatType?: "p2p" | "group";
+      relationship?: string;
+      tonePreference?: string;
+      notes?: string;
+    };
+    const item = rt.storage.updateContactProfile(id, body);
+    if (!item) {
+      return c.json({ ok: false, error: "联系人画像不存在" }, 404);
+    }
+    rt.bus.emit({ type: "memory", data: { event: "contact_updated", id } });
+    return c.json({ ok: true, item });
+  });
+
+  app.delete("/api/memory/contacts/:id", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效联系人画像 ID" }, 400);
+    }
+    const deleted = rt.storage.deleteContactProfile(id);
+    return c.json({ ok: deleted });
+  });
+
+  app.get("/api/memory/samples", (c) => {
+    const limit = Number.parseInt(c.req.query("limit") ?? "60", 10);
+    const items = rt.storage.listReplySamples({
+      contactName: c.req.query("contactName"),
+      limit: Number.isFinite(limit) ? limit : 60,
+    });
+    return c.json({ items });
+  });
+
+  app.delete("/api/memory/samples/:id", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效样本 ID" }, 400);
+    }
+    return c.json({ ok: rt.storage.deleteReplySample(id) });
+  });
+
+  app.post("/api/memory/bootstrap", (c) => {
+    const res = rt.memory.bootstrapFromSentDrafts();
+    return c.json({
+      ok: true,
+      ...res,
+      stats: rt.storage.getMemoryStats(),
+    });
+  });
+
+  app.post("/api/memory/recap/send", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+      const res = await rt.memory.sendDailyRecap({ dryRun: Boolean(body.dryRun) });
+      return c.json(res);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/memory/recall-preview", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      chatId?: string;
+      chatName?: string;
+      chatType?: "p2p" | "group";
+      senderName?: string;
+      messageText?: string;
+    };
+    const res = rt.memory.buildDraftMemoryContext({
+      chatId: body.chatId,
+      chatName: body.chatName ?? "",
+      chatType: body.chatType === "group" ? "group" : "p2p",
+      senderName: body.senderName ?? "",
+      messageText: body.messageText ?? "",
+    });
+    return c.json({ ok: true, ...res });
+  });
+
+  // ---- Local Project Registry & Code Locator APIs ----
+
+  app.get("/api/memory/projects", (c) => {
+    return c.json({ items: rt.storage.listLocalProjects() });
+  });
+
+  app.post("/api/memory/projects", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        rootPath?: string;
+        name?: string;
+        description?: string;
+        aliases?: string[];
+        boundChats?: string[];
+      };
+      if (!body.rootPath?.trim()) {
+        return c.json({ ok: false, error: "请填写本地工程目录路径" }, 400);
+      }
+      const item = rt.projects.addAndIndexProject({
+        rootPath: body.rootPath,
+        name: body.name,
+        description: body.description,
+        aliases: Array.isArray(body.aliases) ? body.aliases : undefined,
+        boundChats: Array.isArray(body.boundChats) ? body.boundChats : undefined,
+      });
+      return c.json({ ok: true, item, stats: rt.storage.getMemoryStats() });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.patch("/api/memory/projects/:id", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效工程 ID" }, 400);
+    }
+    const body = (await c.req.json()) as {
+      name?: string;
+      description?: string;
+      aliases?: string[];
+      boundChats?: string[];
+      enabled?: boolean;
+    };
+    const item = rt.storage.updateLocalProject(id, body);
+    if (!item) {
+      return c.json({ ok: false, error: "本地工程不存在" }, 404);
+    }
+    return c.json({ ok: true, item });
+  });
+
+  app.delete("/api/memory/projects/:id", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效工程 ID" }, 400);
+    }
+    const deleted = rt.storage.deleteLocalProject(id);
+    return c.json({ ok: deleted, stats: rt.storage.getMemoryStats() });
+  });
+
+  app.post("/api/memory/projects/:id/reindex", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效工程 ID" }, 400);
+    }
+    try {
+      const item = rt.projects.reindexProject(id);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/memory/projects/discover", async (c) => {
+    try {
+      const body = (await c.req.json()) as { parentDir?: string };
+      if (!body.parentDir?.trim()) {
+        return c.json({ ok: false, error: "请填写要扫描的父目录路径" }, 400);
+      }
+      const items = rt.projects.discoverProjectsInParentDir(body.parentDir);
+      return c.json({ ok: true, items });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.get("/api/memory/projects/search", async (c) => {
+    const q = c.req.query("q") ?? "";
+    const projectIdRaw = Number.parseInt(c.req.query("projectId") ?? "", 10);
+    const limitRaw = Number.parseInt(c.req.query("limit") ?? "40", 10);
+    const items = await rt.projects.searchCodeAndFilesAsync({
+      query: q,
+      projectId: Number.isFinite(projectIdRaw) && projectIdRaw > 0 ? projectIdRaw : undefined,
+      limit: Number.isFinite(limitRaw) ? limitRaw : 40,
+    });
+    return c.json({ ok: true, items });
+  });
+
+  app.post("/api/memory/projects/investigate", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        question?: string;
+        chatName?: string;
+        senderName?: string;
+        projectIds?: number[];
+        engine?: "auto" | "openai_tools" | "codex_cli" | "agy_cli";
+        maxSteps?: number;
+      };
+      const res = await rt.investigator.investigate({
+        question: body.question ?? "",
+        chatName: body.chatName,
+        senderName: body.senderName,
+        projectIds: Array.isArray(body.projectIds) ? body.projectIds : undefined,
+        engine: body.engine,
+        maxSteps: body.maxSteps,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/memory/projects/normalize-aliases", (c) => {
+    const changes = rt.projects.normalizeAllProjectAliases();
+    return c.json({ ok: true, changes, items: rt.storage.listLocalProjects() });
+  });
+
+  app.post("/api/memory/projects/open", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        absPath?: string;
+        line?: number;
+        editor?: "vscode" | "cursor" | "explorer";
+      };
+      if (!body.absPath?.trim()) {
+        return c.json({ ok: false, error: "缺少目标路径" }, 400);
+      }
+      const preferred = body.editor ?? rt.configManager.config.memory.preferredEditor;
+      const res = rt.projects.openInEditor({
+        absPath: body.absPath,
+        line: body.line,
+        editor: preferred,
+      });
+      return c.json(res);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
   // ---- Background Daemon & Autostart APIs ----
 
   app.get("/api/system/service", (c) => {

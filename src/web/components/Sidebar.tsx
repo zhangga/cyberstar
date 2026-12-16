@@ -1,6 +1,7 @@
 import {
   Activity,
   Bot,
+  Brain,
   History,
   LayoutGrid,
   Moon,
@@ -11,11 +12,19 @@ import {
 import { Badge } from "./Badge";
 import { BrandIcon } from "./BrandIcon";
 
-export type NavTab = "overview" | "copilot" | "plugins" | "rules" | "settings" | "history";
+export type NavTab =
+  | "overview"
+  | "copilot"
+  | "memory"
+  | "plugins"
+  | "rules"
+  | "settings"
+  | "history";
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: "overview", label: "总览与联调", icon: Activity },
   { id: "copilot", label: "飞书 AI 副驾", icon: Bot },
+  { id: "memory", label: "数字记忆", icon: Brain },
   { id: "plugins", label: "插件中心", icon: LayoutGrid },
   { id: "rules", label: "过滤与隐私规则", icon: ShieldCheck },
   { id: "settings", label: "飞书与 AI 配置", icon: Settings },

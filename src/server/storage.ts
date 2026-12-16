@@ -2,12 +2,23 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  ContactProfileRecord,
+  CopilotChatType,
   CopilotDigestState,
   CopilotDraftCounts,
   CopilotDraftRecord,
   CopilotDraftStatus,
   EventRecord,
   EventStats,
+  LocalProjectRecord,
+  MemoryCategory,
+  MemoryRecord,
+  MemorySourceType,
+  MemoryStats,
+  MemoryStatus,
+  ProjectFileEntry,
+  ReplySampleRecord,
+  Urgency,
 } from "../shared/schemas.js";
 
 export class Storage {
@@ -82,6 +93,87 @@ export class Storage {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_copilot_seen_draft ON copilot_seen_messages(draft_id);
+
+      CREATE TABLE IF NOT EXISTS memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        category TEXT NOT NULL DEFAULT 'fact',
+        title TEXT NOT NULL,
+        content TEXT NOT NULL DEFAULT '',
+        contact_name TEXT NOT NULL DEFAULT '',
+        chat_id TEXT NOT NULL DEFAULT '',
+        chat_name TEXT NOT NULL DEFAULT '',
+        source_type TEXT NOT NULL DEFAULT 'manual',
+        source_ref TEXT NOT NULL DEFAULT '',
+        due_text TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'open',
+        importance TEXT NOT NULL DEFAULT 'normal',
+        tags TEXT NOT NULL DEFAULT '[]',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_memories_status_cat ON memories(status, category, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_memories_chat_contact ON memories(chat_id, contact_name);
+      CREATE INDEX IF NOT EXISTS idx_memories_source_ref ON memories(source_ref);
+
+      CREATE TABLE IF NOT EXISTS reply_samples (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL DEFAULT '',
+        chat_name TEXT NOT NULL DEFAULT '',
+        chat_type TEXT NOT NULL DEFAULT 'p2p',
+        contact_name TEXT NOT NULL DEFAULT '',
+        incoming_text TEXT NOT NULL DEFAULT '',
+        ai_draft TEXT NOT NULL DEFAULT '',
+        final_reply TEXT NOT NULL,
+        was_edited INTEGER NOT NULL DEFAULT 0,
+        draft_id INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_reply_samples_chat ON reply_samples(chat_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_reply_samples_contact ON reply_samples(contact_name, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_reply_samples_draft ON reply_samples(draft_id);
+
+      CREATE TABLE IF NOT EXISTS contact_profiles (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        chat_id TEXT NOT NULL DEFAULT '',
+        contact_name TEXT NOT NULL,
+        chat_type TEXT NOT NULL DEFAULT 'p2p',
+        relationship TEXT NOT NULL DEFAULT '',
+        tone_preference TEXT NOT NULL DEFAULT '',
+        notes TEXT NOT NULL DEFAULT '',
+        sample_count INTEGER NOT NULL DEFAULT 0,
+        last_interaction_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE(chat_id, contact_name)
+      );
+      CREATE INDEX IF NOT EXISTS idx_contact_profiles_recent ON contact_profiles(last_interaction_at DESC);
+
+      CREATE TABLE IF NOT EXISTS local_projects (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        root_path TEXT NOT NULL UNIQUE,
+        description TEXT NOT NULL DEFAULT '',
+        tech_stack TEXT NOT NULL DEFAULT '[]',
+        git_branch TEXT NOT NULL DEFAULT '',
+        aliases TEXT NOT NULL DEFAULT '[]',
+        bound_chats TEXT NOT NULL DEFAULT '[]',
+        file_count INTEGER NOT NULL DEFAULT 0,
+        last_indexed_at TEXT DEFAULT NULL,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS project_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL,
+        rel_path TEXT NOT NULL,
+        ext TEXT NOT NULL DEFAULT '',
+        headings TEXT NOT NULL DEFAULT '[]',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        mtime_ms INTEGER NOT NULL DEFAULT 0,
+        UNIQUE(project_id, rel_path)
+      );
+      CREATE INDEX IF NOT EXISTS idx_project_files_proj ON project_files(project_id);
     `);
 
     // Idempotent schema migration for existing DBs created before digest_state existed
@@ -562,6 +654,992 @@ export class Storage {
     return {
       deletedDrafts: Number(delRes.changes ?? 0),
       prunedSeen: Number(seenRes.changes ?? 0),
+    };
+  }
+
+  // ---- Digital Memory Core (memories / reply_samples / contact_profiles) ----
+
+  private mapMemoryRow(r: Record<string, unknown>): MemoryRecord {
+    let tags: string[] = [];
+    try {
+      const parsed = JSON.parse(String(r.tags ?? "[]"));
+      if (Array.isArray(parsed)) {
+        tags = parsed.map((t) => String(t).trim()).filter(Boolean);
+      }
+    } catch {
+      tags = [];
+    }
+    return {
+      id: Number(r.id),
+      category: String(r.category ?? "fact") as MemoryCategory,
+      title: String(r.title ?? ""),
+      content: String(r.content ?? ""),
+      contactName: String(r.contact_name ?? ""),
+      chatId: String(r.chat_id ?? ""),
+      chatName: String(r.chat_name ?? ""),
+      sourceType: String(r.source_type ?? "manual") as MemorySourceType,
+      sourceRef: String(r.source_ref ?? ""),
+      dueText: String(r.due_text ?? ""),
+      status: String(r.status ?? "open") as MemoryStatus,
+      importance: String(r.importance ?? "normal") as Urgency,
+      tags,
+      createdAt: String(r.created_at ?? ""),
+      updatedAt: String(r.updated_at ?? ""),
+    };
+  }
+
+  hasMemoryBySourceRef(sourceRef: string): boolean {
+    if (!sourceRef) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM memories WHERE source_ref = ? LIMIT 1")
+      .get(sourceRef);
+    return Boolean(row);
+  }
+
+  insertMemory(
+    input: Omit<MemoryRecord, "id" | "createdAt" | "updatedAt"> & {
+      createdAt?: string;
+      updatedAt?: string;
+    },
+  ): MemoryRecord {
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt || now;
+    const updatedAt = input.updatedAt || now;
+    const cleanTags = Array.from(new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean)));
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO memories (
+          category, title, content, contact_name, chat_id, chat_name,
+          source_type, source_ref, due_text, status, importance, tags,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      )
+      .run(
+        input.category,
+        input.title.trim(),
+        input.content.trim(),
+        input.contactName.trim(),
+        input.chatId.trim(),
+        input.chatName.trim(),
+        input.sourceType,
+        input.sourceRef.trim(),
+        input.dueText.trim(),
+        input.status,
+        input.importance,
+        JSON.stringify(cleanTags),
+        createdAt,
+        updatedAt,
+      );
+    return {
+      ...input,
+      title: input.title.trim(),
+      content: input.content.trim(),
+      contactName: input.contactName.trim(),
+      chatId: input.chatId.trim(),
+      chatName: input.chatName.trim(),
+      sourceRef: input.sourceRef.trim(),
+      dueText: input.dueText.trim(),
+      tags: cleanTags,
+      createdAt,
+      updatedAt,
+      id: Number(res.lastInsertRowid ?? 0),
+    };
+  }
+
+  getMemory(id: number): MemoryRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM memories WHERE id = ? LIMIT 1")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapMemoryRow(row) : null;
+  }
+
+  updateMemory(
+    id: number,
+    patch: Partial<
+      Pick<
+        MemoryRecord,
+        | "category"
+        | "title"
+        | "content"
+        | "contactName"
+        | "chatName"
+        | "dueText"
+        | "status"
+        | "importance"
+        | "tags"
+      >
+    >,
+  ): MemoryRecord | null {
+    const existing = this.getMemory(id);
+    if (!existing) return null;
+    const updatedAt = new Date().toISOString();
+    const next: MemoryRecord = {
+      ...existing,
+      ...patch,
+      tags: patch.tags
+        ? Array.from(new Set(patch.tags.map((t) => t.trim()).filter(Boolean)))
+        : existing.tags,
+      updatedAt,
+    };
+    this.db
+      .prepare(
+        `
+        UPDATE memories SET
+          category = ?,
+          title = ?,
+          content = ?,
+          contact_name = ?,
+          chat_name = ?,
+          due_text = ?,
+          status = ?,
+          importance = ?,
+          tags = ?,
+          updated_at = ?
+        WHERE id = ?
+        `,
+      )
+      .run(
+        next.category,
+        next.title,
+        next.content,
+        next.contactName,
+        next.chatName,
+        next.dueText,
+        next.status,
+        next.importance,
+        JSON.stringify(next.tags),
+        next.updatedAt,
+        id,
+      );
+    return next;
+  }
+
+  deleteMemory(id: number): boolean {
+    const res = this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  listMemories(
+    opts: {
+      category?: string;
+      status?: string;
+      contactName?: string;
+      chatId?: string;
+      search?: string;
+      limit?: number;
+    } = {},
+  ): MemoryRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts.category && opts.category !== "all") {
+      clauses.push("category = ?");
+      params.push(opts.category);
+    }
+    if (opts.status && opts.status !== "all") {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    if (opts.chatId?.trim()) {
+      clauses.push("chat_id = ?");
+      params.push(opts.chatId.trim());
+    }
+    if (opts.contactName?.trim()) {
+      clauses.push("contact_name LIKE ?");
+      params.push(`%${opts.contactName.trim()}%`);
+    }
+
+    const terms = (opts.search ?? "")
+      .trim()
+      .split(/\s+/)
+      .map((t) => t.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+
+    if (terms.length > 0) {
+      const termClauses: string[] = [];
+      for (const term of terms) {
+        const like = `%${term}%`;
+        termClauses.push(
+          "(title LIKE ? OR content LIKE ? OR contact_name LIKE ? OR chat_name LIKE ? OR tags LIKE ? OR due_text LIKE ?)",
+        );
+        params.push(like, like, like, like, like, like);
+      }
+      clauses.push(`(${termClauses.join(" AND ")})`);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(opts.limit ?? 80, 300));
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM memories ${where} ORDER BY id DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+
+    const records = rows.map((r) => this.mapMemoryRow(r));
+    if (terms.length === 0) return records;
+
+    // Relevance-score multi-term matches (title & tag hits rank highest)
+    const lowerTerms = terms.map((t) => t.toLowerCase());
+    return records
+      .map((rec) => {
+        let score = 0;
+        const titleL = rec.title.toLowerCase();
+        const contentL = rec.content.toLowerCase();
+        const contactL = rec.contactName.toLowerCase();
+        const tagsL = rec.tags.join(" ").toLowerCase();
+        for (const t of lowerTerms) {
+          if (titleL.includes(t)) score += 6;
+          if (tagsL.includes(t)) score += 4;
+          if (contactL.includes(t)) score += 3;
+          if (contentL.includes(t)) score += 2;
+        }
+        if (rec.status === "open" && rec.category === "commitment") score += 2;
+        if (rec.importance === "high") score += 1;
+        return { rec, score };
+      })
+      .sort((a, b) => b.score - a.score || b.rec.id - a.rec.id)
+      .map((x) => x.rec);
+  }
+
+  recallMemoriesForContext(opts: {
+    chatId?: string;
+    contactName?: string;
+    chatName?: string;
+    keywords?: string[];
+    limit?: number;
+  }): MemoryRecord[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 5, 20));
+    const pool = this.db
+      .prepare(
+        `
+        SELECT * FROM memories
+        WHERE status != 'archived'
+        ORDER BY id DESC
+        LIMIT 200
+        `,
+      )
+      .all() as Array<Record<string, unknown>>;
+
+    const chatId = (opts.chatId ?? "").trim();
+    const contactL = (opts.contactName ?? "").trim().toLowerCase();
+    const chatNameL = (opts.chatName ?? "").trim().toLowerCase();
+    const kws = (opts.keywords ?? [])
+      .map((k) => k.trim().toLowerCase())
+      .filter((k) => k.length >= 2)
+      .slice(0, 10);
+
+    const scored: Array<{ rec: MemoryRecord; score: number }> = [];
+    for (const row of pool) {
+      const rec = this.mapMemoryRow(row);
+      let score = 0;
+      if (chatId && rec.chatId && rec.chatId === chatId) score += 10;
+      if (contactL && rec.contactName.toLowerCase() === contactL) score += 9;
+      else if (contactL && rec.contactName.toLowerCase().includes(contactL)) score += 5;
+      if (chatNameL && rec.chatName.toLowerCase() === chatNameL) score += 6;
+      if (rec.category === "preference" && !rec.contactName && !rec.chatId) score += 4;
+
+      const haystack = `${rec.title} ${rec.content} ${rec.tags.join(" ")}`.toLowerCase();
+      for (const kw of kws) {
+        if (haystack.includes(kw)) score += 3;
+      }
+
+      if (score <= 0) continue;
+      if (rec.status === "open" && rec.category === "commitment") score += 3;
+      if (rec.importance === "high") score += 2;
+      scored.push({ rec, score });
+    }
+
+    return scored
+      .sort((a, b) => b.score - a.score || b.rec.id - a.rec.id)
+      .slice(0, limit)
+      .map((s) => s.rec);
+  }
+
+  // ---- Reply Style Samples ----
+
+  private mapReplySampleRow(r: Record<string, unknown>): ReplySampleRecord {
+    return {
+      id: Number(r.id),
+      chatId: String(r.chat_id ?? ""),
+      chatName: String(r.chat_name ?? ""),
+      chatType: (String(r.chat_type ?? "p2p") === "group" ? "group" : "p2p") as CopilotChatType,
+      contactName: String(r.contact_name ?? ""),
+      incomingText: String(r.incoming_text ?? ""),
+      aiDraft: String(r.ai_draft ?? ""),
+      finalReply: String(r.final_reply ?? ""),
+      wasEdited: Number(r.was_edited ?? 0) === 1,
+      draftId: Number(r.draft_id ?? 0),
+      createdAt: String(r.created_at ?? ""),
+    };
+  }
+
+  hasReplySampleByDraftId(draftId: number): boolean {
+    if (!draftId || draftId <= 0) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM reply_samples WHERE draft_id = ? LIMIT 1")
+      .get(draftId);
+    return Boolean(row);
+  }
+
+  insertReplySample(
+    sample: Omit<ReplySampleRecord, "id" | "createdAt"> & { createdAt?: string },
+  ): ReplySampleRecord {
+    const createdAt = sample.createdAt || new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO reply_samples (
+          chat_id, chat_name, chat_type, contact_name,
+          incoming_text, ai_draft, final_reply, was_edited, draft_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      )
+      .run(
+        sample.chatId.trim(),
+        sample.chatName.trim(),
+        sample.chatType,
+        sample.contactName.trim(),
+        sample.incomingText.trim(),
+        sample.aiDraft.trim(),
+        sample.finalReply.trim(),
+        sample.wasEdited ? 1 : 0,
+        sample.draftId || 0,
+        createdAt,
+      );
+    return {
+      ...sample,
+      createdAt,
+      id: Number(res.lastInsertRowid ?? 0),
+    };
+  }
+
+  listReplySamples(opts: { limit?: number; contactName?: string } = {}): ReplySampleRecord[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const rows = opts.contactName?.trim()
+      ? (this.db
+          .prepare(
+            "SELECT * FROM reply_samples WHERE contact_name LIKE ? OR chat_name LIKE ? ORDER BY id DESC LIMIT ?",
+          )
+          .all(`%${opts.contactName.trim()}%`, `%${opts.contactName.trim()}%`, limit) as Array<
+          Record<string, unknown>
+        >)
+      : (this.db
+          .prepare("SELECT * FROM reply_samples ORDER BY id DESC LIMIT ?")
+          .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapReplySampleRow(r));
+  }
+
+  findReplySamplesForContext(opts: {
+    chatId?: string;
+    contactName?: string;
+    chatType?: CopilotChatType;
+    limit?: number;
+  }): ReplySampleRecord[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 4, 10));
+    const picked: ReplySampleRecord[] = [];
+    const seen = new Set<number>();
+
+    const pushRows = (rows: Array<Record<string, unknown>>) => {
+      for (const r of rows) {
+        const mapped = this.mapReplySampleRow(r);
+        if (seen.has(mapped.id)) continue;
+        seen.add(mapped.id);
+        picked.push(mapped);
+        if (picked.length >= limit) break;
+      }
+    };
+
+    if (opts.chatId?.trim()) {
+      pushRows(
+        this.db
+          .prepare(
+            "SELECT * FROM reply_samples WHERE chat_id = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
+          )
+          .all(opts.chatId.trim(), limit) as Array<Record<string, unknown>>,
+      );
+    }
+    if (picked.length < limit && opts.contactName?.trim()) {
+      pushRows(
+        this.db
+          .prepare(
+            "SELECT * FROM reply_samples WHERE contact_name = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
+          )
+          .all(opts.contactName.trim(), limit) as Array<Record<string, unknown>>,
+      );
+    }
+    if (picked.length < limit && opts.chatType) {
+      pushRows(
+        this.db
+          .prepare(
+            "SELECT * FROM reply_samples WHERE chat_type = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
+          )
+          .all(opts.chatType, limit) as Array<Record<string, unknown>>,
+      );
+    }
+    if (picked.length < limit) {
+      pushRows(
+        this.db
+          .prepare("SELECT * FROM reply_samples ORDER BY was_edited DESC, id DESC LIMIT ?")
+          .all(limit) as Array<Record<string, unknown>>,
+      );
+    }
+    return picked;
+  }
+
+  deleteReplySample(id: number): boolean {
+    const res = this.db.prepare("DELETE FROM reply_samples WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  // ---- Contact Profiles ----
+
+  private mapContactProfileRow(r: Record<string, unknown>): ContactProfileRecord {
+    return {
+      id: Number(r.id),
+      chatId: String(r.chat_id ?? ""),
+      contactName: String(r.contact_name ?? ""),
+      chatType: (String(r.chat_type ?? "p2p") === "group" ? "group" : "p2p") as CopilotChatType,
+      relationship: String(r.relationship ?? ""),
+      tonePreference: String(r.tone_preference ?? ""),
+      notes: String(r.notes ?? ""),
+      sampleCount: Number(r.sample_count ?? 0),
+      lastInteractionAt: String(r.last_interaction_at ?? ""),
+      updatedAt: String(r.updated_at ?? ""),
+    };
+  }
+
+  upsertContactProfile(input: {
+    chatId?: string;
+    contactName: string;
+    chatType?: CopilotChatType;
+    relationship?: string;
+    tonePreference?: string;
+    notes?: string;
+    incrementSamples?: number;
+    lastInteractionAt?: string;
+  }): ContactProfileRecord {
+    const chatId = (input.chatId ?? "").trim();
+    const contactName = input.contactName.trim();
+    const chatType: CopilotChatType = input.chatType === "group" ? "group" : "p2p";
+    const now = new Date().toISOString();
+    const lastInteractionAt = input.lastInteractionAt || now;
+    const inc = input.incrementSamples ?? 0;
+
+    const existing = this.db
+      .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? AND contact_name = ? LIMIT 1")
+      .get(chatId, contactName) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const cur = this.mapContactProfileRow(existing);
+      const nextRel = input.relationship !== undefined ? input.relationship.trim() : cur.relationship;
+      const nextTone =
+        input.tonePreference !== undefined ? input.tonePreference.trim() : cur.tonePreference;
+      const nextNotes = input.notes !== undefined ? input.notes.trim() : cur.notes;
+      const nextSamples = Math.max(0, cur.sampleCount + inc);
+      this.db
+        .prepare(
+          `
+          UPDATE contact_profiles SET
+            chat_type = ?,
+            relationship = ?,
+            tone_preference = ?,
+            notes = ?,
+            sample_count = ?,
+            last_interaction_at = ?,
+            updated_at = ?
+          WHERE id = ?
+          `,
+        )
+        .run(
+          chatType,
+          nextRel,
+          nextTone,
+          nextNotes,
+          nextSamples,
+          lastInteractionAt,
+          now,
+          cur.id,
+        );
+      return {
+        ...cur,
+        chatType,
+        relationship: nextRel,
+        tonePreference: nextTone,
+        notes: nextNotes,
+        sampleCount: nextSamples,
+        lastInteractionAt,
+        updatedAt: now,
+      };
+    }
+
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO contact_profiles (
+          chat_id, contact_name, chat_type, relationship, tone_preference,
+          notes, sample_count, last_interaction_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `,
+      )
+      .run(
+        chatId,
+        contactName,
+        chatType,
+        (input.relationship ?? "").trim(),
+        (input.tonePreference ?? "").trim(),
+        (input.notes ?? "").trim(),
+        Math.max(0, inc),
+        lastInteractionAt,
+        now,
+      );
+    return {
+      id: Number(res.lastInsertRowid ?? 0),
+      chatId,
+      contactName,
+      chatType,
+      relationship: (input.relationship ?? "").trim(),
+      tonePreference: (input.tonePreference ?? "").trim(),
+      notes: (input.notes ?? "").trim(),
+      sampleCount: Math.max(0, inc),
+      lastInteractionAt,
+      updatedAt: now,
+    };
+  }
+
+  getContactProfile(id: number): ContactProfileRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM contact_profiles WHERE id = ? LIMIT 1")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapContactProfileRow(row) : null;
+  }
+
+  findContactProfile(opts: { chatId?: string; contactName?: string }): ContactProfileRecord | null {
+    if (opts.chatId?.trim()) {
+      const byChat = this.db
+        .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? ORDER BY updated_at DESC LIMIT 1")
+        .get(opts.chatId.trim()) as Record<string, unknown> | undefined;
+      if (byChat) return this.mapContactProfileRow(byChat);
+    }
+    if (opts.contactName?.trim()) {
+      const byName = this.db
+        .prepare(
+          "SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1",
+        )
+        .get(opts.contactName.trim()) as Record<string, unknown> | undefined;
+      if (byName) return this.mapContactProfileRow(byName);
+    }
+    return null;
+  }
+
+  listContactProfiles(opts: { limit?: number; search?: string } = {}): ContactProfileRecord[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 100, 300));
+    if (opts.search?.trim()) {
+      const like = `%${opts.search.trim()}%`;
+      const rows = this.db
+        .prepare(
+          `
+          SELECT * FROM contact_profiles
+          WHERE contact_name LIKE ? OR relationship LIKE ? OR tone_preference LIKE ? OR notes LIKE ?
+          ORDER BY sample_count DESC, last_interaction_at DESC
+          LIMIT ?
+          `,
+        )
+        .all(like, like, like, like, limit) as Array<Record<string, unknown>>;
+      return rows.map((r) => this.mapContactProfileRow(r));
+    }
+    const rows = this.db
+      .prepare(
+        "SELECT * FROM contact_profiles ORDER BY sample_count DESC, last_interaction_at DESC LIMIT ?",
+      )
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapContactProfileRow(r));
+  }
+
+  updateContactProfile(
+    id: number,
+    patch: Partial<Pick<ContactProfileRecord, "contactName" | "chatType" | "relationship" | "tonePreference" | "notes">>,
+  ): ContactProfileRecord | null {
+    const cur = this.getContactProfile(id);
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    const next: ContactProfileRecord = {
+      ...cur,
+      ...(patch.contactName !== undefined ? { contactName: patch.contactName.trim() } : {}),
+      ...(patch.chatType !== undefined ? { chatType: patch.chatType } : {}),
+      ...(patch.relationship !== undefined ? { relationship: patch.relationship.trim() } : {}),
+      ...(patch.tonePreference !== undefined ? { tonePreference: patch.tonePreference.trim() } : {}),
+      ...(patch.notes !== undefined ? { notes: patch.notes.trim() } : {}),
+      updatedAt: now,
+    };
+    this.db
+      .prepare(
+        `
+        UPDATE contact_profiles SET
+          contact_name = ?,
+          chat_type = ?,
+          relationship = ?,
+          tone_preference = ?,
+          notes = ?,
+          updated_at = ?
+        WHERE id = ?
+        `,
+      )
+      .run(
+        next.contactName,
+        next.chatType,
+        next.relationship,
+        next.tonePreference,
+        next.notes,
+        next.updatedAt,
+        id,
+      );
+    return next;
+  }
+
+  deleteContactProfile(id: number): boolean {
+    const res = this.db.prepare("DELETE FROM contact_profiles WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getMemoryStats(): MemoryStats {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const todayIso = startOfDay.toISOString();
+
+    const totalMem = (
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM memories").get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const openComm = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE category = 'commitment' AND status = 'open'")
+        .get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const doneComm = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE category = 'commitment' AND status = 'done'")
+        .get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const totalContacts = (
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM contact_profiles").get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const totalSamples = (
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM reply_samples").get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const totalProjects = (
+      this.db.prepare("SELECT COUNT(*) AS cnt FROM local_projects").get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const todayMem = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM memories WHERE created_at >= ?")
+        .get(todayIso) as { cnt?: number }
+    )?.cnt ?? 0;
+    const todaySamples = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM reply_samples WHERE created_at >= ?")
+        .get(todayIso) as { cnt?: number }
+    )?.cnt ?? 0;
+    const lastRecapDate = this.getKv<string>("memory_last_recap_date", null);
+
+    return {
+      totalMemories: Number(totalMem),
+      openCommitments: Number(openComm),
+      doneCommitments: Number(doneComm),
+      totalContacts: Number(totalContacts),
+      totalSamples: Number(totalSamples),
+      totalProjects: Number(totalProjects),
+      todayMemories: Number(todayMem),
+      todaySamples: Number(todaySamples),
+      lastRecapDate,
+    };
+  }
+
+  // ---- Local Projects & File Index ----
+
+  private parseStringList(raw: unknown): string[] {
+    try {
+      const parsed = JSON.parse(String(raw ?? "[]"));
+      return Array.isArray(parsed)
+        ? Array.from(new Set(parsed.map((s) => String(s).trim()).filter(Boolean)))
+        : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private mapLocalProjectRow(r: Record<string, unknown>): LocalProjectRecord {
+    return {
+      id: Number(r.id),
+      name: String(r.name ?? ""),
+      rootPath: String(r.root_path ?? ""),
+      description: String(r.description ?? ""),
+      techStack: this.parseStringList(r.tech_stack),
+      gitBranch: String(r.git_branch ?? ""),
+      aliases: this.parseStringList(r.aliases),
+      boundChats: this.parseStringList(r.bound_chats),
+      fileCount: Number(r.file_count ?? 0),
+      lastIndexedAt: r.last_indexed_at ? String(r.last_indexed_at) : null,
+      enabled: Number(r.enabled ?? 1) === 1,
+      createdAt: String(r.created_at ?? ""),
+      updatedAt: String(r.updated_at ?? ""),
+    };
+  }
+
+  upsertLocalProject(input: {
+    name: string;
+    rootPath: string;
+    description?: string;
+    techStack?: string[];
+    gitBranch?: string;
+    aliases?: string[];
+    boundChats?: string[];
+    enabled?: boolean;
+  }): LocalProjectRecord {
+    const normalizedRoot = path.resolve(input.rootPath.trim());
+    const now = new Date().toISOString();
+    const existing = this.db
+      .prepare("SELECT * FROM local_projects WHERE root_path = ? LIMIT 1")
+      .get(normalizedRoot) as Record<string, unknown> | undefined;
+
+    if (existing) {
+      const cur = this.mapLocalProjectRow(existing);
+      const next: LocalProjectRecord = {
+        ...cur,
+        name: input.name.trim() || cur.name,
+        description: input.description !== undefined ? input.description.trim() : cur.description,
+        techStack: input.techStack !== undefined ? input.techStack : cur.techStack,
+        gitBranch: input.gitBranch !== undefined ? input.gitBranch.trim() : cur.gitBranch,
+        aliases: input.aliases !== undefined ? input.aliases : cur.aliases,
+        boundChats: input.boundChats !== undefined ? input.boundChats : cur.boundChats,
+        enabled: input.enabled !== undefined ? input.enabled : cur.enabled,
+        updatedAt: now,
+      };
+      this.db
+        .prepare(
+          `
+          UPDATE local_projects SET
+            name = ?, description = ?, tech_stack = ?, git_branch = ?,
+            aliases = ?, bound_chats = ?, enabled = ?, updated_at = ?
+          WHERE id = ?
+          `,
+        )
+        .run(
+          next.name,
+          next.description,
+          JSON.stringify(next.techStack),
+          next.gitBranch,
+          JSON.stringify(next.aliases),
+          JSON.stringify(next.boundChats),
+          next.enabled ? 1 : 0,
+          now,
+          cur.id,
+        );
+      return next;
+    }
+
+    const techStack = Array.from(new Set((input.techStack ?? []).map((s) => s.trim()).filter(Boolean)));
+    const aliases = Array.from(new Set((input.aliases ?? []).map((s) => s.trim()).filter(Boolean)));
+    const boundChats = Array.from(new Set((input.boundChats ?? []).map((s) => s.trim()).filter(Boolean)));
+    const enabled = input.enabled !== false;
+
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO local_projects (
+          name, root_path, description, tech_stack, git_branch,
+          aliases, bound_chats, file_count, last_indexed_at, enabled,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, ?)
+        `,
+      )
+      .run(
+        input.name.trim(),
+        normalizedRoot,
+        (input.description ?? "").trim(),
+        JSON.stringify(techStack),
+        (input.gitBranch ?? "").trim(),
+        JSON.stringify(aliases),
+        JSON.stringify(boundChats),
+        enabled ? 1 : 0,
+        now,
+        now,
+      );
+
+    return {
+      id: Number(res.lastInsertRowid ?? 0),
+      name: input.name.trim(),
+      rootPath: normalizedRoot,
+      description: (input.description ?? "").trim(),
+      techStack,
+      gitBranch: (input.gitBranch ?? "").trim(),
+      aliases,
+      boundChats,
+      fileCount: 0,
+      lastIndexedAt: null,
+      enabled,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
+
+  getLocalProject(id: number): LocalProjectRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM local_projects WHERE id = ? LIMIT 1")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapLocalProjectRow(row) : null;
+  }
+
+  listLocalProjects(opts: { enabledOnly?: boolean } = {}): LocalProjectRecord[] {
+    const sql = opts.enabledOnly
+      ? "SELECT * FROM local_projects WHERE enabled = 1 ORDER BY id DESC"
+      : "SELECT * FROM local_projects ORDER BY id DESC";
+    const rows = this.db.prepare(sql).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapLocalProjectRow(r));
+  }
+
+  updateLocalProject(
+    id: number,
+    patch: Partial<
+      Pick<
+        LocalProjectRecord,
+        | "name"
+        | "description"
+        | "techStack"
+        | "gitBranch"
+        | "aliases"
+        | "boundChats"
+        | "fileCount"
+        | "lastIndexedAt"
+        | "enabled"
+      >
+    >,
+  ): LocalProjectRecord | null {
+    const cur = this.getLocalProject(id);
+    if (!cur) return null;
+    const now = new Date().toISOString();
+    const next: LocalProjectRecord = {
+      ...cur,
+      ...(patch.name !== undefined ? { name: patch.name.trim() } : {}),
+      ...(patch.description !== undefined ? { description: patch.description.trim() } : {}),
+      ...(patch.techStack !== undefined ? { techStack: patch.techStack } : {}),
+      ...(patch.gitBranch !== undefined ? { gitBranch: patch.gitBranch.trim() } : {}),
+      ...(patch.aliases !== undefined ? { aliases: patch.aliases } : {}),
+      ...(patch.boundChats !== undefined ? { boundChats: patch.boundChats } : {}),
+      ...(patch.fileCount !== undefined ? { fileCount: patch.fileCount } : {}),
+      ...(patch.lastIndexedAt !== undefined ? { lastIndexedAt: patch.lastIndexedAt } : {}),
+      ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+      updatedAt: now,
+    };
+    this.db
+      .prepare(
+        `
+        UPDATE local_projects SET
+          name = ?, description = ?, tech_stack = ?, git_branch = ?,
+          aliases = ?, bound_chats = ?, file_count = ?, last_indexed_at = ?,
+          enabled = ?, updated_at = ?
+        WHERE id = ?
+        `,
+      )
+      .run(
+        next.name,
+        next.description,
+        JSON.stringify(next.techStack),
+        next.gitBranch,
+        JSON.stringify(next.aliases),
+        JSON.stringify(next.boundChats),
+        next.fileCount,
+        next.lastIndexedAt,
+        next.enabled ? 1 : 0,
+        now,
+        id,
+      );
+    return next;
+  }
+
+  deleteLocalProject(id: number): boolean {
+    this.db.prepare("DELETE FROM project_files WHERE project_id = ?").run(id);
+    const res = this.db.prepare("DELETE FROM local_projects WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  replaceProjectFiles(
+    projectId: number,
+    files: Array<{
+      relPath: string;
+      ext: string;
+      headings: string[];
+      sizeBytes: number;
+      mtimeMs: number;
+    }>,
+  ): void {
+    this.db.exec("BEGIN");
+    try {
+      this.db.prepare("DELETE FROM project_files WHERE project_id = ?").run(projectId);
+      const stmt = this.db.prepare(
+        `
+        INSERT OR REPLACE INTO project_files (project_id, rel_path, ext, headings, size_bytes, mtime_ms)
+        VALUES (?, ?, ?, ?, ?, ?)
+        `,
+      );
+      for (const f of files) {
+        stmt.run(
+          projectId,
+          f.relPath,
+          f.ext,
+          JSON.stringify(f.headings.slice(0, 16)),
+          f.sizeBytes,
+          f.mtimeMs,
+        );
+      }
+      this.db.exec("COMMIT");
+    } catch (err) {
+      this.db.exec("ROLLBACK");
+      throw err;
+    }
+  }
+
+  listProjectFiles(projectId: number, limit = 2500): ProjectFileEntry[] {
+    const rows = this.db
+      .prepare("SELECT * FROM project_files WHERE project_id = ? LIMIT ?")
+      .all(projectId, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r.id),
+      projectId: Number(r.project_id),
+      relPath: String(r.rel_path ?? ""),
+      ext: String(r.ext ?? ""),
+      headings: this.parseStringList(r.headings),
+      sizeBytes: Number(r.size_bytes ?? 0),
+      mtimeMs: Number(r.mtime_ms ?? 0),
+    }));
+  }
+
+  getTodayCopilotActivity(): { sentToday: number; draftsToday: number; pendingTotal: number } {
+    const startOfDay = new Date();
+    startOfDay.setHours(0, 0, 0, 0);
+    const todayIso = startOfDay.toISOString();
+
+    const sentToday = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM copilot_drafts WHERE status = 'sent' AND updated_at >= ?")
+        .get(todayIso) as { cnt?: number }
+    )?.cnt ?? 0;
+    const draftsToday = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM copilot_drafts WHERE created_at >= ?")
+        .get(todayIso) as { cnt?: number }
+    )?.cnt ?? 0;
+    const pendingTotal = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM copilot_drafts WHERE status IN ('pending', 'sending')")
+        .get() as { cnt?: number }
+    )?.cnt ?? 0;
+
+    return {
+      sentToday: Number(sentToday),
+      draftsToday: Number(draftsToday),
+      pendingTotal: Number(pendingTotal),
     };
   }
 }

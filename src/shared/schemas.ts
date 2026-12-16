@@ -22,6 +22,18 @@ export const ReasoningEffortSchema = z.enum([
   "high",
   "xhigh",
 ]);
+export const MemoryCategorySchema = z.enum([
+  "commitment",
+  "fact",
+  "preference",
+  "contact_note",
+]);
+export const MemoryStatusSchema = z.enum(["open", "done", "archived"]);
+export const MemorySourceTypeSchema = z.enum([
+  "copilot_sent",
+  "copilot_incoming",
+  "manual",
+]);
 
 /**
  * Core user-identity scopes required for reading all P2P & group unread messages.
@@ -123,6 +135,22 @@ export const FeishuCopilotConfigSchema = z.object({
   systemPrompt: z.string().default(DEFAULT_COPILOT_SYSTEM_PROMPT),
 });
 
+export const PreferredEditorSchema = z.enum(["vscode", "cursor", "explorer"]);
+
+export const MemoryConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  learnFromReplies: z.boolean().default(true),
+  autoExtractCommitments: z.boolean().default(true),
+  injectIntoDrafts: z.boolean().default(true),
+  injectProjectsIntoDrafts: z.boolean().default(true),
+  autoInvestigateOnDraft: z.boolean().default(true),
+  preferredEditor: PreferredEditorSchema.default("vscode"),
+  maxStyleSamples: z.number().int().min(1).max(10).default(4),
+  maxRecalledMemories: z.number().int().min(1).max(10).default(4),
+  dailyRecapEnabled: z.boolean().default(false),
+  dailyRecapTime: z.string().default("18:30"),
+});
+
 export const AppConfigSchema = z.object({
   server: ServerConfigSchema.default({}),
   feishu: FeishuConfigSchema.default({}),
@@ -130,6 +158,7 @@ export const AppConfigSchema = z.object({
   filters: FilterConfigSchema.default({}),
   macWechat: MacWeChatConfigSchema.default({}),
   feishuCopilot: FeishuCopilotConfigSchema.default({}),
+  memory: MemoryConfigSchema.default({}),
 });
 
 export type ReceiveIdType = z.infer<typeof ReceiveIdTypeSchema>;
@@ -146,6 +175,10 @@ export type ReplyDeliveryMode = z.infer<typeof ReplyDeliveryModeSchema>;
 export type WebBrowserChannel = z.infer<typeof WebBrowserChannelSchema>;
 export type AIProvider = z.infer<typeof AIProviderSchema>;
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
+export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
+export type MemoryStatus = z.infer<typeof MemoryStatusSchema>;
+export type MemorySourceType = z.infer<typeof MemorySourceTypeSchema>;
+export type PreferredEditor = z.infer<typeof PreferredEditorSchema>;
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>;
@@ -153,6 +186,7 @@ export type AIConfig = z.infer<typeof AIConfigSchema>;
 export type FilterConfig = z.infer<typeof FilterConfigSchema>;
 export type MacWeChatConfig = z.infer<typeof MacWeChatConfigSchema>;
 export type FeishuCopilotConfig = z.infer<typeof FeishuCopilotConfigSchema>;
+export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 export interface SafeAppConfig extends Omit<AppConfig, "feishu" | "ai"> {
@@ -368,4 +402,149 @@ export interface DaemonServiceStatus {
   autostartInstalled: boolean;
   autostartLabel: string;
   logPath: string;
+}
+
+export interface MemoryRecord {
+  id: number;
+  category: MemoryCategory;
+  title: string;
+  content: string;
+  contactName: string;
+  chatId: string;
+  chatName: string;
+  sourceType: MemorySourceType;
+  sourceRef: string;
+  dueText: string;
+  status: MemoryStatus;
+  importance: Urgency;
+  tags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ReplySampleRecord {
+  id: number;
+  chatId: string;
+  chatName: string;
+  chatType: CopilotChatType;
+  contactName: string;
+  incomingText: string;
+  aiDraft: string;
+  finalReply: string;
+  wasEdited: boolean;
+  draftId: number;
+  createdAt: string;
+}
+
+export interface ContactProfileRecord {
+  id: number;
+  chatId: string;
+  contactName: string;
+  chatType: CopilotChatType;
+  relationship: string;
+  tonePreference: string;
+  notes: string;
+  sampleCount: number;
+  lastInteractionAt: string;
+  updatedAt: string;
+}
+
+export interface MemoryStats {
+  totalMemories: number;
+  openCommitments: number;
+  doneCommitments: number;
+  totalContacts: number;
+  totalSamples: number;
+  totalProjects: number;
+  todayMemories: number;
+  todaySamples: number;
+  lastRecapDate: string | null;
+}
+
+export interface LocalProjectRecord {
+  id: number;
+  name: string;
+  rootPath: string;
+  description: string;
+  techStack: string[];
+  gitBranch: string;
+  aliases: string[];
+  boundChats: string[];
+  fileCount: number;
+  lastIndexedAt: string | null;
+  enabled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ProjectFileEntry {
+  id: number;
+  projectId: number;
+  relPath: string;
+  ext: string;
+  headings: string[];
+  sizeBytes: number;
+  mtimeMs: number;
+}
+
+export interface ProjectMatchHit {
+  project: LocalProjectRecord;
+  score: number;
+  reason: string;
+  matchedFiles: Array<{
+    relPath: string;
+    absPath: string;
+    matchedSymbols: string[];
+  }>;
+}
+
+export interface ProjectCodeSearchHit {
+  projectId: number;
+  projectName: string;
+  rootPath: string;
+  relPath: string;
+  absPath: string;
+  line: number;
+  preview: string;
+  matchType: "content" | "file";
+}
+
+export type ProjectInvestigationEngine = "auto" | "openai_tools" | "codex_cli" | "agy_cli";
+
+export interface ProjectInvestigationStep {
+  tool: string;
+  argsSummary: string;
+  resultSummary: string;
+}
+
+export interface ProjectInvestigationLocation {
+  project: string;
+  relPath: string;
+  absPath: string;
+  line: number;
+  reason: string;
+}
+
+export interface ProjectInvestigationResult {
+  ok: boolean;
+  engineUsed: string;
+  projectsInspected: Array<{ id: number; name: string; rootPath: string }>;
+  summary: string;
+  analysis: string;
+  locations: ProjectInvestigationLocation[];
+  suggestedReply: string;
+  steps: ProjectInvestigationStep[];
+  durationMs: number;
+  error?: string;
+}
+
+export interface MemoryRecapPayload {
+  dateLabel: string;
+  todaySentReplies: number;
+  todayDraftsCreated: number;
+  pendingDrafts: number;
+  todayMemoriesAdded: number;
+  todaySamplesLearned: number;
+  openCommitments: MemoryRecord[];
+  recentContacts: ContactProfileRecord[];
 }
