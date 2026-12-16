@@ -14,7 +14,7 @@ export function OverviewPage({
 }: {
   overview: OverviewResponse | null;
   recentEvents: EventRecord[];
-  onRefresh: () => Promise<void>;
+  onRefresh: () => Promise<boolean>;
   onNavigate: (tab: NavTab) => void;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
@@ -61,8 +61,8 @@ export function OverviewPage({
         <button
           type="button"
           onClick={async () => {
-            await onRefresh();
-            onToast("状态已刷新", "ok");
+            const ok = await onRefresh();
+            if (ok) onToast("状态已刷新", "ok");
           }}
           className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
         >

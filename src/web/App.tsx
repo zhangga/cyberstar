@@ -1,15 +1,51 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import type { EventRecord, OverviewResponse, SafeAppConfig } from "../shared/schemas.js";
 import { api } from "./lib/api";
+import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar, type NavTab } from "./components/Sidebar";
-import { OverviewPage } from "./pages/OverviewPage";
-import { CopilotPage } from "./pages/CopilotPage";
-import { AiCommandPage } from "./pages/AiCommandPage";
-import { MemoryPage } from "./pages/MemoryPage";
-import { PluginsPage } from "./pages/PluginsPage";
-import { RulesPage } from "./pages/RulesPage";
-import { SettingsPage } from "./pages/SettingsPage";
-import { HistoryPage } from "./pages/HistoryPage";
+
+const OverviewPage = lazy(() =>
+  import("./pages/OverviewPage").then((m) => ({ default: m.OverviewPage })),
+);
+const CopilotPage = lazy(() =>
+  import("./pages/CopilotPage").then((m) => ({ default: m.CopilotPage })),
+);
+const AiCommandPage = lazy(() =>
+  import("./pages/AiCommandPage").then((m) => ({ default: m.AiCommandPage })),
+);
+const MemoryPage = lazy(() =>
+  import("./pages/MemoryPage").then((m) => ({ default: m.MemoryPage })),
+);
+const PluginsPage = lazy(() =>
+  import("./pages/PluginsPage").then((m) => ({ default: m.PluginsPage })),
+);
+const RulesPage = lazy(() => import("./pages/RulesPage").then((m) => ({ default: m.RulesPage })));
+const SettingsPage = lazy(() =>
+  import("./pages/SettingsPage").then((m) => ({ default: m.SettingsPage })),
+);
+const HistoryPage = lazy(() =>
+  import("./pages/HistoryPage").then((m) => ({ default: m.HistoryPage })),
+);
+
+const VALID_TABS: ReadonlySet<NavTab> = new Set([
+  "overview",
+  "copilot",
+  "ai-commands",
+  "memory",
+  "plugins",
+  "rules",
+  "settings",
+  "history",
+]);
+
+function tabFromPathname(pathname: string): NavTab {
+  const seg = pathname.replace(/^\/+|\/+$/g, "").split("/")[0] as NavTab;
+  return VALID_TABS.has(seg) ? seg : "overview";
+}
+
+function pathnameForTab(tab: NavTab): string {
+  return tab === "overview" ? "/" : `/${tab}`;
+}
 
 interface ToastItem {
   id: number;
@@ -18,7 +54,7 @@ interface ToastItem {
 }
 
 export function App() {
-  const [tab, setTab] = useState<NavTab>("overview");
+  const [tab, setTabState] = useState<NavTab>(() => tabFromPathname(window.location.pathname));
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [config, setConfig] = useState<SafeAppConfig | null>(null);
   const [recentEvents, setRecentEvents] = useState<EventRecord[]>([]);
@@ -30,12 +66,29 @@ export function App() {
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [dark, setDark] = useState(() => {
     try {
-      return localStorage.getItem("cyberstar-theme") === "dark";
+      const saved = localStorage.getItem("cyberstar-theme");
+      if (saved === "dark") return true;
+      if (saved === "light") return false;
+      return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
     } catch {
       return false;
     }
   });
   const hadDisconnectRef = useRef(false);
+
+  const setTab = useCallback((next: NavTab) => {
+    setTabState(next);
+    const targetPath = pathnameForTab(next);
+    if (window.location.pathname !== targetPath) {
+      window.history.pushState({ tab: next }, "", targetPath);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onPopState = () => setTabState(tabFromPathname(window.location.pathname));
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, []);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
@@ -71,7 +124,7 @@ export function App() {
     }
   }, []);
 
-  const loadAll = useCallback(async () => {
+  const loadAll = useCallback(async (): Promise<boolean> => {
     try {
       const [ov, cfg, recent] = await Promise.all([
         api.getOverview(),
@@ -81,10 +134,16 @@ export function App() {
       setOverview(ov);
       setConfig(cfg);
       setRecentEvents(recent.items);
+      return true;
     } catch (err) {
       pushToast(`加载失败：${err instanceof Error ? err.message : String(err)}`, "err");
+      return false;
     }
   }, [pushToast]);
+
+  const reloadApp = useCallback(async (): Promise<void> => {
+    await loadAll();
+  }, [loadAll]);
 
   useEffect(() => {
     void loadAll();
@@ -138,63 +197,77 @@ export function App() {
       />
 
       <main className="mx-auto w-full max-w-6xl flex-1 px-5 py-7 lg:px-9">
-        {tab === "overview" && (
-          <OverviewPage
-            overview={overview}
-            recentEvents={recentEvents}
-            onRefresh={loadAll}
-            onNavigate={setTab}
-            onToast={pushToast}
-          />
-        )}
-        {tab === "copilot" && (
-          <CopilotPage
-            config={config}
-            refreshSignal={copilotSignal}
-            onReloadApp={loadAll}
-            onToast={pushToast}
-          />
-        )}
-        {tab === "ai-commands" && (
-          <AiCommandPage
-            config={config}
-            refreshSignal={aiCommandSignal}
-            onReloadApp={loadAll}
-            onToast={pushToast}
-          />
-        )}
-        {tab === "memory" && (
-          <MemoryPage
-            config={config}
-            refreshSignal={memorySignal}
-            onReloadApp={loadAll}
-            onToast={pushToast}
-          />
-        )}
-        {tab === "plugins" && (
-          <PluginsPage
-            overview={overview}
-            config={config}
-            onReload={loadAll}
-            onToast={pushToast}
-          />
-        )}
-        {tab === "rules" && (
-          <RulesPage config={config} onReload={loadAll} onToast={pushToast} />
-        )}
-        {tab === "settings" && (
-          <SettingsPage config={config} onReload={loadAll} onToast={pushToast} />
-        )}
-        {tab === "history" && (
-          <HistoryPage
-            refreshSignal={eventSignal}
-            onCleared={loadAll}
-            onToast={pushToast}
-          />
-        )}
+        <ErrorBoundary resetKey={tab} onResetHome={() => setTab("overview")}>
+          <Suspense
+            fallback={
+              <div className="flex items-center justify-center py-20 text-sm text-zinc-400">
+                页面加载中...
+              </div>
+            }
+          >
+            {tab === "overview" && (
+              <OverviewPage
+                overview={overview}
+                recentEvents={recentEvents}
+                onRefresh={loadAll}
+                onNavigate={setTab}
+                onToast={pushToast}
+              />
+            )}
+            {tab === "copilot" && (
+              <CopilotPage
+                config={config}
+                refreshSignal={copilotSignal}
+                onReloadApp={reloadApp}
+                onToast={pushToast}
+              />
+            )}
+            {tab === "ai-commands" && (
+              <AiCommandPage
+                config={config}
+                refreshSignal={aiCommandSignal}
+                onReloadApp={reloadApp}
+                onToast={pushToast}
+              />
+            )}
+            {tab === "memory" && (
+              <MemoryPage
+                config={config}
+                refreshSignal={memorySignal}
+                onReloadApp={reloadApp}
+                onToast={pushToast}
+              />
+            )}
+            {tab === "plugins" && (
+              <PluginsPage
+                overview={overview}
+                config={config}
+                onReload={reloadApp}
+                onToast={pushToast}
+              />
+            )}
+            {tab === "rules" && (
+              <RulesPage config={config} onReload={reloadApp} onToast={pushToast} />
+            )}
+            {tab === "settings" && (
+              <SettingsPage config={config} onReload={reloadApp} onToast={pushToast} />
+            )}
+            {tab === "history" && (
+              <HistoryPage
+                refreshSignal={eventSignal}
+                onCleared={reloadApp}
+                onToast={pushToast}
+              />
+            )}
+          </Suspense>
+        </ErrorBoundary>
       </main>
 
-      <div className="fixed right-5 bottom-5 z-50 flex flex-col gap-2">
+      <div
+        role="status"
+        aria-live="polite"
+        className="fixed right-5 bottom-5 z-50 flex flex-col gap-2"
+      >
         {toasts.map((t) => (
           <div
             key={t.id}

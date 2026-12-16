@@ -35,6 +35,7 @@ import type {
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Badge, Switch } from "../components/Badge";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 type SubTab = "memories" | "projects" | "contacts" | "samples";
 
@@ -63,6 +64,11 @@ export function MemoryPage({
   const [contacts, setContacts] = useState<ContactProfileRecord[]>([]);
   const [samples, setSamples] = useState<ReplySampleRecord[]>([]);
   const [busy, setBusy] = useState<string | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<{
+    type: "memory" | "contact" | "sample" | "project";
+    id: number;
+    label: string;
+  } | null>(null);
 
   // Local project registry & code locator state
   const [editingProjectId, setEditingProjectId] = useState<number | null>(null);
@@ -278,6 +284,7 @@ export function MemoryPage({
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setDeleteConfirm(null);
     }
   }
 
@@ -322,6 +329,7 @@ export function MemoryPage({
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setDeleteConfirm(null);
     }
   }
 
@@ -335,6 +343,7 @@ export function MemoryPage({
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setDeleteConfirm(null);
     }
   }
 
@@ -493,6 +502,7 @@ export function MemoryPage({
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setDeleteConfirm(null);
     }
   }
 
@@ -641,7 +651,7 @@ export function MemoryPage({
             type="button"
             disabled={busy !== null}
             onClick={() => void handleSendRecap(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
           >
             <Send className="h-3.5 w-3.5" />
             {busy === "recap-send" ? "推送中..." : "推送今日星图复盘卡"}
@@ -650,7 +660,7 @@ export function MemoryPage({
             type="button"
             disabled={busy !== null}
             onClick={() => void loadData()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900"
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
           >
             <RefreshCw className="h-4 w-4" />
             刷新
@@ -713,7 +723,7 @@ export function MemoryPage({
             <button
               type="button"
               onClick={() => setShowAddMemory(false)}
-              className="text-xs text-zinc-500 hover:text-zinc-800"
+              className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
             >
               收起
             </button>
@@ -856,7 +866,7 @@ export function MemoryPage({
                   className={`rounded-full px-3 py-1 text-xs font-medium ${
                     categoryFilter === cat
                       ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
-                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                   }`}
                 >
                   {cat === "all" ? "全部分类" : CATEGORY_META[cat].label}
@@ -879,7 +889,7 @@ export function MemoryPage({
                   className={`rounded-full px-2.5 py-1 text-xs font-medium ${
                     statusFilter === st.id
                       ? "bg-indigo-600 text-white"
-                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                   }`}
                 >
                   {st.label}
@@ -955,7 +965,7 @@ export function MemoryPage({
                           type="button"
                           disabled={busy !== null}
                           onClick={() => void handleUpdateMemoryStatus(m.id, "done")}
-                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                          className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
                           完成
@@ -965,7 +975,7 @@ export function MemoryPage({
                           type="button"
                           disabled={busy !== null}
                           onClick={() => void handleUpdateMemoryStatus(m.id, "open")}
-                          className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300"
+                          className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                         >
                           重开
                         </button>
@@ -976,7 +986,8 @@ export function MemoryPage({
                           disabled={busy !== null}
                           onClick={() => void handleUpdateMemoryStatus(m.id, "archived")}
                           title="归档"
-                          className="rounded-lg border border-zinc-200 p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700"
+                          aria-label="归档记忆"
+                          className="rounded-lg border border-zinc-200 p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
                         >
                           <Archive className="h-3.5 w-3.5" />
                         </button>
@@ -984,9 +995,12 @@ export function MemoryPage({
                       <button
                         type="button"
                         disabled={busy !== null}
-                        onClick={() => void handleDeleteMemory(m.id)}
+                        onClick={() =>
+                          setDeleteConfirm({ type: "memory", id: m.id, label: m.title })
+                        }
                         title="删除"
-                        className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+                        aria-label="删除记忆"
+                        className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -1012,7 +1026,7 @@ export function MemoryPage({
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                     locatorMode === "ai"
                       ? "bg-indigo-600 text-white"
-                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                   }`}
                 >
                   <Sparkles className="h-3.5 w-3.5" />
@@ -1024,7 +1038,7 @@ export function MemoryPage({
                   className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors ${
                     locatorMode === "grep"
                       ? "bg-emerald-600 text-white"
-                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                      : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                   }`}
                 >
                   <Code2 className="h-3.5 w-3.5" />
@@ -1152,7 +1166,8 @@ export function MemoryPage({
                                       void handleCopyPath(`${loc.absPath}:${loc.line}`)
                                     }
                                     title="复制路径与行号"
-                                    className="rounded-md border border-zinc-200 p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700"
+                                    aria-label="复制路径与行号"
+                                    className="rounded-md border border-zinc-200 p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800"
                                   >
                                     <Copy className="h-3 w-3" />
                                   </button>
@@ -1175,7 +1190,7 @@ export function MemoryPage({
                             <button
                               type="button"
                               onClick={() => void handleCopyPath(investigateRes.suggestedReply)}
-                              className="shrink-0 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-zinc-900 dark:text-emerald-300"
+                              className="shrink-0 rounded-md border border-emerald-300 bg-white px-2.5 py-1 text-[11px] font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-zinc-900 dark:text-emerald-300 dark:hover:bg-emerald-500/20"
                             >
                               复制回复
                             </button>
@@ -1184,7 +1199,7 @@ export function MemoryPage({
 
                         {investigateRes.steps.length > 0 && (
                           <details className="text-[11px] text-zinc-500">
-                            <summary className="cursor-pointer font-medium hover:text-zinc-700">
+                            <summary className="cursor-pointer font-medium hover:text-zinc-700 dark:hover:text-zinc-200">
                               查看 AI 只读目录探索轨迹（共 {investigateRes.steps.length} 步）
                             </summary>
                             <ol className="mt-1.5 space-y-1 pl-4 list-decimal font-mono">
@@ -1275,7 +1290,8 @@ export function MemoryPage({
                               type="button"
                               onClick={() => void handleOpenPath(hit.absPath, undefined, "explorer")}
                               title="在资源管理器中定位"
-                              className="rounded-md border border-zinc-200 bg-white p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900"
+                              aria-label="在资源管理器中定位"
+                              className="rounded-md border border-zinc-200 bg-white p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
                             >
                               <FolderOpen className="h-3 w-3" />
                             </button>
@@ -1289,7 +1305,8 @@ export function MemoryPage({
                                 )
                               }
                               title="复制绝对路径"
-                              className="rounded-md border border-zinc-200 bg-white p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900"
+                              aria-label="复制绝对路径"
+                              className="rounded-md border border-zinc-200 bg-white p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800"
                             >
                               <Copy className="h-3 w-3" />
                             </button>
@@ -1327,7 +1344,7 @@ export function MemoryPage({
                           description: "",
                         });
                       }}
-                      className="text-xs text-zinc-500 hover:text-zinc-800"
+                      className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                     >
                       取消
                     </button>
@@ -1408,7 +1425,7 @@ export function MemoryPage({
                     type="button"
                     disabled={busy !== null}
                     onClick={() => void handleDiscoverRepos()}
-                    className="shrink-0 rounded-lg border border-zinc-200 bg-zinc-100 px-3 py-1.5 text-xs font-medium hover:bg-zinc-200 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+                    className="shrink-0 rounded-lg border border-zinc-200 bg-zinc-100 px-3 py-1.5 text-xs font-medium hover:bg-zinc-200 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
                   >
                     {busy === "discover" ? "扫描中..." : "发现工程"}
                   </button>
@@ -1454,7 +1471,7 @@ export function MemoryPage({
                     type="button"
                     disabled={busy !== null}
                     onClick={() => void handleNormalizeAliases()}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-indigo-400"
+                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2.5 py-1 text-[11px] font-medium text-indigo-600 hover:bg-indigo-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-indigo-400 dark:hover:bg-indigo-500/15"
                   >
                     <Sparkles className="h-3 w-3" />
                     自动拆词优化关键词
@@ -1528,7 +1545,7 @@ export function MemoryPage({
                           type="button"
                           disabled={busy !== null}
                           onClick={() => void handleReindexProject(p.id)}
-                          className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700"
+                          className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                         >
                           {busy === `reindex-${p.id}` ? "索引中..." : "重建索引"}
                         </button>
@@ -1544,15 +1561,19 @@ export function MemoryPage({
                               description: p.description,
                             });
                           }}
-                          className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700"
+                          className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                         >
                           编辑
                         </button>
                         <button
                           type="button"
                           disabled={busy !== null}
-                          onClick={() => void handleDeleteProject(p.id)}
-                          className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+                          onClick={() =>
+                            setDeleteConfirm({ type: "project", id: p.id, label: p.name })
+                          }
+                          title="移除工程关联"
+                          aria-label="移除工程关联"
+                          className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1590,7 +1611,7 @@ export function MemoryPage({
                       notes: "",
                     });
                   }}
-                  className="text-xs text-zinc-500 hover:text-zinc-800"
+                  className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                 >
                   取消编辑
                 </button>
@@ -1691,15 +1712,19 @@ export function MemoryPage({
                             notes: c.notes,
                           });
                         }}
-                        className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700"
+                        className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                       >
                         编辑
                       </button>
                       <button
                         type="button"
                         disabled={busy !== null}
-                        onClick={() => void handleDeleteContact(c.id)}
-                        className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+                        onClick={() =>
+                          setDeleteConfirm({ type: "contact", id: c.id, label: c.contactName })
+                        }
+                        title="删除联系人画像"
+                        aria-label="删除联系人画像"
+                        className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>
@@ -1801,7 +1826,7 @@ export function MemoryPage({
                   type="button"
                   disabled={busy !== null}
                   onClick={() => void handleBootstrap()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
                   {busy === "bootstrap" ? "导入中..." : "从历史已发送草稿冷启动学习"}
@@ -1842,7 +1867,7 @@ export function MemoryPage({
               <button
                 type="submit"
                 disabled={busy !== null}
-                className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
+                className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
               >
                 预览本次起草将注入的记忆上下文
               </button>
@@ -1861,7 +1886,7 @@ export function MemoryPage({
                                 key={`${hp.project.id}-${f.relPath}`}
                                 type="button"
                                 onClick={() => void handleOpenPath(f.absPath, 1, "vscode")}
-                                className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 font-mono text-[11px] text-blue-700 hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300"
+                                className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 font-mono text-[11px] text-blue-700 hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
                               >
                                 <Code2 className="h-3 w-3" />
                                 {hp.project.name}/{f.relPath}
@@ -1872,7 +1897,7 @@ export function MemoryPage({
                                 key={`proj-${hp.project.id}`}
                                 type="button"
                                 onClick={() => void handleOpenPath(hp.project.rootPath, undefined, "vscode")}
-                                className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 font-mono text-[11px] text-blue-700 hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300"
+                                className="inline-flex items-center gap-1 rounded bg-blue-50 px-2 py-0.5 font-mono text-[11px] text-blue-700 hover:bg-blue-100 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
                               >
                                 <Code2 className="h-3 w-3" />
                                 {hp.project.name}
@@ -1921,8 +1946,16 @@ export function MemoryPage({
                         <button
                           type="button"
                           disabled={busy !== null}
-                          onClick={() => void handleDeleteSample(s.id)}
-                          className="rounded p-1 text-zinc-400 hover:text-rose-600"
+                          onClick={() =>
+                            setDeleteConfirm({
+                              type: "sample",
+                              id: s.id,
+                              label: `${s.contactName} 的回复样本`,
+                            })
+                          }
+                          title="移除风格样本"
+                          aria-label="移除风格样本"
+                          className="rounded p-1 text-zinc-400 hover:text-rose-600 dark:hover:text-rose-400"
                         >
                           <Trash2 className="h-3.5 w-3.5" />
                         </button>
@@ -1947,6 +1980,34 @@ export function MemoryPage({
           </div>
         </div>
       )}
+
+      <ConfirmDialog
+        open={deleteConfirm !== null}
+        title={
+          deleteConfirm?.type === "memory"
+            ? "删除该条记忆？"
+            : deleteConfirm?.type === "project"
+              ? "移除本地工程关联？"
+              : deleteConfirm?.type === "contact"
+                ? "删除联系人风格画像？"
+                : "移除该风格样本？"
+        }
+        description={
+          deleteConfirm?.type === "project"
+            ? `将移除「${deleteConfirm.label}」的关联配置与文件索引（不会删除磁盘上的任何源代码文件）。`
+            : `确定删除「${deleteConfirm?.label ?? ""}」？该操作不可撤销。`
+        }
+        confirmLabel={deleteConfirm?.type === "project" ? "确认移除" : "确认删除"}
+        busy={busy !== null && busy.startsWith("del-")}
+        onCancel={() => setDeleteConfirm(null)}
+        onConfirm={() => {
+          if (!deleteConfirm) return;
+          if (deleteConfirm.type === "memory") void handleDeleteMemory(deleteConfirm.id);
+          else if (deleteConfirm.type === "project") void handleDeleteProject(deleteConfirm.id);
+          else if (deleteConfirm.type === "contact") void handleDeleteContact(deleteConfirm.id);
+          else if (deleteConfirm.type === "sample") void handleDeleteSample(deleteConfirm.id);
+        }}
+      />
     </div>
   );
 }

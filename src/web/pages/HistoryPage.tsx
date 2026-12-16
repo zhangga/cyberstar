@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { RefreshCw, Trash2 } from "lucide-react";
 import type { EventRecord } from "../../shared/schemas.js";
 import { api } from "../lib/api";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 import { EventRow } from "../components/EventRow";
 
 const STATUS_TABS = [
@@ -24,29 +25,43 @@ export function HistoryPage({
   const [status, setStatus] = useState("all");
   const [search, setSearch] = useState("");
   const [items, setItems] = useState<EventRecord[]>([]);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const [clearing, setClearing] = useState(false);
 
-  const load = useCallback(async () => {
-    try {
-      const res = await api.listEvents({ limit: 150, status, search });
-      setItems(res.items);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    }
-  }, [status, search, onToast]);
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const res = await api.listEvents({ limit: 150, status, search }, { signal });
+        if (signal?.aborted) return;
+        setItems(res.items);
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        onToast(err instanceof Error ? err.message : String(err), "err");
+      }
+    },
+    [status, search, onToast],
+  );
 
   useEffect(() => {
-    const timer = setTimeout(() => void load(), search ? 200 : 0);
-    return () => clearTimeout(timer);
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => void load(ctrl.signal), search ? 200 : 0);
+    return () => {
+      clearTimeout(timer);
+      ctrl.abort();
+    };
   }, [load, refreshSignal, search]);
 
-  async function handleClear() {
-    if (!window.confirm("确定清空所有事件历史记录吗？")) return;
+  async function executeClear() {
+    setClearing(true);
     try {
       await api.clearEvents();
+      setConfirmClearOpen(false);
       await Promise.all([load(), onCleared()]);
       onToast("历史记录已清空", "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setClearing(false);
     }
   }
 
@@ -70,7 +85,7 @@ export function HistoryPage({
           </button>
           <button
             type="button"
-            onClick={() => void handleClear()}
+            onClick={() => setConfirmClearOpen(true)}
             className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium text-rose-600 hover:bg-rose-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:bg-rose-950/40"
           >
             <Trash2 className="h-4 w-4" />
@@ -90,7 +105,7 @@ export function HistoryPage({
                 className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                   status === t.id
                     ? "bg-blue-600 text-white"
-                    : "border border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                    : "border border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                 }`}
               >
                 {t.label}
@@ -116,6 +131,16 @@ export function HistoryPage({
           )}
         </div>
       </div>
+
+      <ConfirmDialog
+        open={confirmClearOpen}
+        title="清空所有事件历史记录"
+        description="确定清空本地存储中的全部通知事件日志吗？此操作不可撤销。"
+        confirmLabel="确认清空"
+        busy={clearing}
+        onConfirm={() => void executeClear()}
+        onCancel={() => setConfirmClearOpen(false)}
+      />
     </div>
   );
 }

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   Bot,
   ChevronDown,
@@ -21,23 +21,23 @@ import {
   Trash2,
   XCircle,
 } from "lucide-react";
-import {
-  FEISHU_REACTION_PRESETS,
-  getFeishuReactionPreset,
-  type AppUpgradeSessionView,
-  type CopilotChatType,
-  type CopilotDraftRecord,
-  type CopilotRewriteStyle,
-  type CopilotStatusResponse,
-  type DaemonServiceStatus,
-  type DeviceAuthSessionView,
-  type ProjectInvestigationResult,
-  type ReplyDeliveryMode,
-  type SafeAppConfig,
-  type WebBrowserChannel,
+import { FEISHU_REACTION_PRESETS, getFeishuReactionPreset } from "../../shared/reactions.js";
+import type {
+  AppUpgradeSessionView,
+  CopilotChatType,
+  CopilotDraftRecord,
+  CopilotRewriteStyle,
+  CopilotStatusResponse,
+  DaemonServiceStatus,
+  DeviceAuthSessionView,
+  ProjectInvestigationResult,
+  ReplyDeliveryMode,
+  SafeAppConfig,
+  WebBrowserChannel,
 } from "../../shared/schemas.js";
-import { api } from "../lib/api";
+import { api, ApiError } from "../lib/api";
 import { Badge, Switch } from "../components/Badge";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 const DRAFT_STATUS_LABELS: Record<string, string> = {
   pending: "待确认",
@@ -84,6 +84,14 @@ export function CopilotPage({
   const [editMap, setEditMap] = useState<Record<number, string>>({});
   const [investigateMap, setInvestigateMap] = useState<Record<number, ProjectInvestigationResult>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [confirmAction, setConfirmAction] = useState<"logout" | "clear-drafts" | null>(null);
+  const dirtyEditIdsRef = useRef<Set<number>>(new Set());
+  const wsRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const loadCopilotRef = useRef<() => Promise<void>>(async () => {});
+  const onReloadAppRef = useRef(onReloadApp);
+  const onToastRef = useRef(onToast);
+  onReloadAppRef.current = onReloadApp;
+  onToastRef.current = onToast;
 
   // Device OAuth & App Upgrade active sessions
   const [deviceSession, setDeviceSession] = useState<DeviceAuthSessionView | null>(null);
@@ -131,29 +139,70 @@ export function CopilotPage({
   const [testText, setTestText] = useState("CyberStar 飞书网页版通道测试消息");
   const [testFillOnly, setTestFillOnly] = useState(true);
 
+  // Fetch daemon/autostart service status once on mount (avoids spawning reg/schtasks on every SSE tick)
+  useEffect(() => {
+    let active = true;
+    void api
+      .getDaemonServiceStatus()
+      .then((svc) => {
+        if (active && svc?.service) setServiceStatus(svc.service);
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+      if (wsRefreshTimerRef.current) {
+        clearTimeout(wsRefreshTimerRef.current);
+        wsRefreshTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const loadCopilot = useCallback(async () => {
     try {
-      const [st, list, svc] = await Promise.all([
+      if (!draftInboxOpen) {
+        const st = await api.getCopilotStatus();
+        setStatus(st);
+        return;
+      }
+      const [st, list] = await Promise.all([
         api.getCopilotStatus(),
         api.listCopilotDrafts({ status: statusFilter, limit: 50 }),
-        api.getDaemonServiceStatus().catch(() => null),
       ]);
       setStatus(st);
       setDrafts(list.items);
-      if (svc?.service) setServiceStatus(svc.service);
+      const liveIds = new Set<number>(list.items.map((d) => d.id));
       setEditMap((prev) => {
-        const next = { ...prev };
+        const next: Record<number, string> = {};
         for (const d of list.items) {
-          if (!(d.id in next)) {
+          if (dirtyEditIdsRef.current.has(d.id) && d.id in prev) {
+            next[d.id] = prev[d.id];
+          } else {
             next[d.id] = d.editedReply || d.suggestedReply;
           }
         }
+        for (const id of Array.from(dirtyEditIdsRef.current)) {
+          if (!liveIds.has(id)) dirtyEditIdsRef.current.delete(id);
+        }
         return next;
       });
+      if (statusFilter === "all") {
+        setInvestigateMap((prev) => {
+          const keys = Object.keys(prev);
+          if (keys.every((k) => liveIds.has(Number(k)))) return prev;
+          const next: Record<number, ProjectInvestigationResult> = {};
+          for (const [k, v] of Object.entries(prev)) {
+            const id = Number(k);
+            if (liveIds.has(id)) next[id] = v;
+          }
+          return next;
+        });
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     }
-  }, [statusFilter, onToast]);
+  }, [draftInboxOpen, statusFilter, onToast]);
+
+  loadCopilotRef.current = loadCopilot;
 
   useEffect(() => {
     void loadCopilot();
@@ -189,44 +238,107 @@ export function CopilotPage({
     setSystemPrompt(c.systemPrompt);
   }, [config]);
 
-  // Poll pending Device OAuth session automatically
+  // Poll pending Device OAuth session automatically (stable deps, stops on 4xx or repeated errors)
+  const deviceSessionId = deviceSession?.status === "pending" ? deviceSession.sessionId : null;
+  const devicePollMs = Math.max(2, deviceSession?.intervalSeconds ?? 5) * 1000;
   useEffect(() => {
-    if (!deviceSession || deviceSession.status !== "pending") return;
-    const timer = setInterval(async () => {
+    if (!deviceSessionId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveErrors = 0;
+
+    const poll = async () => {
       try {
-        const res = await api.getCopilotDeviceAuth(deviceSession.sessionId);
+        const res = await api.getCopilotDeviceAuth(deviceSessionId);
+        if (cancelled) return;
+        consecutiveErrors = 0;
         setDeviceSession(res.session);
         if (res.session.status === "authorized") {
-          onToast(`飞书用户态授权成功：${res.auth.userName || res.auth.openId}`, "ok");
-          await loadCopilot();
-          await onReloadApp();
-        } else if (res.session.status !== "pending") {
-          onToast(res.session.error || `授权状态：${res.session.status}`, "err");
+          onToastRef.current(`飞书用户态授权成功：${res.auth.userName || res.auth.openId}`, "ok");
+          await loadCopilotRef.current();
+          await onReloadAppRef.current();
+          return;
         }
-      } catch {
-        // Ignore transient poll errors
+        if (res.session.status !== "pending") {
+          onToastRef.current(res.session.error || `授权状态：${res.session.status}`, "err");
+          return;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        const isClientError = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        if (isClientError || consecutiveErrors >= 5) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setDeviceSession((prev) =>
+            prev && prev.sessionId === deviceSessionId
+              ? { ...prev, status: "error", error: `授权轮询已停止：${msg}` }
+              : prev,
+          );
+          onToastRef.current(`设备码授权轮询中断：${msg}`, "err");
+          return;
+        }
       }
-    }, Math.max(2, deviceSession.intervalSeconds) * 1000);
-    return () => clearInterval(timer);
-  }, [deviceSession, loadCopilot, onReloadApp, onToast]);
+      if (!cancelled) {
+        timer = setTimeout(() => void poll(), devicePollMs);
+      }
+    };
 
-  // Poll pending App Upgrade session
+    timer = setTimeout(() => void poll(), devicePollMs);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [deviceSessionId, devicePollMs]);
+
+  // Poll pending App Upgrade session (stable deps, stops on 4xx or repeated errors)
+  const upgradeSessionId = upgradeSession?.status === "pending" ? upgradeSession.sessionId : null;
   useEffect(() => {
-    if (!upgradeSession || upgradeSession.status !== "pending") return;
-    const timer = setInterval(async () => {
+    if (!upgradeSessionId) return;
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let consecutiveErrors = 0;
+
+    const poll = async () => {
       try {
-        const res = await api.getCopilotAppUpgrade(upgradeSession.sessionId);
+        const res = await api.getCopilotAppUpgrade(upgradeSessionId);
+        if (cancelled) return;
+        consecutiveErrors = 0;
         setUpgradeSession(res.session);
         if (res.session.status === "completed") {
-          onToast("应用二期权限与卡片回调已升级完成，现在可进行用户态授权登录", "ok");
-          await loadCopilot();
+          onToastRef.current("应用二期权限与卡片回调已升级完成，现在可进行用户态授权登录", "ok");
+          await loadCopilotRef.current();
+          return;
         }
-      } catch {
-        // Ignore transient poll errors
+        if (res.session.status !== "pending") {
+          onToastRef.current(res.session.error || `权限升级状态：${res.session.status}`, "err");
+          return;
+        }
+      } catch (err) {
+        if (cancelled) return;
+        consecutiveErrors += 1;
+        const isClientError = err instanceof ApiError && err.status >= 400 && err.status < 500;
+        if (isClientError || consecutiveErrors >= 5) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setUpgradeSession((prev) =>
+            prev && prev.sessionId === upgradeSessionId
+              ? { ...prev, status: "error", error: `升级轮询已停止：${msg}` }
+              : prev,
+          );
+          onToastRef.current(`权限升级状态轮询中断：${msg}`, "err");
+          return;
+        }
       }
-    }, 3000);
-    return () => clearInterval(timer);
-  }, [upgradeSession, loadCopilot, onToast]);
+      if (!cancelled) {
+        timer = setTimeout(() => void poll(), 3000);
+      }
+    };
+
+    timer = setTimeout(() => void poll(), 3000);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+    };
+  }, [upgradeSessionId]);
 
   async function handleTogglePlugin(enabled: boolean) {
     setBusy("toggle");
@@ -291,6 +403,7 @@ export function CopilotPage({
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setConfirmAction(null);
     }
   }
 
@@ -304,7 +417,11 @@ export function CopilotPage({
         await api.disconnectCopilotWs();
         onToast("已断开 WSClient 长连接", "ok");
       }
-      setTimeout(() => void loadCopilot(), 800);
+      if (wsRefreshTimerRef.current) clearTimeout(wsRefreshTimerRef.current);
+      wsRefreshTimerRef.current = setTimeout(() => {
+        wsRefreshTimerRef.current = null;
+        void loadCopilotRef.current();
+      }, 800);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -479,6 +596,7 @@ export function CopilotPage({
     try {
       const text = (editMap[d.id] ?? d.editedReply ?? d.suggestedReply).trim();
       const res = await api.sendCopilotDraft(d.id, text);
+      dirtyEditIdsRef.current.delete(d.id);
       onToast(
         res.draft.feishuMessageId.startsWith("sim_")
           ? `模拟草稿 #${d.id} 已确认（演练闭环）`
@@ -572,6 +690,7 @@ export function CopilotPage({
     setBusy(`regen-${id}-${style ?? "default"}`);
     try {
       const res = await api.regenerateCopilotDraft(id, style ? { style } : {});
+      dirtyEditIdsRef.current.delete(id);
       setEditMap((prev) => ({ ...prev, [id]: res.draft.suggestedReply }));
       const styleLabel =
         style === "concise" ? "更简短" : style === "polite" ? "更委婉" : style === "defer" ? "稍后处理" : "默认";
@@ -588,12 +707,16 @@ export function CopilotPage({
     setBusy("clear");
     try {
       const res = await api.clearCopilotDrafts();
+      dirtyEditIdsRef.current.clear();
+      setEditMap({});
+      setInvestigateMap({});
       onToast(`已清空 ${res.deleted} 条副驾草稿`, "ok");
       await loadCopilot();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setConfirmAction(null);
     }
   }
 
@@ -764,7 +887,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleStartUpgrade()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
             >
               <ShieldPlus className="h-3.5 w-3.5" />
               {busy === "upgrade" ? "生成中..." : "一键补齐二期权限与回调"}
@@ -782,7 +905,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleWebOAuth()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
             >
               <ExternalLink className="h-3.5 w-3.5" />
               网页 OAuth 授权
@@ -791,7 +914,7 @@ export function CopilotPage({
               <button
                 type="button"
                 disabled={busy !== null}
-                onClick={() => void handleLogout()}
+                onClick={() => setConfirmAction("logout")}
                 className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
               >
                 <LogOut className="h-3.5 w-3.5" />
@@ -805,7 +928,9 @@ export function CopilotPage({
               <div className="font-semibold text-blue-700 dark:text-blue-300">
                 {upgradeSession.status === "completed"
                   ? "✅ 应用权限与回调已升级完成"
-                  : "请打开下方链接确认补齐 CyberStar 二期权限与卡片回调："}
+                  : upgradeSession.status === "pending"
+                    ? "请打开下方链接确认补齐 CyberStar 二期权限与卡片回调："
+                    : `升级结束：${upgradeSession.error || upgradeSession.status}`}
               </div>
               <a
                 href={upgradeSession.url}
@@ -910,7 +1035,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleWsConnect(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
             >
               <Radio className="h-3.5 w-3.5" />
               建立/重连 WSClient
@@ -919,7 +1044,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleFlushDigest()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
             >
               <Inbox className="h-3.5 w-3.5" />
               {busy === "flush-digest" ? "推送中..." : "立即推送汇总卡"}
@@ -928,7 +1053,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleWsConnect(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
             >
               断开长连接
             </button>
@@ -987,7 +1112,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleCheckWebLogin()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
             >
               检测登录
             </button>
@@ -995,7 +1120,7 @@ export function CopilotPage({
               type="button"
               disabled={busy !== null}
               onClick={() => void handleSwitchHeadless()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
             >
               {busy === "web-headless" ? "切换中..." : "切后台静默"}
             </button>
@@ -1004,7 +1129,7 @@ export function CopilotPage({
                 type="button"
                 disabled={busy !== null}
                 onClick={() => void handleCloseWebBrowser()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
               >
                 关闭浏览器
               </button>
@@ -1506,7 +1631,7 @@ export function CopilotPage({
                     className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                       statusFilter === st
                         ? "bg-blue-600 text-white"
-                        : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                        : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                     }`}
                   >
                     {st === "all" ? "全部" : DRAFT_STATUS_LABELS[st]}
@@ -1517,7 +1642,7 @@ export function CopilotPage({
                     type="button"
                     disabled={busy !== null}
                     onClick={() => void handlePruneDrafts()}
-                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-blue-300 hover:text-blue-600 dark:border-zinc-700"
+                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-blue-300 hover:text-blue-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-blue-500/50 dark:hover:text-blue-400"
                   >
                     <Clock className="h-3 w-3" />
                     清理过期
@@ -1527,8 +1652,8 @@ export function CopilotPage({
                   <button
                     type="button"
                     disabled={busy !== null}
-                    onClick={() => void handleClearDrafts()}
-                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+                    onClick={() => setConfirmAction("clear-drafts")}
+                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
                   >
                     <Trash2 className="h-3 w-3" />
                     清空
@@ -1631,9 +1756,10 @@ export function CopilotPage({
                           rows={2}
                           disabled={!editable}
                           value={currentText}
-                          onChange={(e) =>
-                            setEditMap((prev) => ({ ...prev, [d.id]: e.target.value }))
-                          }
+                          onChange={(e) => {
+                            dirtyEditIdsRef.current.add(d.id);
+                            setEditMap((prev) => ({ ...prev, [d.id]: e.target.value }));
+                          }}
                           className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
                         />
                       </div>
@@ -1665,7 +1791,7 @@ export function CopilotPage({
                                   title={`${p.label}（${p.emojiType}）：${p.usage}`}
                                   className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
                                     isRec
-                                      ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300"
+                                      ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
                                       : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
                                   }`}
                                 >
@@ -1695,7 +1821,7 @@ export function CopilotPage({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void handleRegenerate(d.id, "concise")}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
                               >
                                 ⚡ 更简短
                               </button>
@@ -1703,7 +1829,7 @@ export function CopilotPage({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void handleRegenerate(d.id, "polite")}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
                               >
                                 🤝 更委婉
                               </button>
@@ -1711,7 +1837,7 @@ export function CopilotPage({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void handleRegenerate(d.id, "defer")}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
                               >
                                 ⏰ 稍后处理
                               </button>
@@ -1719,7 +1845,7 @@ export function CopilotPage({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void handleInvestigateDraft(d)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
                               >
                                 <Code2 className="h-3.5 w-3.5" />
                                 {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
@@ -1728,7 +1854,7 @@ export function CopilotPage({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void handleDispatchDraftToAi(d)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
                               >
                                 <Terminal className="h-3.5 w-3.5" />
                                 {busy === `aicmd-${d.id}` ? "派发中..." : "/ai 直接修复"}
@@ -1737,7 +1863,7 @@ export function CopilotPage({
                                 type="button"
                                 disabled={busy !== null}
                                 onClick={() => void dismissDraft(d.id)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                               >
                                 <XCircle className="h-3.5 w-3.5" />
                                 忽略
@@ -1777,6 +1903,7 @@ export function CopilotPage({
                                   <button
                                     type="button"
                                     onClick={() => {
+                                      dirtyEditIdsRef.current.add(d.id);
                                       setEditMap((prev) => ({
                                         ...prev,
                                         [d.id]: investigateMap[d.id].suggestedReply,
@@ -1838,6 +1965,23 @@ export function CopilotPage({
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmAction !== null}
+        title={confirmAction === "logout" ? "退出飞书用户态授权？" : "清空全部副驾草稿？"}
+        description={
+          confirmAction === "logout"
+            ? "退出后将停止未读消息扫描与用户态 API 调用，之后需重新通过设备码或网页 OAuth 授权。"
+            : `将删除本地数据库中的全部副驾草稿记录（共 ${status?.counts.total ?? drafts.length} 条），操作不可撤销。`
+        }
+        confirmLabel={confirmAction === "logout" ? "确认退出授权" : "确认清空"}
+        busy={busy === "logout" || busy === "clear"}
+        onCancel={() => setConfirmAction(null)}
+        onConfirm={() => {
+          if (confirmAction === "logout") void handleLogout();
+          else if (confirmAction === "clear-drafts") void handleClearDrafts();
+        }}
+      />
     </div>
   );
 }

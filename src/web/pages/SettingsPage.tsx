@@ -375,7 +375,7 @@ export function SettingsPage({
                   type="button"
                   disabled={busy !== null}
                   onClick={() => void handleLookupUser()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800"
+                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
                 >
                   <Search className="h-3.5 w-3.5" />
                   查询
@@ -392,7 +392,7 @@ export function SettingsPage({
                   type="button"
                   disabled={busy !== null}
                   onClick={() => void handleLoadChats()}
-                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800"
+                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
                 >
                   <Users className="h-3.5 w-3.5" />
                   拉取群聊列表
@@ -560,7 +560,7 @@ export function SettingsPage({
                       disabled={busy !== null}
                       onClick={() => void handleFetchModels()}
                       title="拉取可用模型列表"
-                      className="inline-flex shrink-0 items-center rounded-lg border border-zinc-200 bg-zinc-100 px-2.5 text-xs hover:bg-zinc-200 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+                      className="inline-flex shrink-0 items-center rounded-lg border border-zinc-200 bg-zinc-100 px-2.5 text-xs hover:bg-zinc-200 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
                     >
                       <ListFilter className="h-3.5 w-3.5" />
                     </button>

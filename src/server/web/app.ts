@@ -556,10 +556,10 @@ export function createApp(rt: CyberStarRuntime): Hono {
       rt.bus.emit({ type: "copilot", data: { event: "auth_updated", auth } });
       const safeUser = escapeHtml(auth.userName || auth.openId);
       return c.html(
-        `<html><meta charset="utf-8"><meta http-equiv="refresh" content="2;url=/" /><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
+        `<html><meta charset="utf-8"><meta http-equiv="refresh" content="2;url=/copilot" /><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
           <h2>✅ CyberStar 飞书用户态授权成功</h2>
           <p>已绑定账号：<strong>${safeUser}</strong></p>
-          <p>2 秒后自动返回 CyberStar 管理后台…… <a href="/">立即返回</a></p>
+          <p>2 秒后自动返回 CyberStar 飞书 AI 副驾…… <a href="/copilot">立即返回</a></p>
         </body></html>`,
       );
     } catch (err) {

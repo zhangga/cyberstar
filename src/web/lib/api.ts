@@ -32,6 +32,15 @@ import type {
   Urgency,
 } from "../../shared/schemas.js";
 
+export class ApiError extends Error {
+  status: number;
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
@@ -49,11 +58,11 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
       if (res.ok) {
         throw new Error(`接口返回了非 JSON 内容（${url}）`);
       }
-      throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`);
+      throw new ApiError(`HTTP ${res.status}: ${text.slice(0, 120)}`, res.status);
     }
   }
   if (!res.ok) {
-    throw new Error(String(data.error ?? data.detail ?? `HTTP ${res.status}`));
+    throw new ApiError(String(data.error ?? data.detail ?? `HTTP ${res.status}`), res.status);
   }
   return data as T;
 }

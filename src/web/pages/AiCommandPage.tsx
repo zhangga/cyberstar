@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -27,6 +27,7 @@ import type {
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Badge, Switch } from "../components/Badge";
+import { ConfirmDialog } from "../components/ConfirmDialog";
 
 const STATUS_META: Record<string, { label: string; tone: string }> = {
   queued: { label: "排队中", tone: "standby" },
@@ -66,6 +67,14 @@ export function AiCommandPage({
   const [commitMsgMap, setCommitMsgMap] = useState<Record<number, string>>({});
   const [replyTextMap, setReplyTextMap] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
+  const [confirmState, setConfirmState] = useState<
+    | null
+    | { type: "clear" }
+    | { type: "commit-push"; cmd: AiCommandRecord }
+    | { type: "revert"; cmd: AiCommandRecord }
+  >(null);
+  const dirtyCommitIdsRef = useRef<Set<number>>(new Set());
+  const dirtyReplyIdsRef = useRef<Set<number>>(new Set());
 
   // Manual trigger / test form
   const [cmdText, setCmdText] = useState("");
@@ -111,19 +120,27 @@ export function AiCommandPage({
       setCounts(cmdRes.counts);
       setProjects(projRes.items);
       setRecentDrafts(draftRes.items);
+      const liveIds = new Set<number>(cmdRes.items.map((item) => item.id));
       setCommitMsgMap((prev) => {
-        const next = { ...prev };
+        const next: Record<number, string> = {};
         for (const item of cmdRes.items) {
-          if (!(item.id in next) && item.commitMessage) {
+          if (dirtyCommitIdsRef.current.has(item.id) && item.id in prev) {
+            next[item.id] = prev[item.id];
+          } else if (item.commitMessage) {
             next[item.id] = item.commitMessage;
           }
+        }
+        for (const id of Array.from(dirtyCommitIdsRef.current)) {
+          if (!liveIds.has(id)) dirtyCommitIdsRef.current.delete(id);
         }
         return next;
       });
       setReplyTextMap((prev) => {
-        const next = { ...prev };
+        const next: Record<number, string> = {};
         for (const item of cmdRes.items) {
-          if (!(item.id in next)) {
+          if (dirtyReplyIdsRef.current.has(item.id) && item.id in prev) {
+            next[item.id] = prev[item.id];
+          } else {
             const fallback =
               item.suggestedChatReply ||
               (item.commitHash
@@ -131,6 +148,9 @@ export function AiCommandPage({
                 : item.summary);
             if (fallback) next[item.id] = fallback;
           }
+        }
+        for (const id of Array.from(dirtyReplyIdsRef.current)) {
+          if (!liveIds.has(id)) dirtyReplyIdsRef.current.delete(id);
         }
         return next;
       });
@@ -213,6 +233,7 @@ export function AiCommandPage({
     try {
       const msg = (commitMsgMap[cmd.id] ?? cmd.commitMessage).trim();
       const res = await api.commitAiCommand(cmd.id, { commitMessage: msg, push });
+      dirtyCommitIdsRef.current.delete(cmd.id);
       onToast(
         res.item.pushed
           ? `任务 #${cmd.id} 已提交并推送（${res.item.commitHash}）`
@@ -225,6 +246,7 @@ export function AiCommandPage({
       await loadData();
     } finally {
       setBusy(null);
+      setConfirmState(null);
     }
   }
 
@@ -252,6 +274,7 @@ export function AiCommandPage({
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setConfirmState(null);
     }
   }
 
@@ -286,6 +309,7 @@ export function AiCommandPage({
     try {
       const text = (replyTextMap[cmd.id] ?? cmd.suggestedChatReply).trim();
       await api.notifyAiCommandChat(cmd.id, text);
+      dirtyReplyIdsRef.current.delete(cmd.id);
       onToast(`已将修复结果同步发送到「${cmd.linkedChatName || "原会话"}」`, "ok");
       await loadData();
     } catch (err) {
@@ -299,12 +323,18 @@ export function AiCommandPage({
     setBusy("clear");
     try {
       const res = await api.clearAiCommands();
+      dirtyCommitIdsRef.current.clear();
+      dirtyReplyIdsRef.current.clear();
+      setCommitMsgMap({});
+      setReplyTextMap({});
+      setExpandedDiff({});
       onToast(`已清空 ${res.deleted} 条 /ai 任务历史`, "ok");
       await loadData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
       setBusy(null);
+      setConfirmState(null);
     }
   }
 
@@ -617,7 +647,7 @@ export function AiCommandPage({
                 className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                   statusFilter === val
                     ? "bg-emerald-600 text-white"
-                    : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                    : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                 }`}
               >
                 {label}
@@ -627,8 +657,8 @@ export function AiCommandPage({
               <button
                 type="button"
                 disabled={busy !== null}
-                onClick={() => void handleClear()}
-                className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+                onClick={() => setConfirmState({ type: "clear" })}
+                className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
               >
                 <Trash2 className="h-3 w-3" />
                 清空
@@ -773,9 +803,10 @@ export function AiCommandPage({
                           </label>
                           <input
                             value={commitVal}
-                            onChange={(e) =>
-                              setCommitMsgMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
-                            }
+                            onChange={(e) => {
+                              dirtyCommitIdsRef.current.add(cmd.id);
+                              setCommitMsgMap((prev) => ({ ...prev, [cmd.id]: e.target.value }));
+                            }}
                             className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
                           />
                         </div>
@@ -785,7 +816,7 @@ export function AiCommandPage({
                           <button
                             type="button"
                             disabled={busy !== null}
-                            onClick={() => void handleCommit(cmd, true)}
+                            onClick={() => setConfirmState({ type: "commit-push", cmd })}
                             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
                           >
                             <CheckCircle2 className="h-3.5 w-3.5" />
@@ -797,7 +828,7 @@ export function AiCommandPage({
                             type="button"
                             disabled={busy !== null}
                             onClick={() => void handleCommit(cmd, false)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
                           >
                             <GitCommitHorizontal className="h-3.5 w-3.5" />
                             仅本地 Commit
@@ -806,8 +837,8 @@ export function AiCommandPage({
                         <button
                           type="button"
                           disabled={busy !== null}
-                          onClick={() => void handleRevert(cmd)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                          onClick={() => setConfirmState({ type: "revert", cmd })}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                           撤销本次改动
@@ -835,9 +866,10 @@ export function AiCommandPage({
                         <div className="flex flex-col gap-2 rounded-lg border border-blue-200/70 bg-blue-50/40 p-3 sm:flex-row sm:items-center dark:border-blue-500/30 dark:bg-blue-500/10">
                           <input
                             value={replyVal}
-                            onChange={(e) =>
-                              setReplyTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
-                            }
+                            onChange={(e) => {
+                              dirtyReplyIdsRef.current.add(cmd.id);
+                              setReplyTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }));
+                            }}
                             placeholder={`输入要同步到「${cmd.linkedChatName}」的修复说明...`}
                             className="flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-900"
                           />
@@ -868,7 +900,7 @@ export function AiCommandPage({
                         type="button"
                         disabled={busy !== null}
                         onClick={() => void handleCancel(cmd)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
                       >
                         <Square className="h-3 w-3" />
                         取消任务
@@ -891,8 +923,8 @@ export function AiCommandPage({
                         <button
                           type="button"
                           disabled={busy !== null}
-                          onClick={() => void handleRevert(cmd)}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                          onClick={() => setConfirmState({ type: "revert", cmd })}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
                         >
                           <RotateCcw className="h-3.5 w-3.5" />
                           清理残留改动
@@ -906,6 +938,52 @@ export function AiCommandPage({
           </div>
         )}
       </div>
+
+      <ConfirmDialog
+        open={confirmState !== null}
+        danger={confirmState?.type !== "commit-push"}
+        title={
+          confirmState?.type === "clear"
+            ? "清空全部 /ai 任务历史？"
+            : confirmState?.type === "commit-push"
+              ? confirmState.cmd.vcsType === "svn"
+                ? `确认 SVN Commit 任务 #${confirmState.cmd.id}？`
+                : `确认 Commit 并 Push 任务 #${confirmState.cmd.id}？`
+              : confirmState?.type === "revert"
+                ? `确认撤销任务 #${confirmState.cmd.id} 的本地改动？`
+                : ""
+        }
+        description={
+          confirmState?.type === "clear"
+            ? `将删除全部 ${counts?.total ?? commands.length} 条 /ai 任务记录，此操作不可撤销（不影响本地代码仓库）。`
+            : confirmState?.type === "commit-push"
+              ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(commitMsgMap[confirmState.cmd.id] ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n确认后将直接提交并推送到远端仓库。`
+              : confirmState?.type === "revert"
+                ? `将还原或清理任务 #${confirmState.cmd.id} 涉及的 ${confirmState.cmd.changedFiles.length} 个本地改动文件，未提交修改将被丢弃。`
+                : ""
+        }
+        confirmLabel={
+          confirmState?.type === "clear"
+            ? "确认清空"
+            : confirmState?.type === "commit-push"
+              ? confirmState.cmd.vcsType === "svn"
+                ? "确认 SVN Commit"
+                : "确认 Commit 并 Push"
+              : "确认撤销改动"
+        }
+        busy={
+          busy === "clear" ||
+          (confirmState?.type === "commit-push" && busy === `commit-${confirmState.cmd.id}-push`) ||
+          (confirmState?.type === "revert" && busy === `revert-${confirmState.cmd.id}`)
+        }
+        onCancel={() => setConfirmState(null)}
+        onConfirm={() => {
+          if (!confirmState) return;
+          if (confirmState.type === "clear") void handleClear();
+          else if (confirmState.type === "commit-push") void handleCommit(confirmState.cmd, true);
+          else if (confirmState.type === "revert") void handleRevert(confirmState.cmd);
+        }}
+      />
     </div>
   );
 }
