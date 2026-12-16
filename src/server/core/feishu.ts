@@ -6,9 +6,12 @@ import {
   type FeishuConfig,
   type FeishuDomain,
   type MemoryRecapPayload,
+  type MemoryRecord,
+  type MorningBriefingPayload,
   type NotificationEvent,
   type Urgency,
 } from "../../shared/schemas.js";
+import { formatBriefingEventLines } from "./calendarHelper.js";
 
 export class FeishuAPIError extends Error {
   readonly code: number;
@@ -845,6 +848,114 @@ export class FeishuClient {
     };
   }
 
+  private static buildInteractiveCommitmentElements(
+    openCommitments: MemoryRecord[],
+    cardKind: "recap" | "morning",
+    maxInteractive = 6,
+  ): Array<Record<string, unknown>> {
+    const els: Array<Record<string, unknown>> = [];
+    if (openCommitments.length === 0) {
+      els.push({
+        tag: "markdown",
+        content:
+          cardKind === "morning"
+            ? "✅ **未闭环承诺与待办：** 当前全部清零，今天可以轻装推进重点工作！"
+            : "✅ **未闭环承诺与待办：** 当前全部清零，今天收尾很干净！",
+      });
+      return els;
+    }
+
+    els.push({
+      tag: "markdown",
+      content:
+        `**未闭环承诺与待办（共 ${openCommitments.length} 项）：**\n` +
+        "<font color='grey'>点击下方按钮即可在飞书内直接闭环或顺延至明天提醒</font>",
+    });
+
+    const interactive = openCommitments.slice(0, maxInteractive);
+    interactive.forEach((m, idx) => {
+      const icon = m.importance === "high" ? "🔴" : "📌";
+      const who = m.contactName ? `（${m.contactName}）` : "";
+      const due = m.dueText ? ` · ⏰ ${m.dueText}` : "";
+      els.push({
+        tag: "markdown",
+        content: `${idx + 1}. ${icon} **${m.title}**${who}${due}`,
+      });
+      els.push({
+        tag: "column_set",
+        flex_mode: "bisect",
+        horizontal_spacing: "8px",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "primary",
+                size: "small",
+                width: "fill",
+                text: { tag: "plain_text", content: "✅ 标记已完成" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: {
+                      action: "memory_mark_done",
+                      memoryId: String(m.id),
+                      cardKind,
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                size: "small",
+                width: "fill",
+                text: { tag: "plain_text", content: "⏰ 明天再提醒" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: {
+                      action: "memory_snooze_tomorrow",
+                      memoryId: String(m.id),
+                      cardKind,
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    });
+
+    if (openCommitments.length > maxInteractive) {
+      const rest = openCommitments.slice(maxInteractive, maxInteractive + 4);
+      const restLines = rest.map((m, idx) => {
+        const who = m.contactName ? `（${m.contactName}）` : "";
+        return `${maxInteractive + idx + 1}. ${m.title}${who}`;
+      });
+      if (openCommitments.length > maxInteractive + 4) {
+        restLines.push(`…… 另有 ${openCommitments.length - maxInteractive - 4} 项，请在后台查看`);
+      }
+      els.push({
+        tag: "markdown",
+        content: `<font color='grey'>其余待办：\n${restLines.join("\n")}</font>`,
+      });
+    }
+
+    return els;
+  }
+
   static buildMemoryRecapCard(
     recap: MemoryRecapPayload,
     opts: { consoleUrl?: string } = {},
@@ -859,24 +970,7 @@ export class FeishuClient {
     });
 
     elements.push({ tag: "hr" });
-
-    if (recap.openCommitments.length === 0) {
-      elements.push({
-        tag: "markdown",
-        content: "✅ **未闭环承诺与待办：** 当前全部清零，今天收尾很干净！",
-      });
-    } else {
-      const lines = recap.openCommitments.slice(0, 8).map((m, idx) => {
-        const icon = m.importance === "high" ? "🔴" : "📌";
-        const who = m.contactName ? `（${m.contactName}）` : "";
-        const due = m.dueText ? ` · ⏰ ${m.dueText}` : "";
-        return `${idx + 1}. ${icon} **${m.title}**${who}${due}`;
-      });
-      elements.push({
-        tag: "markdown",
-        content: `**未闭环承诺与待办（共 ${recap.openCommitments.length} 项）：**\n${lines.join("\n")}`,
-      });
-    }
+    elements.push(...FeishuClient.buildInteractiveCommitmentElements(recap.openCommitments, "recap"));
 
     if (recap.recentContacts.length > 0) {
       const contactLine = recap.recentContacts
@@ -893,9 +987,17 @@ export class FeishuClient {
       elements.push({
         tag: "button",
         text: { tag: "plain_text", content: "打开 CyberStar 数字记忆库" },
-        type: "primary",
+        type: "default",
         size: "small",
-        behaviors: [{ type: "open_url", default_url: opts.consoleUrl }],
+        behaviors: [
+          {
+            type: "open_url",
+            default_url: opts.consoleUrl,
+            pc_url: opts.consoleUrl,
+            ios_url: "",
+            android_url: "",
+          },
+        ],
       });
     }
 
@@ -906,7 +1008,10 @@ export class FeishuClient {
 
     return {
       schema: "2.0",
-      config: { wide_screen_mode: true },
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
       header: {
         template: recap.openCommitments.length > 0 ? "indigo" : "green",
         title: {
@@ -927,7 +1032,124 @@ export class FeishuClient {
           },
         ],
       },
-      body: { elements },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements,
+      },
+    };
+  }
+
+  /**
+   * Build Feishu Card JSON 2.0 Morning Briefing card combining today's Feishu calendar events,
+   * pending copilot drafts, and interactive open commitments that can be closed/snoozed in-place.
+   */
+  static buildMorningBriefingCard(
+    briefing: MorningBriefingPayload,
+    opts: { consoleUrl?: string } = {},
+  ): Record<string, unknown> {
+    const elements: Array<Record<string, unknown>> = [];
+    const dm = briefing.dateLabel.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+    const briefingDate = dm
+      ? new Date(Number(dm[1]), Number(dm[2]) - 1, Number(dm[3]), 9, 0, 0, 0)
+      : new Date();
+    const eventLines = briefing.calendarConnected
+      ? formatBriefingEventLines(briefing.todayEvents, briefingDate)
+      : [];
+
+    const summaryParts = [
+      `待确认草稿 **${briefing.pendingDrafts}** 条`,
+      `未闭环待办 **${briefing.openCommitments.length}** 项`,
+    ];
+    if (briefing.calendarConnected) {
+      summaryParts.push(`今日日程 **${eventLines.length}** 场`);
+    }
+    elements.push({
+      tag: "markdown",
+      content: `**早安概览：** ${summaryParts.join(" · ")}`,
+    });
+
+    elements.push({ tag: "hr" });
+
+    if (briefing.calendarConnected) {
+      if (eventLines.length > 0) {
+        elements.push({
+          tag: "markdown",
+          content: `**📅 今日飞书日程：**\n${eventLines.join("\n")}`,
+        });
+      } else {
+        elements.push({
+          tag: "markdown",
+          content: "**📅 今日飞书日程：** 暂无已安排会议，整块专注时间充足。",
+        });
+      }
+    } else {
+      elements.push({
+        tag: "markdown",
+        content:
+          "<font color='grey'>📅 飞书日历未授权：在「飞书副驾」完成日历只读授权后，晨报会自动附带今日会议与空闲时段</font>",
+      });
+    }
+
+    elements.push({ tag: "hr" });
+    elements.push(
+      ...FeishuClient.buildInteractiveCommitmentElements(briefing.openCommitments, "morning"),
+    );
+
+    if (opts.consoleUrl) {
+      elements.push({
+        tag: "button",
+        text: { tag: "plain_text", content: "打开 CyberStar 控制台" },
+        type: "default",
+        size: "small",
+        behaviors: [
+          {
+            type: "open_url",
+            default_url: opts.consoleUrl,
+            pc_url: opts.consoleUrl,
+            ios_url: "",
+            android_url: "",
+          },
+        ],
+      });
+    }
+
+    elements.push({
+      tag: "markdown",
+      content: `<font color='grey'>CyberStar 每日待办晨报 · ${briefing.dateLabel}（${briefing.weekdayLabel}）</font>`,
+    });
+
+    const hasOpen = briefing.openCommitments.length > 0;
+    return {
+      schema: "2.0",
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
+      header: {
+        template: hasOpen ? "turquoise" : "green",
+        title: {
+          tag: "plain_text",
+          content: `☀️ CyberStar 今日待办晨报 · ${briefing.dateLabel}（${briefing.weekdayLabel}）`,
+        },
+        text_tag_list: [
+          {
+            tag: "text_tag",
+            text: {
+              tag: "plain_text",
+              content: hasOpen ? `${briefing.openCommitments.length} 项待办` : "待办已清零",
+            },
+            color: hasOpen ? "orange" : "green",
+          },
+        ],
+      },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements,
+      },
     };
   }
 

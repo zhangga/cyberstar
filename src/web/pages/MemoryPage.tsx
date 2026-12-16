@@ -15,6 +15,7 @@ import {
   Search,
   Send,
   Sparkles,
+  Sun,
   Trash2,
   Users,
 } from "lucide-react";
@@ -141,6 +142,8 @@ export function MemoryPage({
   const [injectIntoDrafts, setInjectIntoDrafts] = useState(true);
   const [injectProjectsIntoDrafts, setInjectProjectsIntoDrafts] = useState(true);
   const [autoInvestigateOnDraft, setAutoInvestigateOnDraft] = useState(true);
+  const [morningBriefingEnabled, setMorningBriefingEnabled] = useState(false);
+  const [morningBriefingTime, setMorningBriefingTime] = useState("09:30");
   const [dailyRecapEnabled, setDailyRecapEnabled] = useState(false);
   const [dailyRecapTime, setDailyRecapTime] = useState("18:30");
 
@@ -161,6 +164,8 @@ export function MemoryPage({
     setInjectIntoDrafts(m.injectIntoDrafts);
     setInjectProjectsIntoDrafts(m.injectProjectsIntoDrafts ?? true);
     setAutoInvestigateOnDraft(m.autoInvestigateOnDraft ?? true);
+    setMorningBriefingEnabled(m.morningBriefingEnabled ?? false);
+    setMorningBriefingTime(m.morningBriefingTime || "09:30");
     setDailyRecapEnabled(m.dailyRecapEnabled);
     setDailyRecapTime(m.dailyRecapTime || "18:30");
   }, [config]);
@@ -377,6 +382,19 @@ export function MemoryPage({
     setBusy(dryRun ? "recap-dry" : "recap-send");
     try {
       const res = await api.sendDailyMemoryRecap(dryRun);
+      onToast(res.message, "ok");
+      await loadData();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSendMorningBriefing(dryRun: boolean) {
+    setBusy(dryRun ? "briefing-dry" : "briefing-send");
+    try {
+      const res = await api.sendMorningBriefing(dryRun);
       onToast(res.message, "ok");
       await loadData();
     } catch (err) {
@@ -619,6 +637,8 @@ export function MemoryPage({
           injectProjectsIntoDrafts,
           autoInvestigateOnDraft,
           preferredEditor: config?.memory.preferredEditor ?? "vscode",
+          morningBriefingEnabled,
+          morningBriefingTime: morningBriefingTime.trim() || "09:30",
           dailyRecapEnabled,
           dailyRecapTime: dailyRecapTime.trim() || "18:30",
         },
@@ -654,6 +674,15 @@ export function MemoryPage({
           >
             <Plus className="h-4 w-4" />
             记一条记忆 / 待办
+          </button>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleSendMorningBriefing(false)}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
+          >
+            <Sun className="h-3.5 w-3.5" />
+            {busy === "briefing-send" ? "推送中..." : "推送今日待办晨报"}
           </button>
           <button
             type="button"
@@ -1835,10 +1864,26 @@ export function MemoryPage({
                   <label className="inline-flex items-center gap-2">
                     <input
                       type="checkbox"
+                      checked={morningBriefingEnabled}
+                      onChange={(e) => setMorningBriefingEnabled(e.target.checked)}
+                    />
+                    每日定时向飞书推送「今日待办晨报」（含当日飞书日程 + 卡片内一键闭环待办）
+                  </label>
+                  <input
+                    type="time"
+                    value={morningBriefingTime}
+                    onChange={(e) => setMorningBriefingTime(e.target.value)}
+                    className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+                <div className="flex flex-wrap items-center gap-3 pt-1">
+                  <label className="inline-flex items-center gap-2">
+                    <input
+                      type="checkbox"
                       checked={dailyRecapEnabled}
                       onChange={(e) => setDailyRecapEnabled(e.target.checked)}
                     />
-                    每日定时向飞书推送「今日星图复盘卡」
+                    每日定时向飞书推送「今日星图复盘卡」（同样支持卡片内一键闭环 / 明天再提醒）
                   </label>
                   <input
                     type="time"

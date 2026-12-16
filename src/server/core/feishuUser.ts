@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import * as lark from "@larksuiteoapi/node-sdk";
 import {
+  COPILOT_OPTIONAL_CALENDAR_SCOPES,
   COPILOT_REQUIRED_USER_SCOPES,
   normalizeFeishuEmojiType,
   type AppUpgradeSessionView,
   type CopilotChatType,
   type DeviceAuthSessionView,
+  type FeishuCalendarEventItem,
   type FeishuConfig,
   type FeishuDomain,
   type SafeFeishuUserAuthStatus,
@@ -378,6 +380,8 @@ export class FeishuUserClient {
   private refreshInFlight: Promise<string> | null = null;
   private authGeneration = 0;
   private disposed = false;
+  private cachedPrimaryCalendar: { openId: string; calendarId: string; cachedAtMs: number } | null =
+    null;
 
   constructor(
     private readonly getConfig: () => FeishuConfig,
@@ -455,6 +459,7 @@ export class FeishuUserClient {
   logout(): void {
     this.authGeneration += 1;
     this.refreshInFlight = null;
+    this.cachedPrimaryCalendar = null;
     this.storage.deleteKv(USER_AUTH_KV_KEY);
   }
 
@@ -487,6 +492,7 @@ export class FeishuUserClient {
         canSendViaOpenApi: false,
         canReactViaOpenApi: false,
         canReadReactionsViaOpenApi: false,
+        canReadCalendarViaOpenApi: false,
         expiresAt: null,
         refreshExpiresAt: null,
         hasRefreshToken: false,
@@ -519,6 +525,10 @@ export class FeishuUserClient {
       canReadReactionsViaOpenApi:
         grantedSet.has("im:message.reactions:read") ||
         grantedSet.has("im:message:readonly"),
+      canReadCalendarViaOpenApi:
+        grantedSet.has("calendar:calendar.event:read") ||
+        grantedSet.has("calendar:calendar:readonly") ||
+        grantedSet.has("calendar:calendar"),
       expiresAt: new Date(stored.expiresAtMs).toISOString(),
       refreshExpiresAt: stored.refreshExpiresAtMs
         ? new Date(stored.refreshExpiresAtMs).toISOString()
@@ -597,36 +607,59 @@ export class FeishuUserClient {
   // ---- OAuth Flow B: Device Authorization Flow (zero redirect URI setup) ----
 
   async startDeviceAuth(
-    scopes: string[] = [...COPILOT_REQUIRED_USER_SCOPES],
+    explicitScopes?: string[],
   ): Promise<DeviceAuthSessionView> {
     const { appId, appSecret, domain } = this.requireAppCreds();
     const basic = Buffer.from(`${appId}:${appSecret}`, "utf-8").toString("base64");
-    const form = new URLSearchParams({
-      client_id: appId,
-      scope: scopes.join(" "),
-    });
+
+    const requestDevice = async (reqScopes: string[]) => {
+      const form = new URLSearchParams({
+        client_id: appId,
+        scope: reqScopes.join(" "),
+      });
+      const resp = await fetchWithTimeout(
+        `${accountsBaseUrl(domain)}/oauth/v1/device_authorization`,
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Basic ${basic}`,
+            "Content-Type": "application/x-www-form-urlencoded",
+          },
+          body: form.toString(),
+        },
+      );
+      const data = (await resp.json().catch(() => ({}))) as {
+        device_code?: string;
+        user_code?: string;
+        verification_uri?: string;
+        verification_uri_complete?: string;
+        expires_in?: number;
+        interval?: number;
+        error?: string;
+        error_description?: string;
+        msg?: string;
+      };
+      return { resp, data, reqScopes };
+    };
 
     this.pruneSessions();
-    const resp = await fetchWithTimeout(`${accountsBaseUrl(domain)}/oauth/v1/device_authorization`, {
-      method: "POST",
-      headers: {
-        Authorization: `Basic ${basic}`,
-        "Content-Type": "application/x-www-form-urlencoded",
-      },
-      body: form.toString(),
-    });
-
-    const data = (await resp.json().catch(() => ({}))) as {
-      device_code?: string;
-      user_code?: string;
-      verification_uri?: string;
-      verification_uri_complete?: string;
-      expires_in?: number;
-      interval?: number;
-      error?: string;
-      error_description?: string;
-      msg?: string;
-    };
+    // Try requesting core + optional read-only calendar scopes first; gracefully fall back
+    // to core-only scopes if the Feishu app hasn't enabled calendar scopes yet.
+    const desiredScopes = explicitScopes ?? [
+      ...COPILOT_REQUIRED_USER_SCOPES,
+      ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+    ];
+    let attempt = await requestDevice(desiredScopes);
+    if (
+      !explicitScopes &&
+      (!attempt.resp.ok || !attempt.data.device_code) &&
+      String(attempt.data.error ?? attempt.data.error_description ?? attempt.data.msg ?? "")
+        .toLowerCase()
+        .includes("scope")
+    ) {
+      attempt = await requestDevice([...COPILOT_REQUIRED_USER_SCOPES]);
+    }
+    const { resp, data, reqScopes: scopes } = attempt;
 
     if (!resp.ok || !data.device_code || !data.verification_uri) {
       throw new FeishuAPIError(
@@ -824,6 +857,7 @@ export class FeishuUserClient {
                 ...COPILOT_REQUIRED_USER_SCOPES,
                 "im:message.reactions:read",
                 "im:message.reactions:write_only",
+                ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
               ],
             },
             events: {
@@ -1671,5 +1705,117 @@ export class FeishuUserClient {
     }
 
     return result;
+  }
+
+  // ---- Feishu Calendar v4 (read-only) ----
+
+  async getPrimaryCalendarId(): Promise<string> {
+    const openId = this.getSafeStatus().openId;
+    if (
+      this.cachedPrimaryCalendar &&
+      this.cachedPrimaryCalendar.openId === openId &&
+      Date.now() - this.cachedPrimaryCalendar.cachedAtMs < 6 * 60 * 60_000
+    ) {
+      return this.cachedPrimaryCalendar.calendarId;
+    }
+
+    const data = await this.requestAsUser<{
+      calendars?: Array<{ calendar?: { calendar_id?: string } }>;
+    }>({
+      method: "POST",
+      path: "/open-apis/calendar/v4/calendars/primary",
+      body: {},
+    });
+
+    const calendarId =
+      data?.calendars?.[0]?.calendar?.calendar_id?.trim() || "primary";
+    this.cachedPrimaryCalendar = { openId, calendarId, cachedAtMs: Date.now() };
+    return calendarId;
+  }
+
+  /**
+   * Read the authorized user's upcoming Feishu primary-calendar events in [startMs, endMs].
+   * Prefers `instance_view` (expands recurring events) and falls back to `events` list.
+   */
+  async listCalendarEvents(startMs: number, endMs: number): Promise<FeishuCalendarEventItem[]> {
+    const calendarId = await this.getPrimaryCalendarId();
+    const startSec = String(Math.floor(startMs / 1000));
+    const endSec = String(Math.ceil(endMs / 1000));
+
+    type RawCalEvent = {
+      event_id?: string;
+      summary?: string;
+      status?: string;
+      rsvp_status?: string;
+      start_time?: { timestamp?: string; date?: string };
+      end_time?: { timestamp?: string; date?: string };
+      location?: { name?: string; address?: string };
+    };
+
+    const parseRawTime = (
+      t: { timestamp?: string; date?: string } | undefined,
+    ): { ms: number; isAllDay: boolean } => {
+      if (!t) return { ms: 0, isAllDay: false };
+      if (t.timestamp && /^\d+$/.test(t.timestamp.trim())) {
+        const n = Number(t.timestamp.trim());
+        return { ms: n > 1e12 ? n : n * 1000, isAllDay: false };
+      }
+      if (t.date && /^\d{4}-\d{2}-\d{2}$/.test(t.date.trim())) {
+        const [y, m, d] = t.date.trim().split("-").map((x) => Number.parseInt(x, 10));
+        const base = new Date(y, m - 1, d, 0, 0, 0, 0).getTime();
+        return { ms: base, isAllDay: true };
+      }
+      return { ms: 0, isAllDay: false };
+    };
+
+    let rawItems: RawCalEvent[] = [];
+    try {
+      const iv = await this.requestAsUser<{ items?: RawCalEvent[] }>({
+        method: "GET",
+        path: `/open-apis/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events/instance_view`,
+        params: {
+          start_time: startSec,
+          end_time: endSec,
+        },
+      });
+      rawItems = iv?.items ?? [];
+    } catch {
+      const list = await this.requestAsUser<{ items?: RawCalEvent[] }>({
+        method: "GET",
+        path: `/open-apis/calendar/v4/calendars/${encodeURIComponent(calendarId)}/events`,
+        params: {
+          start_time: startSec,
+          end_time: endSec,
+          page_size: 50,
+        },
+      });
+      rawItems = list?.items ?? [];
+    }
+
+    const events: FeishuCalendarEventItem[] = [];
+    for (const raw of rawItems) {
+      const status = String(raw.status ?? "confirmed").toLowerCase();
+      const rsvp = String(raw.rsvp_status ?? "").toLowerCase();
+      if (status === "cancelled" || rsvp === "declined") continue;
+
+      const s = parseRawTime(raw.start_time);
+      const e = parseRawTime(raw.end_time);
+      const isAllDay = s.isAllDay || e.isAllDay;
+      const endMsResolved = isAllDay && s.ms > 0 && e.ms <= s.ms ? s.ms + 86_400_000 : e.ms;
+      if (s.ms <= 0 || endMsResolved <= s.ms) continue;
+
+      events.push({
+        eventId: String(raw.event_id ?? "").trim(),
+        summary: String(raw.summary ?? "").trim() || "（无标题日程）",
+        startMs: s.ms,
+        endMs: endMsResolved,
+        isAllDay,
+        location: String(raw.location?.name ?? raw.location?.address ?? "").trim(),
+        status,
+      });
+    }
+
+    events.sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs);
+    return events;
   }
 }

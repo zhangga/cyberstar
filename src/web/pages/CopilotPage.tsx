@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent } from "react"
 import {
   BellOff,
   Bot,
+  Calendar,
   ChevronDown,
   ChevronRight,
   Clock,
@@ -31,6 +32,7 @@ import type {
   CopilotStatusResponse,
   DaemonServiceStatus,
   DeviceAuthSessionView,
+  FeishuCalendarEventItem,
   ProjectInvestigationResult,
   ReplyDeliveryMode,
   SafeAppConfig,
@@ -122,6 +124,11 @@ export function CopilotPage({
   const [maxNewDraftsPerScan, setMaxNewDraftsPerScan] = useState(5);
   const [wsCallbacksEnabled, setWsCallbacksEnabled] = useState(true);
   const [enableEmojiReactions, setEnableEmojiReactions] = useState(true);
+  const [calendarAwareDrafts, setCalendarAwareDrafts] = useState(true);
+  const [calendarPreview, setCalendarPreview] = useState<{
+    connected: boolean;
+    events: FeishuCalendarEventItem[];
+  } | null>(null);
   const [reactionRecallEnabled, setReactionRecallEnabled] = useState(true);
   const [reactionRecallEmoji, setReactionRecallEmoji] = useState("Typing");
   const [lowUrgencyDigestEnabled, setLowUrgencyDigestEnabled] = useState(true);
@@ -230,6 +237,7 @@ export function CopilotPage({
     setMaxNewDraftsPerScan(c.maxNewDraftsPerScan);
     setWsCallbacksEnabled(c.wsCallbacksEnabled);
     setEnableEmojiReactions(c.enableEmojiReactions ?? true);
+    setCalendarAwareDrafts(c.calendarAwareDrafts ?? true);
     setReactionRecallEnabled(c.reactionRecallEnabled ?? true);
     setReactionRecallEmoji(c.reactionRecallEmoji || "Typing");
     setLowUrgencyDigestEnabled(c.lowUrgencyDigestEnabled);
@@ -608,6 +616,23 @@ export function CopilotPage({
     }
   }
 
+  async function handlePreviewCalendar() {
+    setBusy("cal-preview");
+    try {
+      const res = await api.getCopilotCalendarUpcoming(3, true);
+      setCalendarPreview({ connected: res.connected, events: res.events });
+      if (!res.connected) {
+        onToast("尚未获取飞书日历只读权限，请先补齐权限并重新登录", "err");
+      } else {
+        onToast(`已拉取未来 3 天飞书日程（共 ${res.events.length} 场）`, "ok");
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleToggleAutostart(enabled: boolean) {
     setBusy("autostart");
     try {
@@ -791,6 +816,7 @@ export function CopilotPage({
           maxNewDraftsPerScan: Number(maxNewDraftsPerScan) || 5,
           wsCallbacksEnabled,
           enableEmojiReactions,
+          calendarAwareDrafts,
           reactionRecallEnabled,
           reactionRecallEmoji: reactionRecallEmoji.trim() || "Typing",
           lowUrgencyDigestEnabled,
@@ -969,6 +995,63 @@ export function CopilotPage({
                   {auth.hasRefreshToken ? "已启用" : "未获取（约 2 小时后需重新登录）"}
                 </span>
               </div>
+              <div className="flex flex-wrap items-center justify-between gap-1.5 text-zinc-500">
+                <div>
+                  飞书日历只读：
+                  <span
+                    className={
+                      auth.canReadCalendarViaOpenApi
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-zinc-500 dark:text-zinc-400"
+                    }
+                  >
+                    {auth.canReadCalendarViaOpenApi
+                      ? "已授权（支持日程感知起草 & 晨报日程）"
+                      : "未开通（可选：补齐权限后重新登录即可）"}
+                  </span>
+                </div>
+                {auth.canReadCalendarViaOpenApi && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handlePreviewCalendar()}
+                    className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                  >
+                    <Calendar className="h-3 w-3" />
+                    {busy === "cal-preview" ? "拉取中..." : "预览 3 天日程"}
+                  </button>
+                )}
+              </div>
+              {calendarPreview && (
+                <div className="mt-1.5 space-y-1 rounded border border-zinc-200/80 bg-white p-2 text-[11px] dark:border-zinc-800 dark:bg-zinc-900">
+                  {calendarPreview.events.length === 0 ? (
+                    <div className="text-zinc-500 dark:text-zinc-400">未来 3 天暂无已安排会议</div>
+                  ) : (
+                    calendarPreview.events.slice(0, 6).map((ev) => {
+                      const startStr = ev.isAllDay
+                        ? `${new Date(ev.startMs).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} 全天`
+                        : `${new Date(ev.startMs).toLocaleString("zh-CN", {
+                            month: "2-digit",
+                            day: "2-digit",
+                            hour: "2-digit",
+                            minute: "2-digit",
+                            hour12: false,
+                          })}`;
+                      return (
+                        <div
+                          key={ev.eventId}
+                          className="flex items-center justify-between gap-2 text-zinc-700 dark:text-zinc-200"
+                        >
+                          <span className="truncate font-medium">{ev.summary}</span>
+                          <span className="shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                            {startStr}
+                          </span>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+              )}
               {auth.missingScopes.length > 0 && (
                 <div className="pt-1 text-amber-600 dark:text-amber-400">
                   尚缺用户权限：{auth.missingScopes.join(", ")}
@@ -1555,6 +1638,14 @@ export function CopilotPage({
             </div>
 
             <div className="grid grid-cols-2 gap-2 text-xs">
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={calendarAwareDrafts}
+                  onChange={(e) => setCalendarAwareDrafts(e.target.checked)}
+                />
+                日程感知起草：对方约会、问空档或排评审时，只读查询飞书日历并结合真实空闲时段起草回复
+              </label>
               <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
                 <input
                   type="checkbox"

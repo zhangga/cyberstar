@@ -9,12 +9,17 @@ import {
   type CopilotFocusState,
   type CopilotRewriteStyle,
   type CopilotStatusResponse,
+  type FeishuCalendarEventItem,
   type FeishuCopilotConfig,
 } from "../../shared/schemas.js";
 import type { ConfigManager } from "../config.js";
 import { getRewriteStyleMeta, type AITriageClient } from "../core/ai.js";
 import { parseAiCommandText, type AiCommandRunner } from "../core/aiCommandRunner.js";
 import type { EventBus } from "../core/bus.js";
+import {
+  detectSchedulingIntent,
+  formatCalendarPromptBlock,
+} from "../core/calendarHelper.js";
 import { FeishuAPIError, FeishuClient } from "../core/feishu.js";
 import {
   parseFeishuMessageContent,
@@ -174,6 +179,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
   private cachedBotOpenId = "";
   private cachedBotFingerprint = "";
   private scanInFlight: { dryRun: boolean; promise: Promise<CopilotScanResult> } | null = null;
+  private calendarCache: {
+    days: number;
+    fetchedAtMs: number;
+    events: FeishuCalendarEventItem[];
+  } | null = null;
   private digestFlushInFlight: Promise<{
     ok: boolean;
     count: number;
@@ -264,6 +274,70 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const state = this.getFocusState();
     this.bus.emit({ type: "copilot", data: { event: "focus_updated", focus: state } });
     return state;
+  }
+
+  /**
+   * Read upcoming primary-calendar events safely (with 2-minute cache).
+   * Returns `{ events: [], connected: false }` if user OAuth lacks calendar scope.
+   */
+  async loadUpcomingCalendarEventsSafe(
+    days = 3,
+    now = new Date(),
+    forceRefresh = false,
+  ): Promise<{ events: FeishuCalendarEventItem[]; connected: boolean }> {
+    const auth = this.feishuUser.getSafeStatus();
+    if (!auth.authorized || !auth.tokenValid || !auth.canReadCalendarViaOpenApi) {
+      return { events: [], connected: false };
+    }
+    const clampedDays = Math.max(1, Math.min(7, Math.round(days)));
+    const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0).getTime();
+    const endMs = dayStart + clampedDays * 86_400_000;
+    if (
+      !forceRefresh &&
+      this.calendarCache &&
+      this.calendarCache.days >= clampedDays &&
+      Date.now() - this.calendarCache.fetchedAtMs < 2 * 60_000
+    ) {
+      const filtered = this.calendarCache.events.filter(
+        (ev) => ev.endMs > dayStart && ev.startMs < endMs,
+      );
+      return { events: filtered, connected: true };
+    }
+    try {
+      const events = await this.feishuUser.listCalendarEvents(dayStart, endMs);
+      this.calendarCache = { days: clampedDays, fetchedAtMs: Date.now(), events };
+      return { events, connected: true };
+    } catch {
+      return { events: [], connected: false };
+    }
+  }
+
+  async buildCalendarContextForMessage(
+    messageText: string,
+    now = new Date(),
+  ): Promise<{ promptBlock: string; eventCount: number; used: boolean }> {
+    const cfg = this.configManager.config.feishuCopilot;
+    if (!cfg.calendarAwareDrafts) {
+      return { promptBlock: "", eventCount: 0, used: false };
+    }
+    const intent = detectSchedulingIntent(messageText);
+    if (!intent.needed) {
+      return { promptBlock: "", eventCount: 0, used: false };
+    }
+    const { events, connected } = await this.loadUpcomingCalendarEventsSafe(
+      intent.lookaheadDays,
+      now,
+    );
+    if (!connected) {
+      return { promptBlock: "", eventCount: 0, used: false };
+    }
+    const promptBlock = formatCalendarPromptBlock(events, {
+      now,
+      lookaheadDays: intent.lookaheadDays,
+      workStart: cfg.quietWorkStart || "09:30",
+      workEnd: cfg.quietWorkEnd || "19:00",
+    });
+    return { promptBlock, eventCount: events.length, used: true };
   }
 
   getStatus(redirectCallbackUrl: string): CopilotStatusResponse {
@@ -506,6 +580,56 @@ export class FeishuCopilotPlugin extends BasePlugin {
           : actionName.startsWith("btn_send_") || "reply_text" in formValue
             ? "send_reply"
             : "");
+
+    // Handle interactive Memory commitment closure / snooze actions on Morning Briefing & Recap cards
+    if (actionKind === "memory_mark_done" || actionKind === "memory_snooze_tomorrow") {
+      if (!this.memory) {
+        return { toast: { type: "error", content: "数字记忆模块未启用" } };
+      }
+      const memoryId = Number(actionValue.memoryId ?? 0);
+      if (!Number.isFinite(memoryId) || memoryId <= 0) {
+        return { toast: { type: "error", content: "无效的待办 ID" } };
+      }
+      const cardKind = String(actionValue.cardKind ?? "recap") === "morning" ? "morning" : "recap";
+      const updated =
+        actionKind === "memory_mark_done"
+          ? this.memory.markCommitmentDone(memoryId)
+          : this.memory.snoozeCommitmentToTomorrow(memoryId);
+      if (!updated) {
+        return { toast: { type: "warning", content: `未找到待办 #${memoryId}` } };
+      }
+
+      const { host, port } = this.configManager.config.server;
+      const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+      const consoleUrl = `http://${safeHost}:${port}`;
+
+      const refreshedCard =
+        cardKind === "morning"
+          ? FeishuClient.buildMorningBriefingCard(
+              this.memory.buildMorningBriefing({
+                ...(await (async () => {
+                  const cal = await this.loadUpcomingCalendarEventsSafe(1);
+                  return { todayEvents: cal.events, calendarConnected: cal.connected };
+                })()),
+              }),
+              { consoleUrl },
+            )
+          : FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), { consoleUrl });
+
+      return {
+        toast: {
+          type: actionKind === "memory_mark_done" ? "success" : "info",
+          content:
+            actionKind === "memory_mark_done"
+              ? `✅ 已闭环待办：${updated.title.slice(0, 32)}`
+              : `⏰ 已顺延至明天提醒：${updated.title.slice(0, 32)}`,
+        },
+        card: {
+          type: "raw",
+          data: refreshedCard,
+        },
+      };
+    }
 
     // Handle /ai command card actions
     if (actionKind.startsWith("ai_cmd_")) {
@@ -1607,6 +1731,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             senderName: msg.senderName || entry.chat.name,
             messageText: msg.text,
           });
+          const calCtx = await this.buildCalendarContextForMessage(msg.text);
 
           const memCfg = this.configManager.config.memory;
           const canAutoInvestigate = Boolean(
@@ -1664,6 +1789,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
                 customSystemPrompt: cfg.systemPrompt,
                 mentionHint: `用户主动给这条消息贴了「${recallLabel}」表情要求 CyberStar 捞回处理，请认真分析并起草回复`,
                 memoryContext: memCtx.promptBlock,
+                calendarContext: calCtx.promptBlock || undefined,
                 enableEmojiReactions: cfg.enableEmojiReactions,
               });
             }
@@ -1678,13 +1804,15 @@ export class FeishuCopilotPlugin extends BasePlugin {
               customSystemPrompt: cfg.systemPrompt,
               mentionHint: `用户主动给这条消息贴了「${recallLabel}」表情要求 CyberStar 捞回处理，请认真分析并起草回复`,
               memoryContext: memCtx?.promptBlock,
+              calendarContext: calCtx.promptBlock || undefined,
               enableEmojiReactions: cfg.enableEmojiReactions,
             });
           }
 
           const recallPrefix = `[${recallLabel}·表情捞回] `;
           const projectSuffix = !autoInvTag && memCtx?.projectHint ? ` · ${memCtx.projectHint}` : "";
-          const finalReason = `${recallPrefix}${aiRes.reason}${projectSuffix}`;
+          const calSuffix = calCtx.used ? " · 📅 已结合飞书日程" : "";
+          const finalReason = `${recallPrefix}${aiRes.reason}${projectSuffix}${calSuffix}`;
           const nowIso = new Date().toISOString();
 
           const existing = this.storage.getCopilotDraftByMessageId(msg.messageId);
@@ -1838,6 +1966,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           reason: string;
         };
         let autoInvTag = "";
+        const calCtx = await this.buildCalendarContextForMessage(combinedText);
 
         if (canAutoInvestigate && this.investigator && memCtx) {
           const inv = await this.investigator.investigate({
@@ -1877,6 +2006,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
               customSystemPrompt: cfg.systemPrompt,
               mentionHint,
               memoryContext: memCtx.promptBlock,
+              calendarContext: calCtx.promptBlock || undefined,
               enableEmojiReactions: cfg.enableEmojiReactions,
             });
           }
@@ -1891,6 +2021,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             customSystemPrompt: cfg.systemPrompt,
             mentionHint,
             memoryContext: memCtx?.promptBlock,
+            calendarContext: calCtx.promptBlock || undefined,
             enableEmojiReactions: cfg.enableEmojiReactions,
           });
         }
@@ -1920,6 +2051,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             ? `[@所有人${entry.chat.isMuted ? "·免打扰群" : ""}] `
             : "";
         const projectSuffix = !autoInvTag && memCtx?.projectHint ? ` · ${memCtx.projectHint}` : "";
+        const calSuffix = calCtx.used ? " · 📅 已结合飞书日程" : "";
 
         let draft = this.storage.insertCopilotDraft({
           feishuMessageId: anchor.messageId,
@@ -1934,10 +2066,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
           aiSummary: aiRes.summary,
           aiReason: shouldNotify
             ? deferredByFocus
-              ? `${mentionPrefix}${aiRes.reason}（专注/免打扰模式已暂存汇总队列）${projectSuffix}`
+              ? `${mentionPrefix}${aiRes.reason}（专注/免打扰模式已暂存汇总队列）${projectSuffix}${calSuffix}`
               : deferToDigest
-                ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）${projectSuffix}`
-                : `${mentionPrefix}${aiRes.reason}${projectSuffix}`
+                ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）${projectSuffix}${calSuffix}`
+                : `${mentionPrefix}${aiRes.reason}${projectSuffix}${calSuffix}`
             : `AI 判定低噪跳过：${aiRes.reason}`,
           suggestedReply: aiRes.suggestedReply,
           suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
@@ -2057,6 +2189,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       reason: string;
     };
     let autoInvUsed = false;
+    const simCalCtx = await this.buildCalendarContextForMessage(messageText);
 
     if (canAutoInvestigate && this.investigator && memCtx) {
       const inv = await this.investigator.investigate({
@@ -2094,6 +2227,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           urgentKeywords: this.configManager.config.filters.urgentKeywords,
           customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
           memoryContext: memCtx.promptBlock,
+          calendarContext: simCalCtx.promptBlock || undefined,
           enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
         });
       }
@@ -2106,6 +2240,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         urgentKeywords: this.configManager.config.filters.urgentKeywords,
         customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
         memoryContext: memCtx?.promptBlock,
+        calendarContext: simCalCtx.promptBlock || undefined,
         enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
       });
     }
@@ -2116,6 +2251,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     );
 
     const simProjectSuffix = !autoInvUsed && memCtx?.projectHint ? ` · ${memCtx.projectHint}` : "";
+    const simCalSuffix = simCalCtx.used ? " · 📅 已结合飞书日程" : "";
     const nowIso = new Date().toISOString();
     let draft = this.storage.insertCopilotDraft({
       feishuMessageId: `sim_${crypto.randomBytes(8).toString("hex")}`,
@@ -2129,8 +2265,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
       urgency: aiRes.urgency,
       aiSummary: aiRes.summary,
       aiReason: deferToDigest
-        ? `${aiRes.reason}（低优已收入定时汇总队列）${simProjectSuffix}`
-        : `${aiRes.reason}${simProjectSuffix}`,
+        ? `${aiRes.reason}（低优已收入定时汇总队列）${simProjectSuffix}${simCalSuffix}`
+        : `${aiRes.reason}${simProjectSuffix}${simCalSuffix}`,
       suggestedReply: aiRes.suggestedReply,
       suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
       editedReply: "",
@@ -2217,8 +2353,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
             }
           }
 
-          // Run scheduled daily starlight recap card once per day after configured HH:mm
+          // Run scheduled Morning Briefing & evening Daily Starlight Recap once per day
           if (this.memory) {
+            await this.memory
+              .maybeRunScheduledMorningBriefing({
+                loadTodayEvents: () => this.loadUpcomingCalendarEventsSafe(1),
+              })
+              .catch(() => {});
             await this.memory.maybeRunScheduledDailyRecap().catch(() => {});
           }
 

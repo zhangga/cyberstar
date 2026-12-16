@@ -2,9 +2,11 @@ import type {
   ContactProfileRecord,
   CopilotChatType,
   CopilotDraftRecord,
+  FeishuCalendarEventItem,
   MemoryCategory,
   MemoryRecapPayload,
   MemoryRecord,
+  MorningBriefingPayload,
   ProjectMatchHit,
   Urgency,
 } from "../../shared/schemas.js";
@@ -12,10 +14,12 @@ import type { ConfigManager } from "../config.js";
 import type { Storage } from "../storage.js";
 import type { AITriageClient } from "./ai.js";
 import type { EventBus } from "./bus.js";
+import { formatWeekdayZh } from "./calendarHelper.js";
 import { FeishuClient } from "./feishu.js";
 import type { LocalProjectIndex } from "./projectIndex.js";
 
 const LAST_RECAP_DATE_KV = "memory_last_recap_date";
+const LAST_MORNING_BRIEFING_DATE_KV = "memory_last_morning_briefing_date";
 
 const COMMITMENT_PATTERNS = [
   /(明天|明早|明晚|今晚|今天|下午|上午|晚上|下班前|稍后|晚点|待会|马上|本周|下周|周[一二三四五六日天]|月底前|月底|下个月)/,
@@ -586,6 +590,137 @@ export class MemoryCore {
     if (localTimeHHMM(now) < targetHHMM) return false;
 
     await this.sendDailyRecap({ dryRun: false });
+    return true;
+  }
+
+  markCommitmentDone(id: number): MemoryRecord | null {
+    const updated = this.storage.updateMemory(id, { status: "done" });
+    if (updated) {
+      this.bus.emit({
+        type: "memory",
+        data: { event: "memory_updated", id: updated.id, status: "done" },
+      });
+    }
+    return updated;
+  }
+
+  snoozeCommitmentToTomorrow(id: number, now = new Date()): MemoryRecord | null {
+    const tomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 9, 30, 0, 0);
+    const mm = String(tomorrow.getMonth() + 1).padStart(2, "0");
+    const dd = String(tomorrow.getDate()).padStart(2, "0");
+    const updated = this.storage.updateMemory(id, {
+      status: "open",
+      dueText: `明天（${mm}/${dd}，已顺延）`,
+    });
+    if (updated) {
+      this.bus.emit({
+        type: "memory",
+        data: { event: "memory_snoozed", id: updated.id, dueText: updated.dueText },
+      });
+    }
+    return updated;
+  }
+
+  buildMorningBriefing(
+    opts: {
+      now?: Date;
+      todayEvents?: FeishuCalendarEventItem[];
+      calendarConnected?: boolean;
+    } = {},
+  ): MorningBriefingPayload {
+    const now = opts.now ?? new Date();
+    const activity = this.storage.getTodayCopilotActivity();
+    const openCommitments = this.storage.listMemories({
+      category: "commitment",
+      status: "open",
+      limit: 12,
+      orderByImportance: true,
+    });
+    return {
+      dateLabel: localDateKey(now),
+      weekdayLabel: formatWeekdayZh(now),
+      pendingDrafts: activity.pendingTotal,
+      openCommitments,
+      todayEvents: opts.todayEvents ?? [],
+      calendarConnected: Boolean(opts.calendarConnected),
+    };
+  }
+
+  async sendMorningBriefing(
+    opts: {
+      dryRun?: boolean;
+      todayEvents?: FeishuCalendarEventItem[];
+      calendarConnected?: boolean;
+      now?: Date;
+    } = {},
+  ): Promise<{
+    ok: boolean;
+    briefing: MorningBriefingPayload;
+    cardMessageId: string;
+    message: string;
+  }> {
+    const briefing = this.buildMorningBriefing({
+      now: opts.now,
+      todayEvents: opts.todayEvents,
+      calendarConnected: opts.calendarConnected,
+    });
+    const { host, port } = this.configManager.config.server;
+    const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+    const card = FeishuClient.buildMorningBriefingCard(briefing, {
+      consoleUrl: `http://${safeHost}:${port}`,
+    });
+
+    let cardMessageId = "";
+    if (!opts.dryRun && this.feishu.canSend()) {
+      cardMessageId = await this.feishu.sendCard(card);
+      this.storage.setKv(LAST_MORNING_BRIEFING_DATE_KV, briefing.dateLabel);
+      this.bus.emit({
+        type: "memory",
+        data: { event: "morning_briefing_sent", date: briefing.dateLabel, cardMessageId },
+      });
+    }
+
+    return {
+      ok: true,
+      briefing,
+      cardMessageId,
+      message: opts.dryRun
+        ? `已生成 ${briefing.dateLabel} 晨报预览（待办 ${briefing.openCommitments.length} 项）`
+        : cardMessageId
+          ? `已将 ${briefing.dateLabel} 今日待办晨报卡片推送到飞书`
+          : "飞书发送通道未就绪，仅生成了本地晨报数据",
+    };
+  }
+
+  async maybeRunScheduledMorningBriefing(
+    opts: {
+      now?: Date;
+      loadTodayEvents?: () => Promise<{ events: FeishuCalendarEventItem[]; connected: boolean }>;
+    } = {},
+  ): Promise<boolean> {
+    const now = opts.now ?? new Date();
+    const cfg = this.configManager.config.memory;
+    if (!cfg.enabled || !cfg.morningBriefingEnabled) return false;
+    if (!this.feishu.canSend()) return false;
+
+    const today = localDateKey(now);
+    const lastSent = this.storage.getKv<string>(LAST_MORNING_BRIEFING_DATE_KV, null);
+    if (lastSent === today) return false;
+
+    const targetHHMM = /^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.morningBriefingTime.trim())
+      ? cfg.morningBriefingTime.trim()
+      : "09:30";
+    if (localTimeHHMM(now) < targetHHMM) return false;
+
+    const cal = opts.loadTodayEvents
+      ? await opts.loadTodayEvents().catch(() => ({ events: [], connected: false }))
+      : { events: [], connected: false };
+    await this.sendMorningBriefing({
+      dryRun: false,
+      now,
+      todayEvents: cal.events,
+      calendarConnected: cal.connected,
+    });
     return true;
   }
 }

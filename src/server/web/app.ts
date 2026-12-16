@@ -386,6 +386,23 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     }
   });
 
+  app.get("/api/copilot/calendar/upcoming", async (c) => {
+    const rawDays = Number.parseInt(c.req.query("days") ?? "3", 10);
+    const days = Number.isFinite(rawDays) ? Math.max(1, Math.min(7, rawDays)) : 3;
+    const forceRefresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+    const { events, connected } = await rt.copilot.loadUpcomingCalendarEventsSafe(
+      days,
+      new Date(),
+      forceRefresh,
+    );
+    return c.json({
+      ok: true,
+      connected,
+      days,
+      events,
+    });
+  });
+
   app.post("/api/copilot/ws/connect", (c) => {
     rt.copilot.ensureWsConnected();
     return c.json({ ok: true, ...rt.copilot.getWsState() });
@@ -1191,6 +1208,24 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     try {
       const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
       const res = await rt.memory.sendDailyRecap({ dryRun: Boolean(body.dryRun) });
+      return c.json(res);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/memory/morning-briefing", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+      const cal = await rt.copilot.loadUpcomingCalendarEventsSafe(1);
+      const res = await rt.memory.sendMorningBriefing({
+        dryRun: Boolean(body.dryRun),
+        todayEvents: cal.events,
+        calendarConnected: cal.connected,
+      });
       return c.json(res);
     } catch (err) {
       return c.json(

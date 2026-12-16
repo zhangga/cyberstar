@@ -699,6 +699,7 @@ export class AITriageClient {
     rewriteStyle?: CopilotRewriteStyle;
     mentionHint?: string;
     memoryContext?: string;
+    calendarContext?: string;
     enableEmojiReactions?: boolean;
   }): Promise<CopilotDraftResult> {
     const allowReactions = input.enableEmojiReactions !== false;
@@ -750,6 +751,7 @@ export class AITriageClient {
       `会话名称: ${input.chatName || "(未命名会话)"}\n` +
       `发送人: ${input.senderName || "未知发送人"}\n` +
       (input.mentionHint ? `提醒标记: ${input.mentionHint}\n` : "") +
+      (input.calendarContext ? `\n${input.calendarContext}\n\n` : "") +
       (input.memoryContext ? `\n${input.memoryContext}\n\n` : "") +
       (contextLines ? `最近上下文:\n${contextLines}\n` : "") +
       `最新未读消息:\n${input.messageText}\n` +

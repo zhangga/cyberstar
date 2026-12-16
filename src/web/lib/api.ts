@@ -15,6 +15,7 @@ import type {
   DeviceAuthSessionView,
   EventRecord,
   EventStats,
+  FeishuCalendarEventItem,
   FeishuWebSenderStatus,
   LocalProjectRecord,
   MemoryCategory,
@@ -22,6 +23,7 @@ import type {
   MemoryRecord,
   MemoryStats,
   MemoryStatus,
+  MorningBriefingPayload,
   OverviewResponse,
   PluginInfo,
   PreferredEditor,
@@ -172,6 +174,16 @@ export const api = {
   // ---- Feishu Copilot (Phase 2) ----
 
   getCopilotStatus: () => request<CopilotStatusResponse>("/api/copilot/status"),
+  getCopilotCalendarUpcoming: (days = 3, refresh = false) => {
+    const q = new URLSearchParams({ days: String(days) });
+    if (refresh) q.set("refresh", "1");
+    return request<{
+      ok: boolean;
+      connected: boolean;
+      days: number;
+      events: FeishuCalendarEventItem[];
+    }>(`/api/copilot/calendar/upcoming?${q.toString()}`);
+  },
   connectCopilotWs: () =>
     request<{ ok: boolean; wsState: string; wsError: string | null }>("/api/copilot/ws/connect", {
       method: "POST",
@@ -440,6 +452,16 @@ export const api = {
         body: JSON.stringify({ dryRun }),
       },
     ),
+  sendMorningBriefing: (dryRun = false) =>
+    request<{
+      ok: boolean;
+      briefing: MorningBriefingPayload;
+      cardMessageId: string;
+      message: string;
+    }>("/api/memory/morning-briefing", {
+      method: "POST",
+      body: JSON.stringify({ dryRun }),
+    }),
   previewMemoryRecall: (payload: {
     chatName?: string;
     chatType?: CopilotChatType;

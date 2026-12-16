@@ -78,6 +78,11 @@ export const COPILOT_OPTIONAL_SEND_SCOPES = [
   "im:message.reactions:write_only",
 ] as const;
 
+export const COPILOT_OPTIONAL_CALENDAR_SCOPES = [
+  "calendar:calendar:readonly",
+  "calendar:calendar.event:read",
+] as const;
+
 export {
   FEISHU_REACTION_PRESETS,
   getFeishuReactionPreset,
@@ -163,6 +168,7 @@ export const FeishuCopilotConfigSchema = z.object({
   lowUrgencyDigestEnabled: z.boolean().default(true),
   digestIntervalMinutes: z.number().int().min(5).max(720).default(60),
   draftRetentionHours: z.number().int().min(0).max(720).default(24),
+  calendarAwareDrafts: z.boolean().default(true),
   quietHoursEnabled: z.boolean().default(false),
   quietWorkStart: z.string().default("09:00"),
   quietWorkEnd: z.string().default("20:30"),
@@ -190,6 +196,8 @@ export const MemoryConfigSchema = z.object({
   preferredEditor: PreferredEditorSchema.default("vscode"),
   maxStyleSamples: z.number().int().min(1).max(10).default(4),
   maxRecalledMemories: z.number().int().min(1).max(10).default(4),
+  morningBriefingEnabled: z.boolean().default(false),
+  morningBriefingTime: z.string().default("09:30"),
   dailyRecapEnabled: z.boolean().default(false),
   dailyRecapTime: z.string().default("18:30"),
 });
@@ -424,6 +432,7 @@ export interface SafeFeishuUserAuthStatus {
   canSendViaOpenApi: boolean;
   canReactViaOpenApi?: boolean;
   canReadReactionsViaOpenApi?: boolean;
+  canReadCalendarViaOpenApi?: boolean;
   expiresAt: string | null;
   refreshExpiresAt: string | null;
   hasRefreshToken: boolean;
@@ -625,6 +634,25 @@ export interface ProjectInvestigationResult {
   steps: ProjectInvestigationStep[];
   durationMs: number;
   error?: string;
+}
+
+export interface FeishuCalendarEventItem {
+  eventId: string;
+  summary: string;
+  startMs: number;
+  endMs: number;
+  isAllDay: boolean;
+  location: string;
+  status: string;
+}
+
+export interface MorningBriefingPayload {
+  dateLabel: string;
+  weekdayLabel: string;
+  pendingDrafts: number;
+  openCommitments: MemoryRecord[];
+  todayEvents: FeishuCalendarEventItem[];
+  calendarConnected: boolean;
 }
 
 export interface MemoryRecapPayload {
