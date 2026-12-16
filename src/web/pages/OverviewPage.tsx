@@ -1,5 +1,14 @@
 import { useState, type FormEvent } from "react";
-import { ArrowRight, Play, RefreshCw } from "lucide-react";
+import {
+  ArrowRight,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Circle,
+  Play,
+  RefreshCw,
+  Rocket,
+} from "lucide-react";
 import type { EventRecord, OverviewResponse } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { EventRow } from "../components/EventRow";
@@ -24,9 +33,79 @@ export function OverviewPage({
   const [dryRun, setDryRun] = useState(false);
   const [running, setRunning] = useState(false);
   const [lastResult, setLastResult] = useState<EventRecord | null>(null);
+  const [guideOpenOverride, setGuideOpenOverride] = useState<boolean | null>(() => {
+    try {
+      const saved = localStorage.getItem("cyberstar-onboarding-open");
+      if (saved === "1") return true;
+      if (saved === "0") return false;
+      return null;
+    } catch {
+      return null;
+    }
+  });
 
   const stats = overview?.stats;
   const mac = overview?.macDiagnostics;
+
+  const onboardingSteps: Array<{
+    id: string;
+    title: string;
+    desc: string;
+    done: boolean;
+    optional?: boolean;
+    actionLabel: string;
+    target: NavTab;
+  }> = [
+    {
+      id: "feishu",
+      title: "1. 接入飞书自建应用与接收目标",
+      desc: "填入 App ID、App Secret 与你的 open_id（或测试群），发一张测试卡片确认连通。",
+      done: Boolean(overview?.feishuCanSend),
+      actionLabel: "去配置飞书",
+      target: "settings",
+    },
+    {
+      id: "ai",
+      title: "2. 启用 AI 推理引擎",
+      desc: "支持 OpenAI 兼容 API、本机 Codex CLI 或 Antigravity CLI，用于消息分级与草稿起草。",
+      done: Boolean(overview?.aiReady),
+      actionLabel: "去配置 AI",
+      target: "settings",
+    },
+    {
+      id: "copilot",
+      title: "3. 开通飞书消息 AI 副驾授权",
+      desc: "一键补齐二期权限与卡片回调，扫码完成用户态 OAuth，即可监听未读与卡片一键回复。",
+      done: Boolean(overview?.copilotAuthorized),
+      actionLabel: "前往飞书副驾",
+      target: "copilot",
+    },
+    {
+      id: "projects",
+      title: "4. 登记本地代码工程（可选）",
+      desc: "关联常用本地仓库后，副驾自动排查代码位置，并支持飞书发 /ai 指令自动改代码验证。",
+      done: (overview?.projectCount ?? 0) > 0,
+      optional: true,
+      actionLabel: "去关联工程",
+      target: "memory",
+    },
+  ];
+  const completedSteps = onboardingSteps.filter((s) => s.done).length;
+  const coreReady =
+    Boolean(overview?.feishuCanSend) &&
+    Boolean(overview?.aiReady) &&
+    Boolean(overview?.copilotAuthorized);
+  const showGuideBody = guideOpenOverride ?? !coreReady;
+
+  function toggleGuideCollapsed() {
+    const next = !showGuideBody;
+    setGuideOpenOverride(next);
+    try {
+      localStorage.setItem("cyberstar-onboarding-open", next ? "1" : "0");
+    } catch {
+      // Ignore storage restrictions
+    }
+  }
 
   async function handleSimulate(e: FormEvent) {
     e.preventDefault();
@@ -70,6 +149,77 @@ export function OverviewPage({
           刷新状态
         </button>
       </div>
+
+      {/* Onboarding Quick-Start Checklist (auto-collapses once core 3 steps are ready) */}
+      {overview && (
+        <div className="rounded-xl border border-blue-200/80 bg-gradient-to-br from-blue-50/70 via-white to-indigo-50/50 shadow-xs dark:border-blue-500/25 dark:from-blue-950/30 dark:via-zinc-900 dark:to-indigo-950/20">
+          <button
+            type="button"
+            onClick={toggleGuideCollapsed}
+            className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left"
+          >
+            <div className="flex flex-wrap items-center gap-2.5">
+              {showGuideBody ? (
+                <ChevronDown className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              ) : (
+                <ChevronRight className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              )}
+              <Rocket className="h-4 w-4 text-blue-600 dark:text-blue-400" />
+              <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
+                {coreReady ? "基础配置已就绪" : "新手快速上手向导"}
+              </span>
+              <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
+                已就绪 {completedSteps} / {onboardingSteps.length}
+              </span>
+            </div>
+            <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
+              {showGuideBody ? "收起向导" : "展开查看"}
+            </span>
+          </button>
+
+          {showGuideBody && (
+            <div className="grid gap-3 border-t border-blue-200/60 px-5 py-4 sm:grid-cols-2 dark:border-blue-500/20">
+              {onboardingSteps.map((step) => (
+                <div
+                  key={step.id}
+                  className={`flex items-start justify-between gap-3 rounded-lg border p-3.5 ${
+                    step.done
+                      ? "border-emerald-200/80 bg-emerald-50/50 dark:border-emerald-500/25 dark:bg-emerald-500/10"
+                      : "border-zinc-200/90 bg-white/90 dark:border-zinc-800 dark:bg-zinc-900/90"
+                  }`}
+                >
+                  <div className="flex items-start gap-2.5">
+                    {step.done ? (
+                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300 dark:text-zinc-600" />
+                    )}
+                    <div>
+                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
+                        {step.title}
+                      </div>
+                      <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                        {step.desc}
+                      </p>
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => onNavigate(step.target)}
+                    className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
+                      step.done
+                        ? "border border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50 dark:border-emerald-500/30 dark:bg-zinc-900 dark:text-emerald-300 dark:hover:bg-emerald-500/15"
+                        : "bg-blue-600 text-white hover:bg-blue-700"
+                    }`}
+                  >
+                    {step.done ? "查看" : step.actionLabel}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* KPI cards */}
       <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">

@@ -1641,9 +1641,9 @@ export class AiCommandRunner {
         analysis:
           `在任意飞书会话发送以 \`${cmdCfg.prefix}\` 开头的消息，CyberStar 会自动关联上下文并调用本地代码引擎排查、改代码、跑验证，再把 Diff 卡片私发给你确认提交。\n\n` +
           `**常用示例：**\n` +
-          `- \`${cmdCfg.prefix} 把上面这三个 checker 的调用修复并验证\`\n` +
+          `- \`${cmdCfg.prefix} 把上面排查到的空指针问题修复并运行测试验证\`\n` +
           `- \`${cmdCfg.prefix} #41 修复草稿 41 里提到的编译报错\`\n` +
-          `- \`${cmdCfg.prefix} 查一下 demo-server 最近谁改了 DemoConfig\`\n\n` +
+          `- \`${cmdCfg.prefix} 查一下最近谁改了订单回调鉴权逻辑\`\n\n` +
           `**当前已关联本地工程（${projects.length} 个）：**\n${projList}`,
         verification: "",
         commitMessage: "",

@@ -447,7 +447,7 @@ export function AiCommandPage({
                 rows={4}
                 value={cmdText}
                 onChange={(e) => setCmdText(e.target.value)}
-                placeholder={`${prefix || "/ai"} 把上面定位到的三个 checker 编译报错修复，并跑一次 compileJava 验证`}
+                placeholder={`${prefix || "/ai"} 把上面定位到的空指针报错修复，并运行单元测试验证`}
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
@@ -604,7 +604,7 @@ export function AiCommandPage({
                 rows={2}
                 value={extraSystemPrompt}
                 onChange={(e) => setExtraSystemPrompt(e.target.value)}
-                placeholder="例如：修改 Java checker 后务必运行 ./gradlew :checker:compileJava；commit message 使用中文前缀 feat/fix。"
+                placeholder="例如：修改代码后务必运行 npm test 或对应的构建命令；commit message 使用 Conventional Commits（feat/fix）。"
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>

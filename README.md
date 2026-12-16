@@ -4,84 +4,128 @@
 
 # CyberStar
 
-**你的个人数字助理与数字记忆底座（TypeScript 全栈）。**
+**你的本地优先（Local-First）个人数字助理与数字记忆底座（TypeScript 全栈）。**
 
 > 每个人都是一颗星星，都会闪闪发亮——持续汇聚个人信号、沉淀数字记忆，点亮属于自己的数字星体。
 
-支持 **macOS + Windows 双端运行**，前后端共享 TypeScript 类型，自带现代 **React + Tailwind 管理后台**，统一接入**飞书开放平台官方 Node SDK**（零 C++ 原生编译依赖）。
+支持 **Windows + macOS 双端运行**，基于 **Node.js 22+ 原生 `node:sqlite`**（零 C++ 原生编译依赖），前后端共享 TypeScript 类型，自带现代 **React 19 + Tailwind CSS v4 管理后台**，所有数据与记忆均保存在你本机 `data/` 目录中。
 
 ---
 
-## 技术栈
+## 核心能力
 
-- **运行时**：Node.js 22+（内置 `node:sqlite`，免 `node-gyp` 编译烦恼）+ TypeScript
-- **后端**：Hono + `@larksuiteoapi/node-sdk`（一期推送卡片，二期无缝开启 `WSClient` 长连接收卡片按钮回调）+ `bplist-parser` + Zod
-- **管理后台**：React 19 + Vite + Tailwind CSS v4 + Lucide Icons（构建后由 Hono 单端口 `127.0.0.1:8787` 托管，未来可直接外包 Tauri / Electron 做 Win+Mac 托盘桌面软件）
-
----
-
-## 路线图
-
-- **一期（已完成）**
-  - **统一插件框架与事件总线**：`PluginManager` + `EventBus` + Node 22 SQLite（WAL）持久化 + SSE 实时流。
-  - **React 管理后台**：总览与微信通知全链路模拟器、插件中心、过滤与隐私脱敏规则、飞书凭证校验/测试卡片/自动查 `open_id` 与群聊列表、AI 研判配置、实时事件历史、深浅色模式。
-  - **Mac 微信通知监听插件（`mac_wechat`）**：WAL 安全只读解析 macOS 通知中心 SQLite + 二进制 `bplist`（兼容 macOS 15 Sequoia 与旧版 Sonoma），**不注入微信进程、零封号风险**。
-- **二期（已完成）**
-  - **飞书消息 AI 副驾（`feishu_copilot`）**：飞书用户态 OAuth（设备码/网页授权 + 自动续期）全量扫描单聊与群聊未读消息（无需拉机器人进群）+ AI 分级摘要与回复起草 + Card 2.0 表单确认卡片 + `WSClient` 长连接回调 + 飞书网页版后台无头静默发送（适配企业租户未开放 `im:message.send_as_user` 的场景）。
-- **后续演进**
-  - **数字记忆层（Memory Core）**：本地 SQLite FTS5 + 结构化人物/偏好/待办记忆沉淀与可视化星图。
+| 模块 | 核心功能 |
+|---|---|
+| **飞书消息 AI 副驾** | 无需拉机器人进群：通过用户态 OAuth（设备码 / 网页授权 + 自动续期）扫描单聊、群聊、话题与免打扰群 `@我` 未读；AI 分级摘要 + 起草回复 + 智能推荐表情回复；`WSClient` 本地出站长连接收 Card 2.0 卡片按钮回调；支持**飞书网页版后台无头静默发送**（适配企业租户未开放 `im:message.send_as_user`）；支持给任意已读消息**贴表情捞回**副驾排查；低优消息自动折叠进定时汇总卡防打扰。 |
+| **数字记忆层（Memory Core）** | 自动学习你发送的真实回复语气与联系人画像、沉淀高优承诺与待办；内置零依赖 **SQLite 原生中英文倒排索引 + IDF/BM25 相关性召回**；支持定时推送「今日星图复盘卡」与记忆召回透视预览。 |
+| **本地工程定位与 AI 排查** | 登记本机 Git / SVN 工程后，飞书遇到技术提问时自动匹配工程与代码文件；支持 **AI 只读目录探索**（OpenAI 工具调用 / 本地只读 Codex CLI / Antigravity CLI）与本机 `ripgrep` 全仓秒搜，并一键跳转到 VS Code / Cursor 对应行号。 |
+| **`/ai` 聊天改代码助手** | 在任意飞书会话发送 `/ai ...` 指令，自动关联副驾定位上下文、调用本地代码引擎（Codex CLI / AGY CLI / OpenAI 工具）改代码并跑编译测试；结果与 Diff 卡片仅**私发给你本人**确认后再执行精确 Commit / Push（支持 Git 与 SVN，并隔离原有脏文件、支持安全回滚）。 |
+| **Mac 微信通知桥接** | 在 macOS 上 WAL 只读解析系统通知中心 SQLite + `bplist`（兼容 macOS 14/15），按规则过滤、隐私脱敏与 AI 研判后转发到飞书，**不注入微信进程、零封号风险**；全平台自带通知模拟器。 |
+| **后台常驻与自运维** | 一键开启 Windows 无窗口开机自启（免管理员 HKCU 注册表）或 macOS LaunchAgent 常驻；内置每小时自动维护（`cyberstar.log` 大小轮转、过期草稿与历史事件/任务留存裁剪、SQLite WAL checkpoint）。 |
 
 ---
 
-## 快速开始
+## 环境要求
 
-### 1. Windows 启动（本机联调与管理后台）
+- **必需**：[Node.js >= 22.5.0](https://nodejs.org/)（使用内置 `node:sqlite`，免 `node-gyp` 编译）
+- **必需（核心功能）**：一个飞书/Lark 企业自建应用（见下方配置步骤）
+- **可选（按需增强）**：
+  - **Chrome 或 Edge**：开启「飞书网页版发送通道」时复用本机浏览器（Playwright 无需额外下载大体积内核）
+  - **`ripgrep` (`rg`)**：大幅提升大仓库代码搜索与 AI 目录定位速度
+  - **Codex CLI (`codex`) 或 Antigravity CLI (`agy`)**：支持在 AI 引擎或 `/ai` 代码助手中免 API Key 调用本地 CLI
 
-```powershell
-cd C:\work\github\cyberstar
-.\scripts\start-win.ps1
-```
+---
 
-开发模式（后端热重载 + Vite 前端 HMR）：
+## 3 分钟快速开始
 
-```powershell
-npm run dev
-```
-
-> 在 Windows 上，`mac_wechat` 会自动进入「待机」状态；可直接打开管理后台首页的**微信通知全链路模拟器**联调过滤规则、AI 研判和飞书卡片。
-
-### 2. macOS 启动（挂微信的 Mac）
-
-将本仓库克隆到 Mac（需 Node 22.5+）后执行：
+### 1. 克隆仓库
 
 ```bash
 git clone https://github.com/zhangga/cyberstar.git
 cd cyberstar
-chmod +x scripts/start-mac.sh
+```
+
+### 2. 一键启动（自动检查 Node 版本、安装依赖、按需构建并打开管理后台）
+
+**Windows（PowerShell）：**
+
+```powershell
+.\scripts\start-win.ps1
+```
+
+**macOS：**
+
+```bash
+chmod +x scripts/start-mac.sh scripts/service-mac.sh
 ./scripts/start-mac.sh
 ```
 
-**macOS 首次运行必做 3 步：**
-1. 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限（Full Disk Access）**，将运行 CyberStar 的终端（Terminal / iTerm2）加入白名单后重启终端。
-2. 确认 Mac 微信已开启系统通知，且微信设置中开启「通知显示消息详情」。
-3. 日常挂机时**不要让微信停留在当前焦点激活窗口**（最小化或切到其他窗口），来消息时 macOS 才会正常写入通知中心并触发转发。
+> 启动后浏览器会自动打开管理后台：`http://127.0.0.1:8787`。首页顶部内置 **「新手快速上手向导（4 步就绪清单）」**，按卡片顺序点击跳转即可完成全部配置。
 
-随时可运行诊断命令检查 Mac 通知库权限与配置状态：
+### 3. （可选）以后台无窗口常驻方式运行与开机自启
+
+完成首次配置后，推荐切为后台常驻模式（也可直接在管理后台「飞书消息 AI 副驾」页一键开关开机自启）：
+
+**Windows：**
+
+```powershell
+npm run service:win -- -Action start      # 无窗口后台启动
+npm run service:win -- -Action install    # 开启登录自启（免管理员）
+npm run service:win -- -Action status     # 查看运行状态与日志路径
+npm run service:win -- -Action restart    # 重启加载最新构建
+```
+
+**macOS：**
 
 ```bash
-npm run doctor
+./scripts/service-mac.sh start            # 启动 LaunchAgent 常驻
+./scripts/service-mac.sh status           # 查看状态与日志
+./scripts/service-mac.sh uninstall        # 卸载开机自启
 ```
 
 ---
 
-## 飞书开放平台自建应用配置（4 步）
+## 飞书开放平台配置指南
 
-1. 在 [飞书开放平台](https://open.feishu.cn/app) 创建「企业自建应用」→「应用能力」开启 **机器人**。
-2. 在「权限管理」中开通：
+### 第一步：创建应用与基础机器人通道（必做）
+
+1. 前往 [飞书开放平台](https://open.feishu.cn/app)（国际版为 [Lark Open Platform](https://open.larksuite.com/app)）创建「企业自建应用」。
+2. 在「应用能力」中开启 **机器人**。
+3. 在「权限管理」中开通基础权限：
    - 必需：`im:message`、`im:message:send_as_bot`
-   - 推荐（供后台一键查 ID）：`contact:user.id:readonly`、`im:chat:readonly`
-3. 进入「版本管理与发布」→ 创建版本并确保**可用范围包含你自己** → 发布。
-4. 打开管理后台「飞书与 AI 配置」，填入 `App ID`、`App Secret` 和接收 ID（可用页面内置工具一键查 `open_id` 或选群 `chat_id`），点击 **发送测试卡片** 验证。
+   - 推荐（支持后台一键查 `open_id` 与群列表）：`contact:user.id:readonly`、`im:chat:readonly`
+4. 在「版本管理与发布」中创建版本，确保**可用范围包含你自己**并发布。
+5. 打开 CyberStar 管理后台 **「飞书与 AI 配置」**：
+   - 填入 `App ID`、`App Secret`，用页面内置工具一键查询你的 `open_id` 作为接收目标；
+   - 点击 **「发送测试卡片」** 验证机器人推送连通；
+   - 配置 AI 引擎（OpenAI 兼容接口，或直接选用本机 `Codex CLI` / `Antigravity CLI`）。
+
+### 第二步：开启飞书消息 AI 副驾与 `/ai` 指令（推荐）
+
+1. 打开管理后台 **「飞书消息 AI 副驾」** 页。
+2. 点击 **「一键补齐二期权限与回调」**，按链接确认补齐用户态消息读取权限与 `card.action.trigger` / `im.message.receive_v1` 长连接回调。
+3. 点击 **「设备码授权（推荐）」** 完成用户态登录（支持 `refresh_token` 自动续期）。
+4. 若企业租户未开放 `im:message.send_as_user`：在「3. 飞书网页版发送通道」中点击 **「打开飞书网页版登录」** 扫码登录一次，随后即可点击 **「切后台静默」** 长期无窗口静默发送。
+5. 开启右上角 **「后台自动巡检」** 开关，完成闭环。
+
+---
+
+## macOS 微信通知监听首次配置（可选）
+
+若在 macOS 上启用 `mac_wechat` 插件转发微信消息到飞书：
+
+1. 打开 **系统设置 → 隐私与安全性 → 完全磁盘访问权限（Full Disk Access）**，将运行 CyberStar 的终端（或 `node`）加入白名单后重启。
+2. 在系统通知设置与微信设置中开启「通知显示消息详情」。
+3. 日常挂机时保持微信不在前台激活窗口（最小化或切到其他应用），macOS 才会正常写入通知中心并触发只读转发。
+4. 随时运行 `npm run doctor` 检查通知库可读性与权限状态。
+
+---
+
+## 安全与隐私设计
+
+- **本地优先**：所有记忆、草稿、联系人画像与凭证均保存在本地 `data/cyberstar.db`（POSIX 自动设置 `0700`/`0600` 权限）；代码搜索不上传完整仓库源码。
+- **控制面防护**：本地 HTTP 服务校验 `Host` 与 `Origin`（防 DNS Rebinding 与跨站 CSRF），OAuth 回调页启用严格 HTML 转义与 CSP，飞书卡片回调采用 fail-closed Owner 鉴权并校验 `cardMessageId`。
+- **代码沙箱与防误操作**：`/ai` 代码助手与目录调研使用 `realpath` 校验防符号链接越狱，按完整路径段封禁 `.git`/`.env`/`.ssh`/`.aws` 等敏感目录文件，子进程剥离 `CYBERSTAR_*` 环境变量并脱敏输出；提交/推送、回滚、清空、注销授权与删除操作均配二次确认弹窗。
 
 ---
 
@@ -89,10 +133,20 @@ npm run doctor
 
 ```bash
 npm run dev          # 开发模式：Hono 热重载 + Vite 前端 HMR (http://localhost:5173)
-npm run build        # 编译服务端 + 构建前端到 dist/
+npm run build        # 编译服务端 + 构建前端分包到 dist/
 npm start            # 生产启动单端口服务 (http://127.0.0.1:8787)
-npm run doctor       # 环境、Mac 通知库权限与配置自检
+npm run doctor       # 环境、Mac 通知库权限与飞书/AI 配置自检
 npm run test:feishu  # 使用已保存的飞书凭证发送测试卡片
-npm run typecheck    # 前后端 TypeScript 严格类型检查
-npm test             # 运行 Vitest 自动化测试
+npm run typecheck    # 服务端 + 前端 + 测试全量 TypeScript 严格类型检查
+npm test             # 运行全部 Vitest 自动化测试
 ```
+
+---
+
+## 环境变量说明
+
+所有配置均可直接在管理后台 Web UI 中修改并持久化；如需通过环境变量或 `.env` 指定初始值，可复制 [.env.example](./.env.example) 为 `.env` 后按需修改。
+
+## License
+
+本项目基于 [MIT License](./LICENSE) 开源。

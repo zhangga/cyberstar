@@ -346,6 +346,8 @@ export interface OverviewResponse {
   feishuConfigured: boolean;
   feishuCanSend: boolean;
   aiReady: boolean;
+  copilotAuthorized?: boolean;
+  projectCount?: number;
   stats: EventStats;
   plugins: PluginInfo[];
   macDiagnostics: MacDiagnostics;

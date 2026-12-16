@@ -79,7 +79,7 @@ export function MemoryPage({
     boundChats: "",
     description: "",
   });
-  const [discoverParent, setDiscoverParent] = useState("C:\\work");
+  const [discoverParent, setDiscoverParent] = useState("");
   const [discoveredRepos, setDiscoveredRepos] = useState<
     Array<{
       name: string;
@@ -1059,7 +1059,7 @@ export function MemoryPage({
                     rows={2}
                     value={investigateQuestion}
                     onChange={(e) => setInvestigateQuestion(e.target.value)}
-                    placeholder="粘贴同事在飞书问的问题或报错（例如：DS 服务器拉起失败怎么查？ / cyberstar 的飞书卡片按钮改写怎么触发的？）"
+                    placeholder="粘贴同事在飞书问的问题或报错（例如：支付回调验签失败怎么查？ / 登录态过期后为什么没有自动续期？）"
                     className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950"
                   />
                   <div className="flex flex-wrap items-center gap-2">
@@ -1237,7 +1237,7 @@ export function MemoryPage({
                   <input
                     value={codeQuery}
                     onChange={(e) => setCodeQuery(e.target.value)}
-                    placeholder="输入报错文本、接口名、符号名或文件名（支持 UE/大服全仓库 ripgrep 秒搜）"
+                    placeholder="输入报错文本、接口名、符号名或文件名（支持大仓库 ripgrep 全库秒搜）"
                     className="min-w-[240px] flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950"
                   />
                   <button
@@ -1356,7 +1356,7 @@ export function MemoryPage({
                     <input
                       value={projectForm.rootPath}
                       onChange={(e) => setProjectForm((p) => ({ ...p, rootPath: e.target.value }))}
-                      placeholder="例如：C:\work\github\cyberstar"
+                      placeholder="例如：/Users/you/workspace/my-app 或 D:\workspace\my-app"
                       className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
                     />
                   </div>
@@ -1418,7 +1418,7 @@ export function MemoryPage({
                   <input
                     value={discoverParent}
                     onChange={(e) => setDiscoverParent(e.target.value)}
-                    placeholder="如：C:\work\github"
+                    placeholder="如：/Users/you/workspace 或 D:\workspace"
                     className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 font-mono text-[11px] dark:border-zinc-700 dark:bg-zinc-950"
                   />
                   <button

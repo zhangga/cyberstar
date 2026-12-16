@@ -130,6 +130,8 @@ export function createApp(rt: CyberStarRuntime): Hono {
       feishuConfigured: rt.feishu.isConfigured(),
       feishuCanSend: rt.feishu.canSend(),
       aiReady: rt.ai.isReady(),
+      copilotAuthorized: rt.feishuUser.getSafeStatus().authorized,
+      projectCount: rt.storage.listLocalProjects().length,
       stats: rt.storage.getStats(),
       plugins: rt.plugins.listInfo(),
       macDiagnostics,
