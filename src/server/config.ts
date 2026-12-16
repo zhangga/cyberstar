@@ -108,7 +108,14 @@ export class ConfigManager {
       return envCfg;
     }
 
-    const merged = AppConfigSchema.parse(saved);
+    const parsed = AppConfigSchema.safeParse(saved);
+    const merged = parsed.success ? parsed.data : envCfg;
+    if (!parsed.success) {
+      console.warn(
+        "[CyberStar] 已保存配置校验失败，已回退为默认/环境配置：",
+        parsed.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; "),
+      );
+    }
     if (!merged.feishu.appId && envCfg.feishu.appId) merged.feishu.appId = envCfg.feishu.appId;
     if (!merged.feishu.appSecret && envCfg.feishu.appSecret) {
       merged.feishu.appSecret = envCfg.feishu.appSecret;
@@ -133,12 +140,22 @@ export class ConfigManager {
 
   updateFromPatch(patch: Record<string, unknown>): AppConfig {
     const draft = structuredClone(this.current) as Record<string, Record<string, unknown>>;
+    const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
     for (const [section, values] of Object.entries(patch)) {
-      if (!(section in draft) || !values || typeof values !== "object" || Array.isArray(values)) {
+      if (
+        FORBIDDEN_KEYS.has(section) ||
+        !Object.hasOwn(draft, section) ||
+        !values ||
+        typeof values !== "object" ||
+        Array.isArray(values)
+      ) {
         continue;
       }
       for (const [key, val] of Object.entries(values as Record<string, unknown>)) {
+        if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(draft[section], key)) {
+          continue;
+        }
         if (section === "feishu" && key === "appSecret") {
           if (val === "" || val === null || val === undefined || val === SECRET_KEEP_SENTINEL) {
             continue;

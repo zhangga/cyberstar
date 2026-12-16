@@ -42,12 +42,21 @@ function normalizeSdkError(err: unknown): FeishuAPIError {
   if (err instanceof FeishuAPIError) return err;
   const anyErr = err as {
     response?: { data?: { code?: number; msg?: string } };
-    code?: number;
+    code?: number | string;
     message?: string;
   };
-  const code = Number(anyErr?.response?.data?.code ?? anyErr?.code ?? -1);
+  const rawCode = Number(anyErr?.response?.data?.code ?? anyErr?.code ?? -1);
+  const code = Number.isFinite(rawCode) ? rawCode : -1;
   const msg = String(anyErr?.response?.data?.msg ?? anyErr?.message ?? err);
   return new FeishuAPIError(code, msg, ERROR_HINTS[code] ?? "");
+}
+
+// Configure a finite HTTP timeout on the official Lark SDK default axios instance so calls never hang forever
+const larkHttpDefaults = (
+  lark.defaultHttpInstance as unknown as { defaults?: { timeout?: number } } | undefined
+)?.defaults;
+if (larkHttpDefaults && (!larkHttpDefaults.timeout || larkHttpDefaults.timeout <= 0)) {
+  larkHttpDefaults.timeout = 15_000;
 }
 
 /**
@@ -553,7 +562,7 @@ export class FeishuClient {
 
       bodyElements.push({
         tag: "column_set",
-        flex_mode: "bisect",
+        flex_mode: actionColumns.length >= 3 ? "trisect" : "bisect",
         horizontal_spacing: "8px",
         columns: actionColumns,
       });
@@ -660,7 +669,8 @@ export class FeishuClient {
   ): Record<string, unknown> {
     const dismissed = Boolean(opts.dismissed);
     const consoleUrl = opts.consoleUrl || "http://127.0.0.1:8787";
-    const lines = drafts.slice(0, 15).map((d, idx) => {
+    const shownDrafts = drafts.slice(0, 15);
+    const lines = shownDrafts.map((d, idx) => {
       const scope = d.chatType === "p2p" ? "单聊" : d.chatName || "群聊";
       const summary = (d.aiSummary || d.originalText).replace(/\s+/g, " ").trim().slice(0, 68);
       return `**${idx + 1}. [${scope}] ${d.senderName || "未知"}**\n${summary}`;
@@ -703,7 +713,7 @@ export class FeishuClient {
                     type: "callback",
                     value: {
                       action: "dismiss_digest",
-                      draftIds: drafts.map((d) => d.id).join(","),
+                      draftIds: shownDrafts.map((d) => d.id).join(","),
                     },
                   },
                 ],

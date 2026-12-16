@@ -28,6 +28,22 @@ function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
   });
 }
 
+let cachedDarwinUserDir: string | null | undefined;
+
+function getDarwinUserDirCached(): string | null {
+  if (cachedDarwinUserDir !== undefined) return cachedDarwinUserDir;
+  try {
+    cachedDarwinUserDir =
+      execFileSync("getconf", ["DARWIN_USER_DIR"], {
+        encoding: "utf-8",
+        timeout: 3000,
+      }).trim() || null;
+  } catch {
+    cachedDarwinUserDir = null;
+  }
+  return cachedDarwinUserDir;
+}
+
 export function locateMacosNotificationDb(override = ""): string | null {
   if (override.trim()) {
     return path.resolve(override.trim().replace(/^~(?=$|[\\/])/, os.homedir()));
@@ -48,19 +64,12 @@ export function locateMacosNotificationDb(override = ""): string | null {
 
   // macOS 14 Sonoma and earlier
   if (currentPlatformName() === "darwin") {
-    try {
-      const darwinUserDir = execFileSync("getconf", ["DARWIN_USER_DIR"], {
-        encoding: "utf-8",
-        timeout: 3000,
-      }).trim();
-      if (darwinUserDir) {
-        const legacy = path.join(darwinUserDir, "com.apple.notificationcenter", "db2", "db");
-        if (fs.existsSync(legacy)) {
-          return legacy;
-        }
+    const darwinUserDir = getDarwinUserDirCached();
+    if (darwinUserDir) {
+      const legacy = path.join(darwinUserDir, "com.apple.notificationcenter", "db2", "db");
+      if (fs.existsSync(legacy)) {
+        return legacy;
       }
-    } catch {
-      // Ignore fallback error
     }
   }
 
@@ -125,6 +134,17 @@ export function parseNotificationBlob(
   };
 }
 
+function isSqliteBusyOrWalError(err: unknown): boolean {
+  const msg = String(err instanceof Error ? err.message : err).toLowerCase();
+  return (
+    msg.includes("busy") ||
+    msg.includes("locked") ||
+    msg.includes("readonly") ||
+    msg.includes("unable to open database") ||
+    msg.includes("disk i/o")
+  );
+}
+
 function queryReadonlySqlite<T extends Record<string, unknown>>(
   dbPath: string,
   sql: string,
@@ -137,7 +157,10 @@ function queryReadonlySqlite<T extends Record<string, unknown>>(
     } finally {
       db.close();
     }
-  } catch {
+  } catch (err) {
+    if (!isSqliteBusyOrWalError(err)) {
+      throw err;
+    }
     // WAL-safe snapshot fallback: copy db + db-wal + db-shm into a private temp directory
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-nc-"));
     try {
@@ -149,7 +172,8 @@ function queryReadonlySqlite<T extends Record<string, unknown>>(
           fs.copyFileSync(sibling, `${dstDb}${suffix}`);
         }
       }
-      const db = new DatabaseSync(dstDb, { readOnly: true });
+      // Open isolated temp snapshot read-write so SQLite can cleanly replay copied WAL frames
+      const db = new DatabaseSync(dstDb);
       try {
         return db.prepare(sql).all(...params) as T[];
       } finally {
@@ -290,7 +314,7 @@ export class MacWeChatWatcherPlugin extends BasePlugin {
     this.configManager.updateFromPatch({ macWechat: { enabled } });
   }
 
-  async pollOnce(dbPath: string): Promise<number> {
+  async pollOnce(dbPath: string, signal?: AbortSignal): Promise<number> {
     const cfg = this.configManager.config.macWechat;
     const savedWatermark = this.storage.getKv<number>(WATERMARK_KEY);
 
@@ -298,7 +322,21 @@ export class MacWeChatWatcherPlugin extends BasePlugin {
       const currentMax = readMaxRecId(dbPath);
       this.storage.setKv(WATERMARK_KEY, currentMax);
       this.stats.lastRecId = currentMax;
+      this.lastError = null;
+      this.state = "running";
       this.statusMessage = `已初始化水位线（rec_id=${currentMax}），等待新微信通知`;
+      this.touchHeartbeat();
+      return 0;
+    }
+
+    // Detect macOS Notification Center DB reset/recreation where actual DB max rec_id drops below watermark
+    const dbMaxRecId = readMaxRecId(dbPath);
+    if (dbMaxRecId < savedWatermark) {
+      this.storage.setKv(WATERMARK_KEY, dbMaxRecId);
+      this.stats.lastRecId = dbMaxRecId;
+      this.lastError = null;
+      this.state = "running";
+      this.statusMessage = `检测到通知库重置，水位线已自动同步至 rec_id=${dbMaxRecId}`;
       this.touchHeartbeat();
       return 0;
     }
@@ -308,31 +346,31 @@ export class MacWeChatWatcherPlugin extends BasePlugin {
       bundleIds: cfg.bundleIds,
     });
 
-    // Handle DB reset / recreation where rec_id restarts below stored watermark
-    if (maxRecId < savedWatermark) {
-      const currentMax = readMaxRecId(dbPath);
-      this.storage.setKv(WATERMARK_KEY, currentMax);
-      this.stats.lastRecId = currentMax;
-      return 0;
-    }
-
     let processed = 0;
+    let persistedWatermark = savedWatermark;
     for (const evt of events) {
+      if (signal?.aborted) break;
       await this.bus.process(evt);
       processed += 1;
+      const evtRecId = Number((evt.rawMeta as { recId?: number } | undefined)?.recId ?? 0);
+      if (evtRecId > persistedWatermark) {
+        persistedWatermark = evtRecId;
+        this.storage.setKv(WATERMARK_KEY, persistedWatermark);
+      }
     }
 
-    if (maxRecId > savedWatermark) {
-      this.storage.setKv(WATERMARK_KEY, maxRecId);
+    if (!signal?.aborted && maxRecId > persistedWatermark) {
+      persistedWatermark = maxRecId;
+      this.storage.setKv(WATERMARK_KEY, persistedWatermark);
     }
 
     const prevSeen = Number(this.stats.seenCount ?? 0);
-    this.stats.lastRecId = maxRecId;
+    this.stats.lastRecId = persistedWatermark;
     this.stats.seenCount = prevSeen + processed;
     this.stats.dbPath = dbPath;
     this.lastError = null;
     this.state = "running";
-    this.statusMessage = `监听中（rec_id=${maxRecId}，累计捕获 ${this.stats.seenCount} 条）`;
+    this.statusMessage = `监听中（rec_id=${persistedWatermark}，累计捕获 ${this.stats.seenCount} 条）`;
     this.touchHeartbeat();
     return processed;
   }
@@ -349,7 +387,7 @@ export class MacWeChatWatcherPlugin extends BasePlugin {
         this.statusMessage = "未找到通知中心数据库，请检查系统权限或路径覆盖";
       } else {
         try {
-          await this.pollOnce(dbPath);
+          await this.pollOnce(dbPath, signal);
         } catch (err) {
           this.state = "error";
           this.lastError = err instanceof Error ? err.message : String(err);

@@ -178,10 +178,55 @@ function extractPostAtMentions(rawContent: string): FeishuMessageMention[] {
   return found;
 }
 
-function extractInteractiveAtMentions(rawContent: string): FeishuMessageMention[] {
-  if (!rawContent || !rawContent.includes("<at")) return [];
+function collectAtMentionsFromValue(val: unknown, out: FeishuMessageMention[]): void {
+  if (typeof val === "string") {
+    if (!val.includes("<at")) return;
+    const re = /<at\s+id=["']?([^"'\s>\\]+)["']?\s*>/gi;
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(val)) !== null) {
+      const id = match[1]?.trim() ?? "";
+      if (!id) continue;
+      out.push({
+        key: id === "all" ? "@_all" : "",
+        id,
+        idType: id === "all" ? "" : "open_id",
+        name: id === "all" ? "所有人" : "",
+      });
+    }
+    return;
+  }
+  if (Array.isArray(val)) {
+    for (const item of val) collectAtMentionsFromValue(item, out);
+    return;
+  }
+  if (val && typeof val === "object") {
+    const obj = val as Record<string, unknown>;
+    if (obj.tag === "at" && typeof obj.user_id === "string" && obj.user_id.trim()) {
+      const id = obj.user_id.trim();
+      out.push({
+        key: id === "all" ? "@_all" : "",
+        id,
+        idType: id === "all" ? "" : "open_id",
+        name: typeof obj.user_name === "string" ? obj.user_name : id === "all" ? "所有人" : "",
+      });
+    }
+    for (const child of Object.values(obj)) {
+      collectAtMentionsFromValue(child, out);
+    }
+  }
+}
+
+export function extractInteractiveAtMentions(rawContent: string): FeishuMessageMention[] {
+  if (!rawContent || (!rawContent.includes("<at") && !rawContent.includes('"at"'))) return [];
   const found: FeishuMessageMention[] = [];
-  const re = /<at\s+id=["']?([^"'\s>]+)["']?\s*>/gi;
+  try {
+    const parsed = JSON.parse(rawContent) as unknown;
+    collectAtMentionsFromValue(parsed, found);
+    if (found.length > 0) return found;
+  } catch {
+    // Fall back to regex supporting both raw and JSON-escaped quotes
+  }
+  const re = /<at\s+id=(?:\\?["'])?([^"'\s>\\]+)(?:\\?["'])?\s*>/gi;
   let match: RegExpExecArray | null;
   while ((match = re.exec(rawContent)) !== null) {
     const id = match[1]?.trim() ?? "";
@@ -194,6 +239,31 @@ function extractInteractiveAtMentions(rawContent: string): FeishuMessageMention[
     });
   }
   return found;
+}
+
+const DEFAULT_FEISHU_FETCH_TIMEOUT_MS = 18_000;
+const REACTIVE_REFRESH_CODES = new Set([99991668, 99991669, 99991677, 20003]);
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_FEISHU_FETCH_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...init,
+      signal: controller.signal,
+    });
+  } catch (err) {
+    if (controller.signal.aborted) {
+      throw new Error(`飞书接口请求超时（>${Math.round(timeoutMs / 1000)}s）：${url.split("?")[0]}`);
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -300,11 +370,45 @@ export class FeishuUserClient {
     { redirectUri: string; createdAtMs: number }
   >();
   private refreshInFlight: Promise<string> | null = null;
+  private authGeneration = 0;
+  private disposed = false;
 
   constructor(
     private readonly getConfig: () => FeishuConfig,
     private readonly storage: Storage,
   ) {}
+
+  private pruneSessions(): void {
+    const now = Date.now();
+    for (const [id, s] of this.deviceSessions.entries()) {
+      if (s.status !== "pending" && now - s.expiresAtMs > 10 * 60_000) {
+        this.deviceSessions.delete(id);
+      }
+    }
+    while (this.deviceSessions.size > 30) {
+      const oldest = this.deviceSessions.keys().next().value;
+      if (!oldest) break;
+      const old = this.deviceSessions.get(oldest);
+      if (old?.pollTimer) clearTimeout(old.pollTimer);
+      this.deviceSessions.delete(oldest);
+    }
+    while (this.upgradeSessions.size > 20) {
+      const oldest = this.upgradeSessions.keys().next().value;
+      if (!oldest) break;
+      const old = this.upgradeSessions.get(oldest);
+      old?.abortController.abort();
+      this.upgradeSessions.delete(oldest);
+    }
+    const stateCutoff = now - 15 * 60_000;
+    for (const [k, v] of this.pendingOAuthStates.entries()) {
+      if (v.createdAtMs < stateCutoff) this.pendingOAuthStates.delete(k);
+    }
+    while (this.pendingOAuthStates.size > 100) {
+      const oldest = this.pendingOAuthStates.keys().next().value;
+      if (!oldest) break;
+      this.pendingOAuthStates.delete(oldest);
+    }
+  }
 
   private loadStoredAuth(): StoredUserAuth | null {
     const raw = this.storage.getKv<StoredUserAuth>(USER_AUTH_KV_KEY);
@@ -321,10 +425,14 @@ export class FeishuUserClient {
   }
 
   logout(): void {
+    this.authGeneration += 1;
+    this.refreshInFlight = null;
     this.storage.deleteKv(USER_AUTH_KV_KEY);
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.authGeneration += 1;
     for (const s of this.deviceSessions.values()) {
       if (s.pollTimer) clearTimeout(s.pollTimer);
     }
@@ -333,6 +441,7 @@ export class FeishuUserClient {
       u.abortController.abort();
     }
     this.upgradeSessions.clear();
+    this.pendingOAuthStates.clear();
   }
 
   getSafeStatus(): SafeFeishuUserAuthStatus {
@@ -438,11 +547,12 @@ export class FeishuUserClient {
   ): Promise<SafeFeishuUserAuthStatus> {
     const { appId, appSecret, domain } = this.requireAppCreds();
     const pending = this.pendingOAuthStates.get(state);
-    if (!pending) {
+    this.pendingOAuthStates.delete(state);
+    if (!pending || Date.now() - pending.createdAtMs > 15 * 60_000) {
       throw new FeishuAPIError(0, "OAuth state 无效或已过期，请重新点击授权登录");
     }
-    this.pendingOAuthStates.delete(state);
 
+    const gen = this.authGeneration;
     const redirectUri = pending.redirectUri || fallbackRedirectUri;
     const tokenResp = await this.postOAuthToken(domain, {
       grant_type: "authorization_code",
@@ -452,7 +562,7 @@ export class FeishuUserClient {
       redirect_uri: redirectUri,
     });
 
-    await this.finalizeAndSaveToken(appId, domain, tokenResp);
+    await this.finalizeAndSaveToken(appId, domain, tokenResp, gen);
     return this.getSafeStatus();
   }
 
@@ -468,7 +578,8 @@ export class FeishuUserClient {
       scope: scopes.join(" "),
     });
 
-    const resp = await fetch(`${accountsBaseUrl(domain)}/oauth/v1/device_authorization`, {
+    this.pruneSessions();
+    const resp = await fetchWithTimeout(`${accountsBaseUrl(domain)}/oauth/v1/device_authorization`, {
       method: "POST",
       headers: {
         Authorization: `Basic ${basic}`,
@@ -550,7 +661,7 @@ export class FeishuUserClient {
   }
 
   private async pollDeviceOnce(session: DeviceSessionInternal): Promise<void> {
-    if (session.status !== "pending") return;
+    if (this.disposed || session.status !== "pending") return;
     if (Date.now() >= session.expiresAtMs) {
       session.status = "expired";
       session.error = "设备授权已超时，请重新发起";
@@ -563,18 +674,28 @@ export class FeishuUserClient {
       session.error = "应用凭证缺失";
       return;
     }
+    if (cfg.appId !== session.appId) {
+      session.status = "error";
+      session.error = "应用 App ID 已变更，请重新发起授权";
+      return;
+    }
 
+    const gen = this.authGeneration;
     try {
-      const resp = await fetch(`${openApiBaseUrl(session.domain)}/open-apis/authen/v2/oauth/token`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json; charset=utf-8" },
-        body: JSON.stringify({
-          grant_type: "urn:ietf:params:oauth:grant-type:device_code",
-          client_id: session.appId,
-          client_secret: cfg.appSecret,
-          device_code: session.deviceCode,
-        }),
-      });
+      const resp = await fetchWithTimeout(
+        `${openApiBaseUrl(session.domain)}/open-apis/authen/v2/oauth/token`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json; charset=utf-8" },
+          body: JSON.stringify({
+            grant_type: "urn:ietf:params:oauth:grant-type:device_code",
+            client_id: session.appId,
+            client_secret: cfg.appSecret,
+            device_code: session.deviceCode,
+          }),
+        },
+      );
+      if (this.disposed) return;
       const data = (await resp.json().catch(() => ({}))) as {
         code?: number;
         access_token?: string;
@@ -588,13 +709,18 @@ export class FeishuUserClient {
       };
 
       if (data.access_token) {
-        await this.finalizeAndSaveToken(session.appId, session.domain, {
-          access_token: data.access_token,
-          refresh_token: data.refresh_token,
-          expires_in: data.expires_in,
-          refresh_token_expires_in: data.refresh_token_expires_in ?? data.refresh_expires_in,
-          scope: data.scope || session.requestedScopes.join(" "),
-        });
+        await this.finalizeAndSaveToken(
+          session.appId,
+          session.domain,
+          {
+            access_token: data.access_token,
+            refresh_token: data.refresh_token,
+            expires_in: data.expires_in,
+            refresh_token_expires_in: data.refresh_token_expires_in ?? data.refresh_expires_in,
+            scope: data.scope || session.requestedScopes.join(" "),
+          },
+          gen,
+        );
         session.status = "authorized";
         return;
       }
@@ -646,10 +772,15 @@ export class FeishuUserClient {
       expiresAt: null,
       abortController,
     };
+    this.pruneSessions();
     this.upgradeSessions.set(sessionId, internal);
 
     const readyPromise = new Promise<AppUpgradeSessionView>((resolve, reject) => {
       const timeout = setTimeout(() => {
+        abortController.abort();
+        internal.status = "expired";
+        internal.error = "生成应用权限升级链接超时";
+        this.upgradeSessions.delete(sessionId);
         reject(new Error("生成应用权限升级链接超时"));
       }, 15_000);
 
@@ -731,11 +862,14 @@ export class FeishuUserClient {
     refresh_token_expires_in?: number;
     scope?: string;
   }> {
-    const resp = await fetch(`${openApiBaseUrl(domain)}/open-apis/authen/v2/oauth/token`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json; charset=utf-8" },
-      body: JSON.stringify(body),
-    });
+    const resp = await fetchWithTimeout(
+      `${openApiBaseUrl(domain)}/open-apis/authen/v2/oauth/token`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json; charset=utf-8" },
+        body: JSON.stringify(body),
+      },
+    );
     const data = (await resp.json().catch(() => ({}))) as {
       code?: number;
       access_token?: string;
@@ -776,6 +910,7 @@ export class FeishuUserClient {
       refresh_token_expires_in?: number;
       scope?: string;
     },
+    expectedGeneration?: number,
   ): Promise<void> {
     const now = Date.now();
     const expiresAtMs = now + (Number(tokenResp.expires_in) || 7200) * 1000;
@@ -787,9 +922,13 @@ export class FeishuUserClient {
     let userName = "";
     let email = "";
     try {
-      const userResp = await fetch(`${openApiBaseUrl(domain)}/open-apis/authen/v1/user_info`, {
-        headers: { Authorization: `Bearer ${tokenResp.access_token}` },
-      });
+      const userResp = await fetchWithTimeout(
+        `${openApiBaseUrl(domain)}/open-apis/authen/v1/user_info`,
+        {
+          headers: { Authorization: `Bearer ${tokenResp.access_token}` },
+        },
+        12_000,
+      );
       const userJson = (await userResp.json().catch(() => ({}))) as {
         code?: number;
         data?: { open_id?: string; name?: string; email?: string; enterprise_email?: string };
@@ -801,6 +940,14 @@ export class FeishuUserClient {
       }
     } catch {
       // Best-effort user profile lookup
+    }
+
+    // Abort save if user logged out or client was disposed while refresh/user_info was in flight
+    if (
+      this.disposed ||
+      (expectedGeneration !== undefined && expectedGeneration !== this.authGeneration)
+    ) {
+      return;
     }
 
     const existing = this.loadStoredAuth();
@@ -824,7 +971,7 @@ export class FeishuUserClient {
     });
   }
 
-  async getValidAccessToken(): Promise<string> {
+  async getValidAccessToken(opts: { forceRefresh?: boolean } = {}): Promise<string> {
     const stored = this.loadStoredAuth();
     if (!stored) {
       throw new FeishuAPIError(
@@ -835,21 +982,28 @@ export class FeishuUserClient {
     }
 
     const now = Date.now();
-    if (stored.expiresAtMs > now + 5 * 60_000) {
+    if (!opts.forceRefresh && stored.expiresAtMs > now + 5 * 60_000) {
       return stored.accessToken;
     }
 
-    if (!stored.refreshToken) {
-      if (stored.expiresAtMs > now + 15_000) {
+    const refreshUsable = Boolean(
+      stored.refreshToken &&
+        (!stored.refreshExpiresAtMs || stored.refreshExpiresAtMs > now + 30_000),
+    );
+    if (!refreshUsable) {
+      if (!opts.forceRefresh && stored.expiresAtMs > now + 15_000) {
         return stored.accessToken;
       }
       throw new FeishuAPIError(
         0,
-        "user_access_token 已过期且无 refresh_token",
-        "请在开发者后台开启 offline_access 权限后重新授权登录",
+        stored.refreshToken
+          ? "refresh_token 已过期，请重新完成飞书用户态授权登录"
+          : "user_access_token 已过期且无 refresh_token",
+        "请在「飞书 AI 副驾」页面重新授权登录（确保应用已开启 offline_access）",
       );
     }
 
+    const gen = this.authGeneration;
     if (!this.refreshInFlight) {
       this.refreshInFlight = (async () => {
         const { appId, appSecret, domain } = this.requireAppCreds();
@@ -859,14 +1013,25 @@ export class FeishuUserClient {
           client_secret: appSecret,
           refresh_token: stored.refreshToken,
         });
-        await this.finalizeAndSaveToken(appId, domain, refreshed);
+        await this.finalizeAndSaveToken(appId, domain, refreshed, gen);
+        if (this.disposed || gen !== this.authGeneration) {
+          throw new FeishuAPIError(0, "登录态已注销，刷新已中止");
+        }
         return refreshed.access_token;
       })().finally(() => {
         this.refreshInFlight = null;
       });
     }
 
-    return this.refreshInFlight;
+    try {
+      return await this.refreshInFlight;
+    } catch (err) {
+      // If proactive refresh hit a transient error while current access token still has time, fall back cleanly
+      if (!opts.forceRefresh && stored.expiresAtMs > now + 30_000) {
+        return stored.accessToken;
+      }
+      throw err;
+    }
   }
 
   // ---- Generic user-identity OpenAPI request ----
@@ -877,9 +1042,7 @@ export class FeishuUserClient {
     params?: Record<string, string | number | boolean | undefined>;
     body?: unknown;
   }): Promise<T> {
-    const token = await this.getValidAccessToken();
     const { domain } = this.requireAppCreds();
-
     const url = new URL(`${openApiBaseUrl(domain)}${opts.path}`);
     if (opts.params) {
       for (const [k, v] of Object.entries(opts.params)) {
@@ -889,28 +1052,64 @@ export class FeishuUserClient {
       }
     }
 
-    const resp = await fetch(url.toString(), {
-      method: opts.method,
-      headers: {
-        Authorization: `Bearer ${token}`,
-        ...(opts.body !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}),
-      },
-      ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-    });
+    let retriedAuth = false;
+    let attempt = 0;
 
-    const json = (await resp.json().catch(() => ({}))) as {
-      code?: number;
-      msg?: string;
-      data?: T;
-    };
+    while (true) {
+      const token = await this.getValidAccessToken({ forceRefresh: retriedAuth && attempt === 0 });
+      let resp: Response;
+      try {
+        resp = await fetchWithTimeout(url.toString(), {
+          method: opts.method,
+          headers: {
+            Authorization: `Bearer ${token}`,
+            ...(opts.body !== undefined ? { "Content-Type": "application/json; charset=utf-8" } : {}),
+          },
+          ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
+        });
+      } catch (err) {
+        if (opts.method === "GET" && attempt < 2) {
+          attempt += 1;
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw err;
+      }
 
-    if (!resp.ok || (json.code !== undefined && json.code !== 0)) {
-      const code = Number(json.code ?? resp.status);
-      const msg = String(json.msg ?? `HTTP ${resp.status}`);
-      throw new FeishuAPIError(code, msg, scopeHintForCode(code, msg));
+      // Bounded retry on HTTP 429 or transient 5xx for idempotent GET calls
+      if ((resp.status === 429 || resp.status >= 500) && opts.method === "GET" && attempt < 2) {
+        attempt += 1;
+        const retryAfterSec = Number.parseFloat(resp.headers.get("retry-after") ?? "");
+        const delayMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 5_000)
+            : 500 * attempt;
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+
+      const json = (await resp.json().catch(() => ({}))) as {
+        code?: number;
+        msg?: string;
+        data?: T;
+      };
+
+      const errCode = Number(json.code ?? resp.status);
+      const isAuthExpired =
+        resp.status === 401 || REACTIVE_REFRESH_CODES.has(errCode);
+      if (isAuthExpired && !retriedAuth) {
+        retriedAuth = true;
+        attempt = 0;
+        continue;
+      }
+
+      if (!resp.ok || (json.code !== undefined && json.code !== 0)) {
+        const msg = String(json.msg ?? `HTTP ${resp.status}`);
+        throw new FeishuAPIError(errCode, msg, scopeHintForCode(errCode, msg));
+      }
+
+      return (json.data ?? {}) as T;
     }
-
-    return (json.data ?? {}) as T;
   }
 
   // ---- User-identity IM operations ----

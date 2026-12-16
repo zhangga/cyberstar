@@ -9,6 +9,16 @@ import type {
 } from "../../shared/schemas.js";
 import type { Storage } from "../storage.js";
 import type { EventBus } from "./bus.js";
+import {
+  assertSafeWindowsCmdArgs,
+  isSensitiveFileName,
+  isSensitivePath,
+  killProcessTree,
+  redactSecrets,
+  resolveSafePathInsideRoot,
+  resolveWindowsExecutable,
+  sanitizeChildEnv,
+} from "./security.js";
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -262,10 +272,13 @@ function runSubprocessCapture(
   args: string[],
   cwd: string,
   timeoutMs = 12_000,
+  maxStdoutBytes = 256 * 1024,
 ): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(command, args, {
       cwd,
+      env: sanitizeChildEnv(),
+      detached: process.platform !== "win32",
       windowsHide: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
@@ -275,18 +288,14 @@ function runSubprocessCapture(
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore
-      }
+      killProcessTree(child);
       resolve({ code: -1, stdout, stderr: "timeout" });
     }, timeoutMs);
 
     child.stdout?.setEncoding("utf-8");
     child.stderr?.setEncoding("utf-8");
     child.stdout?.on("data", (d: string) => {
-      if (stdout.length < 256 * 1024) stdout += d;
+      if (stdout.length < maxStdoutBytes) stdout += d;
     });
     child.stderr?.on("data", (d: string) => {
       if (stderr.length < 32 * 1024) stderr += d;
@@ -306,8 +315,81 @@ function runSubprocessCapture(
   });
 }
 
+function streamMatchedFilesWithRg(
+  rgBin: string,
+  args: string[],
+  cwd: string,
+  matcher: (relPath: string) => boolean,
+  limit: number,
+  timeoutMs = 10_000,
+): Promise<string[]> {
+  return new Promise((resolve) => {
+    const child = spawn(rgBin, args, {
+      cwd,
+      env: sanitizeChildEnv(),
+      detached: process.platform !== "win32",
+      windowsHide: true,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const matched: string[] = [];
+    let remainder = "";
+    let settled = false;
+
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(matched);
+    };
+
+    const timer = setTimeout(() => {
+      killProcessTree(child);
+      finish();
+    }, timeoutMs);
+
+    child.stdout?.setEncoding("utf-8");
+    child.stdout?.on("data", (chunk: string) => {
+      if (settled) return;
+      const combined = remainder + chunk;
+      const lines = combined.split(/\r?\n/);
+      remainder = lines.pop() ?? "";
+      for (const raw of lines) {
+        const clean = raw.trim().replace(/\\/g, "/");
+        if (!clean) continue;
+        if (matcher(clean)) {
+          matched.push(clean);
+          if (matched.length >= limit) {
+            killProcessTree(child);
+            finish();
+            return;
+          }
+        }
+      }
+    });
+
+    child.on("error", () => finish());
+    child.on("close", () => {
+      if (!settled && remainder.trim()) {
+        const clean = remainder.trim().replace(/\\/g, "/");
+        if (clean && matched.length < limit && matcher(clean)) {
+          matched.push(clean);
+        }
+      }
+      finish();
+    });
+  });
+}
+
 const RG_EXCLUDE_GLOBS = [
   "!.git/**",
+  "!.svn/**",
+  "!.hg/**",
+  "!.aws/**",
+  "!.ssh/**",
+  "!.kube/**",
+  "!.gnupg/**",
+  "!.vscode/**",
+  "!.idea/**",
   "!node_modules/**",
   "!dist/**",
   "!build/**",
@@ -325,10 +407,21 @@ const RG_EXCLUDE_GLOBS = [
   "!data/**",
   "!.env",
   "!.env.*",
+  "!*.env",
+  "!.npmrc",
+  "!.pypirc",
+  "!.netrc",
+  "!.htpasswd",
+  "!.pgpass",
   "!*.pem",
   "!*.key",
   "!*.p12",
   "!*.pfx",
+  "!*.ppk",
+  "!*.ovpn",
+  "!*.gpg",
+  "!*.tfstate*",
+  "!*.tfvars*",
   "!*.db",
   "!*.sqlite*",
   "!*secret*.json",
@@ -337,6 +430,14 @@ const RG_EXCLUDE_GLOBS = [
   "!pnpm-lock.yaml",
   "!yarn.lock",
 ];
+
+function sanitizeUserFileGlob(rawGlob?: string): string | null {
+  const g = (rawGlob ?? "").trim();
+  if (!g) return null;
+  if (g.startsWith("!") || g.includes("..") || /[\r\n\0]/.test(g)) return null;
+  if (!/^[A-Za-z0-9_*?./{}\[\]-]{1,80}$/.test(g)) return null;
+  return g;
+}
 
 const INDEXABLE_EXTS = new Set([
   ".ts",
@@ -394,14 +495,30 @@ const LOCKFILES = new Set([
 const MAX_FILE_SIZE_BYTES = 256 * 1024;
 const MAX_FILES_PER_PROJECT = 2500;
 
+const HEADING_EXTRACTION_EXTS = new Set([
+  ".md",
+  ".mdx",
+  ".ts",
+  ".tsx",
+  ".js",
+  ".jsx",
+  ".mjs",
+  ".cjs",
+  ".go",
+  ".py",
+  ".java",
+  ".kt",
+  ".cs",
+  ".rs",
+]);
+
 export function isSensitiveOrIgnoredFile(fileName: string): boolean {
   const lower = fileName.toLowerCase();
   if (LOCKFILES.has(lower)) return true;
-  if (lower === ".env" || lower.startsWith(".env.")) return true;
-  if (/\.(pem|key|p12|pfx|jks|keystore|crt|cer|der|db|sqlite|sqlite3|db-wal|db-shm)$/.test(lower)) {
+  if (isSensitiveFileName(lower)) return true;
+  if (/\.(crt|cer|der|db|sqlite|sqlite3|db-wal|db-shm)$/.test(lower)) {
     return true;
   }
-  if (/^(id_rsa|id_ed25519|id_ecdsa)/.test(lower)) return true;
   if (/(^|[._-])(secret|secrets|credential|credentials|password|token)s?([._-]|$)/.test(lower)) {
     // Allow source code modules like auth.ts / schemas.ts, block obvious secret data files
     if (/\.(json|ya?ml|toml|txt|ini|cfg|conf|properties|env)$/.test(lower)) return true;
@@ -592,7 +709,10 @@ export function inspectProjectRoot(rootPath: string): {
   };
 }
 
-function walkProjectFiles(rootPath: string): Array<{
+function walkProjectFiles(
+  rootPath: string,
+  existingByRel?: Map<string, { sizeBytes: number; mtimeMs: number; headings: string[] }>,
+): Array<{
   relPath: string;
   ext: string;
   headings: string[];
@@ -642,8 +762,12 @@ function walkProjectFiles(rootPath: string): Array<{
 
       const relPath = path.relative(rootPath, full).replace(/\\/g, "/");
       const ext = path.extname(ent.name).toLowerCase();
+      const mtimeMs = Math.floor(stat.mtimeMs);
+      const cached = existingByRel?.get(relPath);
       let headings: string[] = [];
-      if (stat.size > 0 && stat.size <= 128 * 1024) {
+      if (cached && cached.sizeBytes === stat.size && cached.mtimeMs === mtimeMs) {
+        headings = cached.headings;
+      } else if (HEADING_EXTRACTION_EXTS.has(ext) && stat.size > 0 && stat.size <= 128 * 1024) {
         try {
           const content = fs.readFileSync(full, "utf-8");
           headings = extractFileHeadings(content, ext);
@@ -657,7 +781,7 @@ function walkProjectFiles(rootPath: string): Array<{
         ext,
         headings,
         sizeBytes: stat.size,
-        mtimeMs: Math.floor(stat.mtimeMs),
+        mtimeMs,
       });
     }
   }
@@ -749,10 +873,7 @@ function extractMessageTokens(text: string): { codeTokens: string[]; generalToke
 }
 
 function isPathInsideRoot(candidatePath: string, rootPath: string): boolean {
-  const resolvedCand = path.resolve(candidatePath);
-  const resolvedRoot = path.resolve(rootPath);
-  const rel = path.relative(resolvedRoot, resolvedCand);
-  return rel === "" || (!rel.startsWith("..") && !path.isAbsolute(rel));
+  return resolveSafePathInsideRoot(rootPath, candidatePath, { allowSensitive: true }).ok;
 }
 
 export class LocalProjectIndex {
@@ -804,7 +925,14 @@ export class LocalProjectIndex {
       throw new Error(`本地工程 #${projectId} 不存在`);
     }
     const meta = inspectProjectRoot(project.rootPath);
-    const files = walkProjectFiles(project.rootPath);
+    const existingRows = this.storage.listProjectFiles(project.id);
+    const existingByRel = new Map(
+      existingRows.map((row) => [
+        row.relPath,
+        { sizeBytes: row.sizeBytes, mtimeMs: row.mtimeMs, headings: row.headings },
+      ]),
+    );
+    const files = walkProjectFiles(project.rootPath, existingByRel);
     this.storage.replaceProjectFiles(project.id, files);
     const updated = this.storage.updateLocalProject(project.id, {
       techStack: meta.techStack,
@@ -1088,8 +1216,9 @@ export class LocalProjectIndex {
   ): { relPath: string; entries: string[] } {
     const cleanRel = relPath.replace(/^[/\\]+/, "");
     const targetDir = path.resolve(project.rootPath, cleanRel);
-    if (!isPathInsideRoot(targetDir, project.rootPath)) {
-      throw new Error("安全拦截：禁止访问工程目录之外的路径");
+    const check = resolveSafePathInsideRoot(project.rootPath, targetDir);
+    if (!check.ok) {
+      throw new Error(`安全拦截：${check.reason ?? "禁止访问工程目录之外或敏感路径"}`);
     }
     if (!fs.existsSync(targetDir) || !fs.statSync(targetDir).isDirectory()) {
       throw new Error(`目录不存在：${cleanRel || "."}`);
@@ -1097,7 +1226,11 @@ export class LocalProjectIndex {
     const raw = fs
       .readdirSync(targetDir, { withFileTypes: true })
       .filter((e) => !e.isSymbolicLink())
-      .filter((e) => (e.isDirectory() ? !IGNORED_DIRS.has(e.name) : !isSensitiveOrIgnoredFile(e.name)))
+      .filter((e) =>
+        e.isDirectory()
+          ? !IGNORED_DIRS.has(e.name) && !e.name.startsWith(".")
+          : !isSensitiveOrIgnoredFile(e.name),
+      )
       .sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
 
     const entries = raw.slice(0, limit).map((e) => (e.isDirectory() ? `${e.name}/` : e.name));
@@ -1113,10 +1246,11 @@ export class LocalProjectIndex {
     subPath = "",
     limit = 40,
   ): Promise<string[]> {
-    const cleanSub = subPath.replace(/^[/\\]+/, "");
+    const cleanSub = subPath.replace(/^[/\\]+/, "").replace(/\\/g, "/").replace(/\/+$/, "");
     const searchRoot = path.resolve(project.rootPath, cleanSub);
-    if (!isPathInsideRoot(searchRoot, project.rootPath)) {
-      throw new Error("安全拦截：禁止访问工程目录之外的路径");
+    const check = resolveSafePathInsideRoot(project.rootPath, searchRoot);
+    if (!check.ok) {
+      throw new Error(`安全拦截：${check.reason ?? "禁止访问工程目录之外的路径"}`);
     }
     if (!fs.existsSync(searchRoot)) return [];
 
@@ -1124,23 +1258,31 @@ export class LocalProjectIndex {
     const rgBin = resolveRipgrepBin();
     if (rgBin) {
       const args = ["--files", "--hidden"];
-      for (const g of RG_EXCLUDE_GLOBS) args.push("-g", g);
-      const res = await runSubprocessCapture(rgBin, args, searchRoot, 10_000);
-      const all = res.stdout
-        .split(/\r?\n/)
-        .map((l) => l.trim().replace(/\\/g, "/"))
-        .filter((l) => l && !isSensitiveOrIgnoredFile(path.basename(l)));
-      const matched = needle ? all.filter((f) => f.toLowerCase().includes(needle)) : all;
-      const prefix = cleanSub ? `${cleanSub.replace(/\\/g, "/")}/` : "";
-      return matched.slice(0, limit).map((f) => `${prefix}${f}`);
+      for (const g of RG_EXCLUDE_GLOBS) args.push("--iglob", g);
+      // Stream line-by-line without a premature 256KB stdout cap so 50k+ file repos stay searchable
+      const matched = await streamMatchedFilesWithRg(
+        rgBin,
+        args,
+        searchRoot,
+        (rel) => {
+          if (isSensitivePath(rel) || isSensitiveOrIgnoredFile(path.basename(rel))) return false;
+          return !needle || rel.toLowerCase().includes(needle);
+        },
+        Math.max(1, limit),
+        12_000,
+      );
+      const prefix = cleanSub ? `${cleanSub}/` : "";
+      return matched.map((f) => `${prefix}${f}`);
     }
 
     // Fallback to indexed files
+    const subPrefix = cleanSub ? `${cleanSub.toLowerCase()}/` : "";
     const files = this.storage.listProjectFiles(project.id);
     return files
       .map((f) => f.relPath)
       .filter((rel) => {
-        if (cleanSub && !rel.toLowerCase().startsWith(cleanSub.toLowerCase())) return false;
+        if (subPrefix && !rel.toLowerCase().startsWith(subPrefix)) return false;
+        if (isSensitivePath(rel) || isSensitiveOrIgnoredFile(path.basename(rel))) return false;
         return !needle || rel.toLowerCase().includes(needle);
       })
       .slice(0, limit);
@@ -1154,10 +1296,11 @@ export class LocalProjectIndex {
     const cleanQuery = query.trim();
     if (!cleanQuery) return [];
     const limit = Math.max(1, Math.min(opts.limit ?? 25, 60));
-    const cleanSub = (opts.subPath ?? "").replace(/^[/\\]+/, "");
+    const cleanSub = (opts.subPath ?? "").replace(/^[/\\]+/, "").replace(/\\/g, "/").replace(/\/+$/, "");
     const searchRoot = path.resolve(project.rootPath, cleanSub);
-    if (!isPathInsideRoot(searchRoot, project.rootPath)) {
-      throw new Error("安全拦截：禁止搜索工程目录之外的路径");
+    const check = resolveSafePathInsideRoot(project.rootPath, searchRoot);
+    if (!check.ok) {
+      throw new Error(`安全拦截：${check.reason ?? "禁止搜索工程目录之外的路径"}`);
     }
     if (!fs.existsSync(searchRoot)) return [];
 
@@ -1175,10 +1318,12 @@ export class LocalProjectIndex {
         "--max-count",
         "3",
       ];
-      for (const g of RG_EXCLUDE_GLOBS) args.push("-g", g);
-      if (opts.fileGlob?.trim()) {
-        args.push("-g", opts.fileGlob.trim());
+      // Put user fileGlob BEFORE exclusion --iglob rules so exclusions ALWAYS win
+      const safeGlob = sanitizeUserFileGlob(opts.fileGlob);
+      if (safeGlob) {
+        args.push("--iglob", safeGlob);
       }
+      for (const g of RG_EXCLUDE_GLOBS) args.push("--iglob", g);
       args.push("--", cleanQuery, ".");
 
       const res = await runSubprocessCapture(rgBin, args, searchRoot, 12_000);
@@ -1188,10 +1333,10 @@ export class LocalProjectIndex {
         const m = rawLine.match(/^(?:\.[\\/])?(.+?):(\d+):(.*)$/);
         if (!m) continue;
         const relFromSub = m[1].replace(/\\/g, "/");
-        if (isSensitiveOrIgnoredFile(path.basename(relFromSub))) continue;
-        const relPath = cleanSub
-          ? `${cleanSub.replace(/\\/g, "/").replace(/\/+$/, "")}/${relFromSub}`
-          : relFromSub;
+        if (isSensitivePath(relFromSub) || isSensitiveOrIgnoredFile(path.basename(relFromSub))) {
+          continue;
+        }
+        const relPath = cleanSub ? `${cleanSub}/${relFromSub}` : relFromSub;
         const line = Number.parseInt(m[2], 10) || 1;
         hits.push({
           projectId: project.id,
@@ -1200,7 +1345,7 @@ export class LocalProjectIndex {
           relPath,
           absPath: path.join(project.rootPath, relPath),
           line,
-          preview: m[3].trim().slice(0, 180),
+          preview: redactSecrets(m[3].trim()).slice(0, 180),
           matchType: "content",
         });
       }
@@ -1213,17 +1358,26 @@ export class LocalProjectIndex {
       .split(/\s+/)
       .filter(Boolean);
     const primary = terms[0] ?? cleanQuery.toLowerCase();
+    const subPrefix = cleanSub ? `${cleanSub.toLowerCase()}/` : "";
     const files = this.storage.listProjectFiles(project.id);
     const hits: ProjectCodeSearchHit[] = [];
     for (const f of files) {
       if (hits.length >= limit) break;
-      if (cleanSub && !f.relPath.toLowerCase().startsWith(cleanSub.toLowerCase())) continue;
+      if (subPrefix && !f.relPath.toLowerCase().startsWith(subPrefix)) continue;
       const absPath = path.join(project.rootPath, f.relPath);
-      if (isSensitiveOrIgnoredFile(path.basename(absPath))) continue;
+      if (
+        isSensitivePath(f.relPath) ||
+        isSensitiveOrIgnoredFile(path.basename(absPath)) ||
+        !resolveSafePathInsideRoot(project.rootPath, absPath).ok
+      ) {
+        continue;
+      }
       try {
         const stat = fs.statSync(absPath);
         if (stat.size > MAX_FILE_SIZE_BYTES) continue;
-        const text = fs.readFileSync(absPath, "utf-8");
+        const rawBuf = fs.readFileSync(absPath);
+        if (rawBuf.subarray(0, 8192).includes(0)) continue;
+        const text = rawBuf.toString("utf-8");
         if (!text.toLowerCase().includes(primary)) continue;
         const lines = text.split(/\r?\n/);
         let perFile = 0;
@@ -1236,7 +1390,7 @@ export class LocalProjectIndex {
               relPath: f.relPath,
               absPath,
               line: i + 1,
-              preview: lines[i].trim().slice(0, 180),
+              preview: redactSecrets(lines[i].trim()).slice(0, 180),
               matchType: "content",
             });
             perFile += 1;
@@ -1257,25 +1411,30 @@ export class LocalProjectIndex {
   ): { relPath: string; totalLines: number; startLine: number; endLine: number; content: string } {
     const cleanRel = relPath.replace(/^[/\\]+/, "").replace(/\\/g, "/");
     const absPath = path.resolve(project.rootPath, cleanRel);
-    if (!isPathInsideRoot(absPath, project.rootPath)) {
-      throw new Error("安全拦截：禁止读取工程目录之外的文件");
+    const check = resolveSafePathInsideRoot(project.rootPath, absPath);
+    if (!check.ok) {
+      throw new Error(`安全拦截：${check.reason ?? "禁止读取工程目录之外或敏感文件"}`);
     }
-    if (isSensitiveOrIgnoredFile(path.basename(absPath))) {
+    if (isSensitiveOrIgnoredFile(path.basename(absPath)) || isSensitiveOrIgnoredFile(path.basename(check.realTarget))) {
       throw new Error("安全拦截：禁止读取敏感配置文件或密钥文件");
     }
-    if (!fs.existsSync(absPath) || !fs.statSync(absPath).isFile()) {
+    if (!fs.existsSync(check.realTarget) || !fs.statSync(check.realTarget).isFile()) {
       throw new Error(`文件不存在：${cleanRel}`);
     }
-    const stat = fs.statSync(absPath);
+    const stat = fs.statSync(check.realTarget);
     if (stat.size > 512 * 1024) {
       throw new Error(`文件过大（${Math.round(stat.size / 1024)}KB），请先用 search_code 定位具体行号`);
     }
-    const lines = fs.readFileSync(absPath, "utf-8").split(/\r?\n/);
+    const rawBuf = fs.readFileSync(check.realTarget);
+    if (rawBuf.subarray(0, 8192).includes(0)) {
+      throw new Error(`跳过二进制文件：${cleanRel}`);
+    }
+    const lines = rawBuf.toString("utf-8").split(/\r?\n/);
     const s = Math.max(1, Math.min(Math.floor(startLine) || 1, lines.length || 1));
     const e = Math.max(s, Math.min(Math.floor(endLine) || s + 119, s + 139, lines.length));
     const numbered = lines
       .slice(s - 1, e)
-      .map((l, idx) => `${s + idx}: ${l.slice(0, 240)}`)
+      .map((l, idx) => `${s + idx}: ${redactSecrets(l).slice(0, 240)}`)
       .join("\n");
     return {
       relPath: cleanRel,
@@ -1384,7 +1543,7 @@ export class LocalProjectIndex {
     revision: string,
   ): Promise<{ vcs: "git" | "svn" | "none"; output: string; summary: string }> {
     const rev = revision.trim();
-    if (!rev || !/^[A-Za-z0-9_.^~-]+$/.test(rev)) {
+    if (!rev || rev.startsWith("-") || !/^[A-Za-z0-9_.^~-]+$/.test(rev)) {
       throw new Error("无效的版本号格式");
     }
 
@@ -1397,7 +1556,7 @@ export class LocalProjectIndex {
     if (gitCheck.code === 0 && gitCheck.stdout.trim() === "true") {
       const res = await runSubprocessCapture(
         "git",
-        ["show", "--stat", "--date=format:%Y-%m-%d %H:%M", "--format=fuller", rev],
+        ["show", "--stat", "--date=format:%Y-%m-%d %H:%M", "--format=fuller", rev, "--"],
         project.rootPath,
         10_000,
       );
@@ -1411,6 +1570,9 @@ export class LocalProjectIndex {
     }
 
     if (fs.existsSync(path.join(project.rootPath, ".svn"))) {
+      if (!/^r?\d+$/i.test(rev)) {
+        throw new Error("无效的 SVN 版本号格式");
+      }
       const cleanRev = rev.replace(/^r/i, "");
       const res = await runSubprocessCapture(
         "svn",
@@ -1534,12 +1696,24 @@ export class LocalProjectIndex {
         : ["-g", targetPath];
 
     if (isWin) {
-      const child = spawn("cmd.exe", ["/d", "/s", "/c", bin, ...cliArgs], {
-        detached: true,
-        windowsHide: true,
-        stdio: "ignore",
-      });
-      child.unref();
+      const resolved = resolveWindowsExecutable(bin);
+      const fullArgs = [...resolved.prefixArgs, ...cliArgs];
+      if (resolved.needsCmdShell) {
+        assertSafeWindowsCmdArgs([resolved.command, ...fullArgs]);
+        const child = spawn("cmd.exe", ["/d", "/s", "/c", resolved.command, ...fullArgs], {
+          detached: true,
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        child.unref();
+      } else {
+        const child = spawn(resolved.command, fullArgs, {
+          detached: true,
+          windowsHide: true,
+          stdio: "ignore",
+        });
+        child.unref();
+      }
     } else {
       const child = spawn(bin, cliArgs, {
         detached: true,

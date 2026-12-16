@@ -25,6 +25,7 @@ export abstract class BasePlugin {
   private running = false;
   private abortController: AbortController | null = null;
   private loopPromise: Promise<void> | null = null;
+  private lifecycleChain: Promise<void> = Promise.resolve();
 
   constructor(
     protected readonly configManager: ConfigManager,
@@ -44,66 +45,88 @@ export abstract class BasePlugin {
     this.lastHeartbeat = new Date().toISOString();
   }
 
+  private runLifecycle<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.lifecycleChain.catch(() => {}).then(fn);
+    this.lifecycleChain = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    return next;
+  }
+
   async start(): Promise<void> {
-    if (this.maturity === "planned") {
-      this.state = "planned";
-      if (!this.statusMessage) {
-        this.statusMessage = "扩展骨架已就绪，下一阶段接入";
-      }
-      return;
-    }
-
-    if (!this.isEnabled()) {
-      this.state = "stopped";
-      this.statusMessage = "已关闭";
-      return;
-    }
-
-    if (!this.supportsCurrentPlatform()) {
-      this.state = "standby";
-      this.statusMessage = `当前系统为 ${currentPlatformName()}，该插件仅在 ${this.platforms.join(", ")} 主动运行`;
-      return;
-    }
-
-    if (this.running) return;
-    this.running = true;
-    this.lastError = null;
-    this.state = "running";
-    this.statusMessage = "运行中";
-    this.abortController = new AbortController();
-    const signal = this.abortController.signal;
-
-    this.loopPromise = (async () => {
-      try {
-        await this.runLoop(signal);
-      } catch (err) {
-        if (!signal.aborted) {
-          this.state = "error";
-          this.lastError = err instanceof Error ? err.message : String(err);
-          this.statusMessage = `运行异常：${this.lastError}`;
+    return this.runLifecycle(async () => {
+      if (this.maturity === "planned") {
+        this.state = "planned";
+        if (!this.statusMessage) {
+          this.statusMessage = "扩展骨架已就绪，下一阶段接入";
         }
-      } finally {
-        this.running = false;
-        if (this.state === "running") {
-          this.state = "stopped";
-        }
+        return;
       }
-    })();
+
+      if (!this.isEnabled()) {
+        this.state = "stopped";
+        this.statusMessage = "已关闭";
+        return;
+      }
+
+      if (!this.supportsCurrentPlatform()) {
+        this.state = "standby";
+        this.statusMessage = `当前系统为 ${currentPlatformName()}，该插件仅在 ${this.platforms.join(", ")} 主动运行`;
+        return;
+      }
+
+      if (this.running) return;
+      this.running = true;
+      this.lastError = null;
+      this.state = "running";
+      this.statusMessage = "运行中";
+      const controller = new AbortController();
+      this.abortController = controller;
+      const signal = controller.signal;
+
+      this.loopPromise = (async () => {
+        try {
+          await this.runLoop(signal);
+        } catch (err) {
+          if (!signal.aborted && this.abortController === controller) {
+            this.state = "error";
+            this.lastError = err instanceof Error ? err.message : String(err);
+            this.statusMessage = `运行异常：${this.lastError}`;
+          }
+        } finally {
+          if (this.abortController === controller) {
+            this.running = false;
+            if (this.state === "running") {
+              this.state = "stopped";
+            }
+          }
+        }
+      })();
+    });
   }
 
   async stop(): Promise<void> {
-    this.abortController?.abort();
-    if (this.loopPromise) {
-      await this.loopPromise.catch(() => {});
-      this.loopPromise = null;
-    }
-    this.running = false;
-    if (this.maturity === "planned") {
-      this.state = "planned";
-    } else {
-      this.state = "stopped";
-      this.statusMessage = "已停止";
-    }
+    return this.runLifecycle(async () => {
+      const controller = this.abortController;
+      controller?.abort();
+      if (this.loopPromise) {
+        await this.loopPromise.catch(() => {});
+        if (this.abortController === controller) {
+          this.loopPromise = null;
+        }
+      }
+      if (this.abortController === controller) {
+        this.running = false;
+        this.abortController = null;
+      }
+      if (this.maturity === "planned") {
+        this.state = "planned";
+      } else {
+        this.state = "stopped";
+        this.statusMessage = "已停止";
+      }
+    });
   }
 
   info(): PluginInfo {

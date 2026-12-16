@@ -34,10 +34,24 @@ import type {
 
 async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
-    headers: { "Content-Type": "application/json" },
     ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
   });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const text = await res.text();
+  let data: Record<string, unknown> = {};
+  if (text.trim()) {
+    try {
+      data = JSON.parse(text) as Record<string, unknown>;
+    } catch {
+      if (res.ok) {
+        throw new Error(`接口返回了非 JSON 内容（${url}）`);
+      }
+      throw new Error(`HTTP ${res.status}: ${text.slice(0, 120)}`);
+    }
+  }
   if (!res.ok) {
     throw new Error(String(data.error ?? data.detail ?? `HTTP ${res.status}`));
   }
@@ -54,19 +68,24 @@ export const api = {
     }),
 
   togglePlugin: (id: string, enabled: boolean) =>
-    request<PluginInfo>(`/api/plugins/${id}/toggle`, {
+    request<PluginInfo>(`/api/plugins/${encodeURIComponent(id)}/toggle`, {
       method: "POST",
       body: JSON.stringify({ enabled }),
     }),
   restartPlugin: (id: string) =>
-    request<PluginInfo>(`/api/plugins/${id}/restart`, { method: "POST" }),
+    request<PluginInfo>(`/api/plugins/${encodeURIComponent(id)}/restart`, { method: "POST" }),
 
-  listEvents: (params: { limit?: number; status?: string; search?: string } = {}) => {
+  listEvents: (
+    params: { limit?: number; status?: string; search?: string } = {},
+    opts?: { signal?: AbortSignal },
+  ) => {
     const q = new URLSearchParams();
     if (params.limit) q.set("limit", String(params.limit));
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
-    return request<{ items: EventRecord[]; stats: EventStats }>(`/api/events?${q.toString()}`);
+    return request<{ items: EventRecord[]; stats: EventStats }>(`/api/events?${q.toString()}`, {
+      signal: opts?.signal,
+    });
   },
   clearEvents: () => request<{ deleted: number }>("/api/events", { method: "DELETE" }),
 
@@ -306,6 +325,7 @@ export const api = {
       contactName?: string;
       limit?: number;
     } = {},
+    opts?: { signal?: AbortSignal },
   ) => {
     const q = new URLSearchParams();
     if (params.category && params.category !== "all") q.set("category", params.category);
@@ -315,6 +335,7 @@ export const api = {
     if (params.limit) q.set("limit", String(params.limit));
     return request<{ items: MemoryRecord[]; stats: MemoryStats }>(
       `/api/memory/items?${q.toString()}`,
+      { signal: opts?.signal },
     );
   },
   createMemory: (payload: {
@@ -353,9 +374,11 @@ export const api = {
     request<{ ok: boolean; stats: MemoryStats }>(`/api/memory/items/${id}`, {
       method: "DELETE",
     }),
-  listMemoryContacts: (search = "") => {
+  listMemoryContacts: (search = "", opts?: { signal?: AbortSignal }) => {
     const q = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
-    return request<{ items: ContactProfileRecord[] }>(`/api/memory/contacts${q}`);
+    return request<{ items: ContactProfileRecord[] }>(`/api/memory/contacts${q}`, {
+      signal: opts?.signal,
+    });
   },
   upsertMemoryContact: (payload: {
     contactName: string;
@@ -384,9 +407,11 @@ export const api = {
     }),
   deleteMemoryContact: (id: number) =>
     request<{ ok: boolean }>(`/api/memory/contacts/${id}`, { method: "DELETE" }),
-  listMemorySamples: (contactName = "") => {
+  listMemorySamples: (contactName = "", opts?: { signal?: AbortSignal }) => {
     const q = contactName.trim() ? `?contactName=${encodeURIComponent(contactName.trim())}` : "";
-    return request<{ items: ReplySampleRecord[] }>(`/api/memory/samples${q}`);
+    return request<{ items: ReplySampleRecord[] }>(`/api/memory/samples${q}`, {
+      signal: opts?.signal,
+    });
   },
   deleteMemorySample: (id: number) =>
     request<{ ok: boolean }>(`/api/memory/samples/${id}`, { method: "DELETE" }),
@@ -424,8 +449,10 @@ export const api = {
 
   // ---- Local Projects ----
 
-  listLocalProjects: () =>
-    request<{ items: LocalProjectRecord[] }>("/api/memory/projects"),
+  listLocalProjects: (opts?: { signal?: AbortSignal }) =>
+    request<{ items: LocalProjectRecord[] }>("/api/memory/projects", {
+      signal: opts?.signal,
+    }),
   addLocalProject: (payload: {
     rootPath: string;
     name?: string;

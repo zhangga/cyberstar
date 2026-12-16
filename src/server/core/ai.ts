@@ -17,6 +17,31 @@ import {
   DEFAULT_COPILOT_SYSTEM_PROMPT,
   normalizeFeishuEmojiType,
 } from "../../shared/schemas.js";
+import {
+  assertSafeWindowsCmdArgs,
+  extractBalancedJsonObject,
+  killProcessTree,
+  originsMatch,
+  resolveWindowsExecutable,
+  sanitizeChildEnv,
+  validateCliBinary,
+  validateHttpUrl,
+  validateModelName,
+} from "./security.js";
+
+const ALLOWED_CLI_BIN_RE = /^(?:agy|antigravity|codex|claude)(?:[._-][A-Za-z0-9._-]+)?$/i;
+const MAX_CLI_CAPTURE_BYTES = 512 * 1024;
+const KEEP_CLI_TAIL_BYTES = 256 * 1024;
+
+function appendBoundedOutput(current: string, chunk: string): string {
+  const next = current + chunk;
+  if (next.length <= MAX_CLI_CAPTURE_BYTES) return next;
+  return (
+    next.slice(0, MAX_CLI_CAPTURE_BYTES - KEEP_CLI_TAIL_BYTES) +
+    "\n...[truncated]...\n" +
+    next.slice(-KEEP_CLI_TAIL_BYTES)
+  );
+}
 
 const REACTION_PROMPT_EXTENSION =
   "\n\n【表情回复建议】如果对方消息只需要简短表态（如收到、好的、点赞、在看、感谢、恭喜、+1、LGTM），请额外在返回 JSON 中填写 `suggested_reaction`（官方飞书表情代码，仅限：Get、THUMBSUP、OK、OnIt、DONE、THANKS、LGTM、JIAYI、APPLAUSE、HEART、OneSecond、SALUTE、PARTY、SMILE）；如果对方在提具体问题、报错排查或需要文字说明，则 `suggested_reaction` 设为 `\"\"`。";
@@ -79,10 +104,7 @@ export function getRewriteStyleMeta(style: CopilotRewriteStyle) {
 }
 
 function extractJsonObject(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
-  const fence = trimmed.match(/```(?:json)?\s*(\{[\s\S]*?\})\s*```/i);
-  const candidate = fence ? fence[1] : trimmed.match(/\{[\s\S]*\}/)?.[0] ?? trimmed;
-  return JSON.parse(candidate) as Record<string, unknown>;
+  return extractBalancedJsonObject(raw);
 }
 
 function extractResponsesApiText(data: Record<string, unknown>): string {
@@ -118,15 +140,38 @@ function spawnCapture(opts: {
 }): Promise<{ code: number; stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     const isWin = process.platform === "win32";
-    const child = opts.useShellOnWin && isWin
-      ? spawn("cmd.exe", ["/d", "/s", "/c", opts.command, ...opts.args], {
-          windowsHide: true,
-          stdio: ["pipe", "pipe", "pipe"],
-        })
-      : spawn(opts.command, opts.args, {
-          windowsHide: true,
+    const env = sanitizeChildEnv();
+    let child: ReturnType<typeof spawn>;
+
+    try {
+      if (isWin) {
+        const resolved = resolveWindowsExecutable(opts.command);
+        const fullArgs = [...resolved.prefixArgs, ...opts.args];
+        if (resolved.needsCmdShell || (opts.useShellOnWin && resolved.needsCmdShell)) {
+          assertSafeWindowsCmdArgs([resolved.command, ...fullArgs]);
+          child = spawn("cmd.exe", ["/d", "/s", "/c", resolved.command, ...fullArgs], {
+            windowsHide: true,
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+        } else {
+          child = spawn(resolved.command, fullArgs, {
+            windowsHide: true,
+            env,
+            stdio: ["pipe", "pipe", "pipe"],
+          });
+        }
+      } else {
+        child = spawn(opts.command, opts.args, {
+          detached: true,
+          env,
           stdio: ["pipe", "pipe", "pipe"],
         });
+      }
+    } catch (err) {
+      reject(err);
+      return;
+    }
 
     let stdout = "";
     let stderr = "";
@@ -135,21 +180,17 @@ function spawnCapture(opts: {
     const timer = setTimeout(() => {
       if (settled) return;
       settled = true;
-      try {
-        child.kill("SIGKILL");
-      } catch {
-        // Ignore kill error
-      }
+      killProcessTree(child);
       reject(new Error(`CLI 调用超时（>${Math.round(opts.timeoutMs / 1000)}s）`));
     }, opts.timeoutMs);
 
     child.stdout?.setEncoding("utf-8");
     child.stderr?.setEncoding("utf-8");
     child.stdout?.on("data", (chunk: string) => {
-      stdout += chunk;
+      stdout = appendBoundedOutput(stdout, chunk);
     });
     child.stderr?.on("data", (chunk: string) => {
-      stderr += chunk;
+      stderr = appendBoundedOutput(stderr, chunk);
     });
 
     child.on("error", (err) => {
@@ -166,10 +207,13 @@ function spawnCapture(opts: {
       resolve({ code: code ?? -1, stdout, stderr });
     });
 
-    if (opts.stdinText !== undefined && child.stdin) {
-      child.stdin.write(opts.stdinText, "utf-8");
-      child.stdin.end();
-    } else if (child.stdin) {
+    if (child.stdin) {
+      child.stdin.on("error", () => {
+        // Ignore EPIPE when child exits before consuming stdin
+      });
+      if (opts.stdinText !== undefined) {
+        child.stdin.write(opts.stdinText, "utf-8");
+      }
       child.stdin.end();
     }
   });
@@ -209,11 +253,13 @@ export class AITriageClient {
       throw new Error("请先填写 Base URL、API Key 与模型名称");
     }
 
+    validateHttpUrl(cfg.baseUrl);
     const base = cfg.baseUrl.trim().replace(/\/+$/, "");
     const chatUrl = `${base}/chat/completions`;
     const responsesUrl = `${base}/responses`;
+    const timeoutMs = Math.max(3, cfg.timeoutSeconds) * 1000;
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), cfg.timeoutSeconds * 1000);
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     const messages: Array<{ role: string; content: string }> = [];
     if (opts.systemPrompt?.trim()) {
@@ -269,33 +315,38 @@ export class AITriageClient {
         resp.status === 422 ||
         resp.status === 501
       ) {
-        const r2 = await fetch(responsesUrl, {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${cfg.apiKey}`,
-            "Content-Type": "application/json",
-          },
-          body: JSON.stringify({
-            model: cfg.model,
-            ...(opts.systemPrompt?.trim() ? { instructions: opts.systemPrompt.trim() } : {}),
-            input: opts.userPrompt,
-            ...(effort ? { reasoning: { effort } } : {}),
-            ...(!thinkingActive && opts.maxTokens !== undefined
-              ? { max_output_tokens: opts.maxTokens }
-              : {}),
-          }),
-          signal: controller.signal,
-        });
-        if (r2.ok) {
-          const rawText2 = await r2.text();
-          const data2 = parseJsonSafe(rawText2, responsesUrl);
-          const text2 = extractResponsesApiText(data2);
-          if (text2) return text2;
+        const controller2 = new AbortController();
+        const timer2 = setTimeout(() => controller2.abort(), timeoutMs);
+        try {
+          const r2 = await fetch(responsesUrl, {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${cfg.apiKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              model: cfg.model,
+              ...(opts.systemPrompt?.trim() ? { instructions: opts.systemPrompt.trim() } : {}),
+              input: opts.userPrompt,
+              ...(effort ? { reasoning: { effort } } : {}),
+              ...(!thinkingActive && opts.maxTokens !== undefined
+                ? { max_output_tokens: opts.maxTokens }
+                : {}),
+            }),
+            signal: controller2.signal,
+          });
+          const rawText2 = await r2.text().catch(() => "");
+          if (r2.ok) {
+            const data2 = parseJsonSafe(rawText2, responsesUrl);
+            const text2 = extractResponsesApiText(data2);
+            if (text2) return text2;
+          }
+          throw new Error(
+            `HTTP ${resp.status} (chat) / HTTP ${r2.status} (responses): ${(rawText2 || firstErrText).slice(0, 200)}`,
+          );
+        } finally {
+          clearTimeout(timer2);
         }
-        const err2 = await r2.text().catch(() => "");
-        throw new Error(
-          `HTTP ${resp.status} (chat) / HTTP ${r2.status} (responses): ${(err2 || firstErrText).slice(0, 200)}`,
-        );
       }
 
       throw new Error(`HTTP ${resp.status}: ${firstErrText.slice(0, 200)}`);
@@ -308,11 +359,17 @@ export class AITriageClient {
     cfg: AIConfig,
     opts: { systemPrompt?: string; userPrompt: string },
   ): Promise<string> {
-    const bin = cfg.cliBin.trim() || "agy";
+    const bin = validateCliBinary(cfg.cliBin, "agy", ALLOWED_CLI_BIN_RE);
+    const model = validateModelName(cfg.model);
     const timeoutSec = Math.max(15, Math.round(cfg.timeoutSeconds));
-    const combinedPrompt = opts.systemPrompt?.trim()
+    const rawCombined = opts.systemPrompt?.trim()
       ? `${opts.systemPrompt.trim()}\n\n---\n${opts.userPrompt}`
       : opts.userPrompt;
+    // Guard against Windows CreateProcess 32KB command-line length limit
+    const combinedPrompt =
+      rawCombined.length > 22_000
+        ? `${rawCombined.slice(0, 14_000)}\n...(已截断过长上下文)...\n${rawCombined.slice(-7_000)}`
+        : rawCombined;
 
     const args = ["--disable-slash-commands"];
     if (cfg.reasoningEffort && cfg.reasoningEffort !== "default") {
@@ -321,8 +378,8 @@ export class AITriageClient {
       args.push("--effort", agyEffort);
     }
     args.push("--print-timeout", `${timeoutSec}s`);
-    if (cfg.model.trim()) {
-      args.push("--model", cfg.model.trim());
+    if (model) {
+      args.push("--model", model);
     }
     args.push("--print", combinedPrompt);
 
@@ -347,7 +404,8 @@ export class AITriageClient {
     cfg: AIConfig,
     opts: { systemPrompt?: string; userPrompt: string },
   ): Promise<string> {
-    const bin = cfg.cliBin.trim() || "codex";
+    const bin = validateCliBinary(cfg.cliBin, "codex", ALLOWED_CLI_BIN_RE);
+    const model = validateModelName(cfg.model);
     const timeoutSec = Math.max(15, Math.round(cfg.timeoutSeconds));
     const combinedPrompt = opts.systemPrompt?.trim()
       ? `${opts.systemPrompt.trim()}\n\n---\n${opts.userPrompt}`
@@ -365,8 +423,8 @@ export class AITriageClient {
       args.push("-c", `model_reasoning_effort=${cfg.reasoningEffort}`);
     }
     args.push("-o", outFile);
-    if (cfg.model.trim()) {
-      args.push("-m", cfg.model.trim());
+    if (model) {
+      args.push("-m", model);
     }
     args.push("-");
 
@@ -448,10 +506,29 @@ export class AITriageClient {
       };
     }
 
-    const rawBase = override?.baseUrl?.trim() || cfg.baseUrl;
-    const apiKey = override?.apiKey?.trim() || cfg.apiKey;
+    const overrideBase = override?.baseUrl?.trim() || "";
+    const rawBase = overrideBase || cfg.baseUrl;
+    const baseChangedOrigin =
+      Boolean(overrideBase) && Boolean(cfg.baseUrl) && !originsMatch(overrideBase, cfg.baseUrl);
+    const apiKey = override?.apiKey?.trim() || (baseChangedOrigin ? "" : cfg.apiKey);
     if (!rawBase || !apiKey) {
-      return { ok: false, models: [], error: "请先填写 Base URL 与 API Key" };
+      return {
+        ok: false,
+        models: [],
+        error: baseChangedOrigin
+          ? "更换了新的 Base URL 域名，为防密钥外泄请显式填写该接口对应的 API Key"
+          : "请先填写 Base URL 与 API Key",
+      };
+    }
+
+    try {
+      validateHttpUrl(rawBase);
+    } catch (err) {
+      return {
+        ok: false,
+        models: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
 
     const base = rawBase.trim().replace(/\/+$/, "");
@@ -564,11 +641,17 @@ export class AITriageClient {
     error?: string;
   }> {
     const baseCfg = this.getConfig();
+    const overrideBase = override?.baseUrl?.trim() || "";
+    const baseChangedOrigin =
+      Boolean(overrideBase) && Boolean(baseCfg.baseUrl) && !originsMatch(overrideBase, baseCfg.baseUrl);
+    const resolvedApiKey =
+      override?.apiKey?.trim() || (baseChangedOrigin ? "" : baseCfg.apiKey);
+
     const cfg: AIConfig = {
       ...baseCfg,
       ...(override?.provider ? { provider: override.provider } : {}),
-      ...(override?.baseUrl?.trim() ? { baseUrl: override.baseUrl.trim() } : {}),
-      ...(override?.apiKey?.trim() ? { apiKey: override.apiKey.trim() } : {}),
+      ...(overrideBase ? { baseUrl: overrideBase } : {}),
+      apiKey: resolvedApiKey,
       ...(override?.model !== undefined ? { model: override.model.trim() } : {}),
       ...(override?.reasoningEffort ? { reasoningEffort: override.reasoningEffort } : {}),
       ...(override?.cliBin !== undefined ? { cliBin: override.cliBin.trim() } : {}),
@@ -577,7 +660,12 @@ export class AITriageClient {
         : {}),
     };
     if (cfg.provider === "openai" && (!cfg.apiKey || !cfg.baseUrl || !cfg.model)) {
-      return { ok: false, error: "请先填写 Base URL、API Key 与模型名称" };
+      return {
+        ok: false,
+        error: baseChangedOrigin
+          ? "更换了新的 Base URL 域名，为防密钥外泄请显式填写该接口对应的 API Key"
+          : "请先填写 Base URL、API Key 与模型名称",
+      };
     }
 
     try {
@@ -613,7 +701,6 @@ export class AITriageClient {
     memoryContext?: string;
     enableEmojiReactions?: boolean;
   }): Promise<CopilotDraftResult> {
-    const cfg = this.getConfig();
     const allowReactions = input.enableEmojiReactions !== false;
     const heuristicReaction = allowReactions ? inferHeuristicReaction(input.messageText) : "";
     const preview = input.messageText.replace(/\s+/g, " ").trim();
@@ -789,8 +876,9 @@ export class AITriageClient {
         });
       }
       return results;
-    } catch {
-      return [];
+    } catch (err) {
+      // Throw so MemoryCore can distinguish AI failure (triggering heuristic fallback) from empty extraction []
+      throw err instanceof Error ? err : new Error(String(err));
     }
   }
 }

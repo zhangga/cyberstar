@@ -98,6 +98,25 @@ export function normalizeMatchText(s: string): string {
     .toLowerCase();
 }
 
+export function isExactChatHeaderMatch(header: string, targetName: string): boolean {
+  const normTarget = normalizeMatchText(targetName);
+  if (!normTarget) return false;
+  const lines = header
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  for (const line of lines) {
+    const normLine = normalizeMatchText(line);
+    if (normLine === normTarget) return true;
+    // Allow Feishu group header member-count suffix like "研发发布群 (18)" or "研发发布群（18）" or "研发发布群 18"
+    const withoutCount = normalizeMatchText(
+      line.replace(/\s*(?:[（(]\s*\d+\s*[）)]|\b\d{1,5})\s*$/, ""),
+    );
+    if (withoutCount && withoutCount === normTarget) return true;
+  }
+  return false;
+}
+
 export function selectBestChatMatch(
   candidates: Array<{ index: number; text: string }>,
   targetName: string,
@@ -254,14 +273,23 @@ export class FeishuWebSender {
     this.lastError = null;
 
     if (cdpUrl) {
-      const browser = await chromium.connectOverCDP(cdpUrl);
+      let browser: Browser;
+      try {
+        browser = await chromium.connectOverCDP(cdpUrl, { timeout: 15_000 });
+      } catch (err) {
+        this.state = "error";
+        this.lastError = `连接 CDP 浏览器失败（${cdpUrl}）：${err instanceof Error ? err.message : String(err)}`;
+        throw new Error(this.lastError);
+      }
       this.cdpBrowser = browser;
       this.isHeadless = false;
       const existingContexts = browser.contexts();
       this.context = existingContexts[0] ?? (await browser.newContext({ viewport: null }));
       this.browserLabel = `CDP (${cdpUrl})`;
       browser.on("disconnected", () => {
-        this.resetHandles();
+        if (this.cdpBrowser === browser) {
+          this.resetHandles();
+        }
       });
     } else {
       fs.mkdirSync(this.profileDir, { recursive: true });
@@ -301,7 +329,9 @@ export class FeishuWebSender {
 
       this.context = launched;
       launched.on("close", () => {
-        this.resetHandles();
+        if (this.context === launched) {
+          this.resetHandles();
+        }
       });
     }
 
@@ -327,6 +357,7 @@ export class FeishuWebSender {
     this.loggedIn = false;
     this.isHeadless = false;
     this.currentUrl = "";
+    this.resolvedOrigin = "";
     this.state = "closed";
   }
 
@@ -729,9 +760,11 @@ export class FeishuWebSender {
       )
       .first();
 
-    if (await searchEditor.isVisible().catch(() => false)) {
-      await searchEditor.click();
+    if (!(await searchEditor.isVisible().catch(() => false))) {
+      await page.keyboard.press("Escape").catch(() => {});
+      return false;
     }
+    await searchEditor.click();
 
     await page.keyboard.press(process.platform === "darwin" ? "Meta+a" : "Control+a");
     await page.keyboard.press("Backspace");
@@ -801,14 +834,31 @@ export class FeishuWebSender {
     return false;
   }
 
-  private async tryOpenByChatIdUrl(page: Page, chatId: string): Promise<boolean> {
+  private async tryOpenByChatIdUrl(
+    page: Page,
+    chatId: string,
+    expectedTargetName?: string,
+  ): Promise<boolean> {
     if (!chatId.startsWith("oc_")) return false;
-    const origin = this.resolvedOrigin || (this.getDomain() === "lark" ? "https://www.larksuite.com" : "https://www.feishu.cn");
+    const origin =
+      this.resolvedOrigin ||
+      (this.getDomain() === "lark" ? "https://www.larksuite.com" : "https://www.feishu.cn");
     const directUrl = `${origin}/next/messenger/?openChatId=${encodeURIComponent(chatId)}`;
-    await page.goto(directUrl, { waitUntil: "domcontentloaded", timeout: 25_000 }).catch(() => {});
+    try {
+      await page.goto(directUrl, { waitUntil: "domcontentloaded", timeout: 25_000 });
+    } catch {
+      return false;
+    }
     await page.waitForTimeout(1500);
     const composer = await this.findComposer(page);
-    return Boolean(composer);
+    if (!composer) return false;
+    if (expectedTargetName?.trim()) {
+      const header = await this.readActiveChatHeader(page);
+      if (header && !isExactChatHeaderMatch(header, expectedTargetName)) {
+        return false;
+      }
+    }
+    return true;
   }
 
   /**
@@ -851,9 +901,9 @@ export class FeishuWebSender {
         const targetName = (req.chatType === "p2p" ? req.senderName || req.chatName : req.chatName).trim();
         let strategy = "";
 
-        // Check if the target chat is already active
+        // Check if the target chat is already active (strict exact match, never substring .includes())
         const initialHeader = await this.readActiveChatHeader(page);
-        if (targetName && normalizeMatchText(initialHeader).includes(normalizeMatchText(targetName))) {
+        if (targetName && isExactChatHeaderMatch(initialHeader, targetName)) {
           strategy = "active_chat";
         }
 
@@ -875,7 +925,7 @@ export class FeishuWebSender {
 
         // Strategy 3: Direct openChatId URL navigation on tenant web messenger
         if (!strategy && req.chatId?.startsWith("oc_")) {
-          const opened = await this.tryOpenByChatIdUrl(page, req.chatId);
+          const opened = await this.tryOpenByChatIdUrl(page, req.chatId, targetName);
           if (opened) strategy = "direct_chat_url";
         }
 
@@ -890,7 +940,13 @@ export class FeishuWebSender {
           throw new Error("已切换会话，但未找到飞书网页版消息输入框，请检查会话是否可发言或先刷新网页版");
         }
 
-        const resolvedChatTitle = (await this.readActiveChatHeader(page)) || targetName;
+        const activeHeader = await this.readActiveChatHeader(page);
+        if (targetName && activeHeader && !isExactChatHeaderMatch(activeHeader, targetName)) {
+          throw new Error(
+            `会话校验未通过：目标为「${targetName}」，但当前激活窗口为「${activeHeader}」，为防止发错人已中止发送`,
+          );
+        }
+        const resolvedChatTitle = activeHeader || targetName;
 
         // Focus composer, clear any leftover unsubmitted draft in CyberStar's isolated profile, and insert text safely
         await composer.click();
@@ -931,8 +987,16 @@ export class FeishuWebSender {
             .first();
           if (await sendBtn.isVisible().catch(() => false)) {
             await sendBtn.click();
-            await page.waitForTimeout(450);
+            await page.waitForTimeout(550);
           }
+        }
+
+        // Final delivery check: ensure composer was actually cleared after submit
+        const afterSubmit = ((await composer.innerText().catch(() => "")) || "").trim();
+        if (afterSubmit && normalizeMatchText(afterSubmit) === normalizeMatchText(cleanText)) {
+          throw new Error(
+            "消息已填入飞书网页版输入框但未被发出（请检查发送快捷键是否设为 Ctrl+Enter，或重新登录飞书网页版）",
+          );
         }
 
         this.lastSentAt = new Date().toISOString();
@@ -948,7 +1012,12 @@ export class FeishuWebSender {
         };
       } catch (err) {
         this.lastError = err instanceof Error ? err.message : String(err);
-        this.state = this.loggedIn ? "ready" : prevState === "closed" ? "closed" : "error";
+        const curState = this.state as FeishuWebSenderStatus["state"];
+        if (!this.loggedIn && curState === "login_required") {
+          // Keep login_required state intact
+        } else {
+          this.state = this.loggedIn ? "ready" : prevState === "closed" ? "closed" : "error";
+        }
         throw err;
       }
     });

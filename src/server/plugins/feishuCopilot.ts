@@ -106,11 +106,20 @@ export class FeishuCopilotPlugin extends BasePlugin {
   private wsState = "idle";
   private wsError: string | null = null;
   private cachedBotOpenId = "";
-  private scanInFlight: Promise<CopilotScanResult> | null = null;
+  private cachedBotFingerprint = "";
+  private scanInFlight: { dryRun: boolean; promise: Promise<CopilotScanResult> } | null = null;
+  private digestFlushInFlight: Promise<{
+    ok: boolean;
+    count: number;
+    cardMessageId: string;
+    message: string;
+  }> | null = null;
+  private readonly inFlightDraftOps = new Set<number>();
   private lastScanAt: string | null = null;
   private lastScanSummary = "尚未执行扫描";
   private lastDigestAt: string | null = null;
   private lastDigestMs = 0;
+  private lastPruneMs = 0;
 
   constructor(
     configManager: ConfigManager,
@@ -237,21 +246,27 @@ export class FeishuCopilotPlugin extends BasePlugin {
       domain: feishuCfg.domain === "lark" ? lark.Domain.Lark : lark.Domain.Feishu,
       loggerLevel: lark.LoggerLevel.warn,
       autoReconnect: true,
+      handshakeTimeoutMs: 15_000,
+      wsConfig: { pingTimeout: 15 },
       onReady: () => {
+        if (this.wsClient !== client) return;
         this.wsState = "connected";
         this.wsError = null;
         this.bus.emit({ type: "copilot", data: { event: "ws_state", wsState: "connected" } });
       },
       onReconnecting: () => {
+        if (this.wsClient !== client) return;
         this.wsState = "reconnecting";
         this.bus.emit({ type: "copilot", data: { event: "ws_state", wsState: "reconnecting" } });
       },
       onReconnected: () => {
+        if (this.wsClient !== client) return;
         this.wsState = "connected";
         this.wsError = null;
         this.bus.emit({ type: "copilot", data: { event: "ws_state", wsState: "connected" } });
       },
       onError: (err: Error) => {
+        if (this.wsClient !== client) return;
         this.wsState = "failed";
         this.wsError = err?.message || "WSClient 长连接失败";
         this.bus.emit({
@@ -263,6 +278,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     this.wsClient = client;
     void client.start({ eventDispatcher: dispatcher }).catch((err: unknown) => {
+      if (this.wsClient !== client) return;
       this.wsState = "failed";
       this.wsError = err instanceof Error ? err.message : String(err);
     });
@@ -286,10 +302,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
     await super.stop();
   }
 
-  shutdown(): void {
+  async shutdown(): Promise<void> {
     this.stopWsClient();
     this.feishuUser.dispose();
-    void this.webSender.close();
+    await this.webSender.close().catch(() => {});
   }
 
   // ---- Real-time WSClient handler for im.message.receive_v1 (/ai commands) ----
@@ -380,13 +396,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const actionValue = parseJsonObjectMaybe(action.value);
     const formValue = parseJsonObjectMaybe(action.form_value);
 
-    // Owner guard: only allow the authorized owner to act on draft cards
+    // Fail-closed owner guard: require a known owner open_id AND matching operator open_id
     const authStatus = this.feishuUser.getSafeStatus();
     const feishuCfg = this.configManager.config.feishu;
     const expectedOpenId =
       authStatus.openId ||
       (feishuCfg.receiveIdType === "open_id" ? feishuCfg.receiveId.trim() : "");
-    if (expectedOpenId && operatorOpenId && operatorOpenId !== expectedOpenId) {
+    if (!expectedOpenId || !operatorOpenId || operatorOpenId !== expectedOpenId) {
       return {
         toast: { type: "warning", content: "仅限本人账号操作该副驾草稿卡片" },
       };
@@ -419,6 +435,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
       if (!cmd) {
         return { toast: { type: "error", content: "未找到对应的 /ai 任务记录" } };
+      }
+      if (cardMessageId && cmd.cardMessageId && cardMessageId !== cmd.cardMessageId) {
+        return { toast: { type: "warning", content: "卡片与目标 /ai 任务不匹配，已拒绝操作" } };
       }
 
       if (actionKind === "ai_cmd_cancel") {
@@ -557,12 +576,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
       this.bus.emit({ type: "copilot", data: { event: "digest_dismissed", draftIds: rawIds } });
       const { host, port } = this.configManager.config.server;
+      const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
       return {
         toast: { type: "info", content: `已忽略汇总中的 ${updatedList.length} 条低优消息` },
         card: {
           type: "raw",
           data: FeishuClient.buildCopilotDigestCard(updatedList, {
-            consoleUrl: `http://${host}:${port}`,
+            consoleUrl: `http://${safeHost}:${port}`,
             dismissed: true,
           }),
         },
@@ -583,6 +603,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       return {
         toast: { type: "error", content: "未找到对应的副驾草稿记录" },
+      };
+    }
+    if (cardMessageId && draft.cardMessageId && cardMessageId !== draft.cardMessageId) {
+      return {
+        toast: { type: "warning", content: "卡片与目标副驾草稿不匹配，已拒绝操作" },
       };
     }
 
@@ -678,6 +703,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
       const isSim = draft.feishuMessageId.startsWith("sim_");
       if (!isSim && this.resolveDeliveryChannel() === "web_browser") {
+        if (this.inFlightDraftOps.has(draft.id) || draft.status === "sending") {
+          return {
+            toast: { type: "info", content: "该草稿正在发送中，请勿重复点击" },
+          };
+        }
         const sendingDraft = this.storage.updateCopilotDraft(draft.id, {
           editedReply: finalReply,
           status: "sending",
@@ -730,6 +760,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
   // ---- Draft lifecycle actions (usable from both Card callbacks & Web Console) ----
 
+  private deterministicUuid(seed: string): string {
+    const h = crypto.createHash("sha256").update(seed).digest("hex");
+    return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
+  }
+
   async approveAndSendDraft(
     draftId: number,
     customReplyText?: string,
@@ -742,12 +777,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (draft.status === "sent") {
       return draft;
     }
+    if (this.inFlightDraftOps.has(draftId)) {
+      throw new Error(`草稿 #${draftId} 正在发送中，请勿重复操作`);
+    }
 
     const replyText = (customReplyText ?? draft.editedReply ?? draft.suggestedReply).trim();
     if (!replyText) {
       throw new Error("回复内容不能为空");
     }
 
+    this.inFlightDraftOps.add(draftId);
     const isSimulated = draft.feishuMessageId.startsWith("sim_");
     let replyMessageId = "";
 
@@ -766,7 +805,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         });
         replyMessageId = `${webRes.filledOnly ? "web_fill" : "web"}_${webRes.strategy}_${Date.now()}`;
       } else {
-        const uuid = crypto.randomUUID();
+        const uuid = this.deterministicUuid(`draft_reply:${draft.id}:${replyText}`);
         try {
           replyMessageId = await this.feishuUser.replyMessageAsUser(
             draft.feishuMessageId,
@@ -779,7 +818,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             replyMessageId = await this.feishuUser.sendChatMessageAsUser(
               draft.chatId,
               replyText,
-              crypto.randomUUID(),
+              this.deterministicUuid(`draft_chat:${draft.id}:${replyText}`),
             );
           } else {
             throw err;
@@ -829,6 +868,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: failed } });
       throw err;
+    } finally {
+      this.inFlightDraftOps.delete(draftId);
     }
   }
 
@@ -841,44 +882,55 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
+    if (draft.status === "sent" && draft.reactionSent) {
+      return draft;
+    }
+    if (this.inFlightDraftOps.has(draftId)) {
+      throw new Error(`草稿 #${draftId} 正在处理中，请勿重复点击`);
+    }
     const normalized = normalizeFeishuEmojiType(emojiType) || emojiType.trim();
     if (!normalized) {
       throw new Error("请选择有效的表情类型");
     }
 
-    const isSimulated = draft.feishuMessageId.startsWith("sim_");
-    let replyMessageId = "";
+    this.inFlightDraftOps.add(draftId);
+    try {
+      const isSimulated = draft.feishuMessageId.startsWith("sim_");
+      let replyMessageId = "";
 
-    if (isSimulated) {
-      replyMessageId = `sim_reaction_${normalized}_${crypto.randomBytes(4).toString("hex")}`;
-    } else {
-      const res = await this.feishuUser.addMessageReactionAsUser(
-        draft.feishuMessageId,
-        normalized,
-      );
-      replyMessageId = `reaction_${res.emojiType}_${res.reactionId || Date.now()}`;
-    }
-
-    const updated = this.storage.updateCopilotDraft(draft.id, {
-      reactionSent: normalized,
-      replyMessageId,
-      status: "sent",
-      errorMessage: "",
-    })!;
-
-    if (!opts.skipPatchCard && updated.cardMessageId && this.feishu.isConfigured()) {
-      try {
-        await this.feishu.patchCard(
-          updated.cardMessageId,
-          FeishuClient.buildCopilotDraftCard(updated, this.configManager.config.feishu.domain),
+      if (isSimulated) {
+        replyMessageId = `sim_reaction_${normalized}_${crypto.randomBytes(4).toString("hex")}`;
+      } else {
+        const res = await this.feishuUser.addMessageReactionAsUser(
+          draft.feishuMessageId,
+          normalized,
         );
-      } catch {
-        // Non-fatal: reaction already added cleanly
+        replyMessageId = `reaction_${res.emojiType}_${res.reactionId || Date.now()}`;
       }
-    }
 
-    this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
-    return updated;
+      const updated = this.storage.updateCopilotDraft(draft.id, {
+        reactionSent: normalized,
+        replyMessageId,
+        status: "sent",
+        errorMessage: "",
+      })!;
+
+      if (!opts.skipPatchCard && updated.cardMessageId && this.feishu.isConfigured()) {
+        try {
+          await this.feishu.patchCard(
+            updated.cardMessageId,
+            FeishuClient.buildCopilotDraftCard(updated, this.configManager.config.feishu.domain),
+          );
+        } catch {
+          // Non-fatal: reaction already added cleanly
+        }
+      }
+
+      this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
+      return updated;
+    } finally {
+      this.inFlightDraftOps.delete(draftId);
+    }
   }
 
   async dismissDraft(
@@ -1026,6 +1078,21 @@ export class FeishuCopilotPlugin extends BasePlugin {
     cardMessageId: string;
     message: string;
   }> {
+    if (this.digestFlushInFlight) {
+      return this.digestFlushInFlight;
+    }
+    this.digestFlushInFlight = this.doFlushLowUrgencyDigest(opts).finally(() => {
+      this.digestFlushInFlight = null;
+    });
+    return this.digestFlushInFlight;
+  }
+
+  private async doFlushLowUrgencyDigest(opts: { dryRun?: boolean } = {}): Promise<{
+    ok: boolean;
+    count: number;
+    cardMessageId: string;
+    message: string;
+  }> {
     const queued = this.storage.listQueuedDigestDrafts(30);
     if (queued.length === 0) {
       return {
@@ -1038,12 +1105,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     let cardMessageId = "";
     const { host, port } = this.configManager.config.server;
+    const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
     if (!opts.dryRun && this.feishu.canSend()) {
       if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
         this.ensureWsConnected();
       }
       const card = FeishuClient.buildCopilotDigestCard(queued, {
-        consoleUrl: `http://${host}:${port}`,
+        consoleUrl: `http://${safeHost}:${port}`,
       });
       cardMessageId = await this.feishu.sendCard(card);
     }
@@ -1093,7 +1161,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
   // ---- Unread message scanner (User identity: covers all P2P & groups without bot membership) ----
 
   private async resolveBotOpenId(): Promise<string> {
-    if (this.cachedBotOpenId) return this.cachedBotOpenId;
+    const feishuCfg = this.configManager.config.feishu;
+    const fp = `${feishuCfg.domain}:${feishuCfg.appId}`;
+    if (this.cachedBotOpenId && this.cachedBotFingerprint === fp) {
+      return this.cachedBotOpenId;
+    }
+    this.cachedBotOpenId = "";
+    this.cachedBotFingerprint = fp;
     if (!this.feishu.isConfigured()) return "";
     const info = await this.feishu.verifyBot();
     if (info.ok && info.botOpenId) {
@@ -1102,17 +1176,25 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return this.cachedBotOpenId;
   }
 
-  async scanUnreadMessages(opts: { dryRun?: boolean } = {}): Promise<CopilotScanResult> {
+  async scanUnreadMessages(opts: { dryRun?: boolean; signal?: AbortSignal } = {}): Promise<CopilotScanResult> {
+    const wantDryRun = Boolean(opts.dryRun);
     if (this.scanInFlight) {
-      return this.scanInFlight;
+      if (this.scanInFlight.dryRun === wantDryRun) {
+        return this.scanInFlight.promise;
+      }
+      // Wait for prior scan with different mode to settle before running requested mode
+      await this.scanInFlight.promise.catch(() => {});
     }
-    this.scanInFlight = this.doScanUnreadMessages(opts).finally(() => {
-      this.scanInFlight = null;
+    const promise = this.doScanUnreadMessages(opts).finally(() => {
+      if (this.scanInFlight?.promise === promise) {
+        this.scanInFlight = null;
+      }
     });
-    return this.scanInFlight;
+    this.scanInFlight = { dryRun: wantDryRun, promise };
+    return promise;
   }
 
-  private async doScanUnreadMessages(opts: { dryRun?: boolean }): Promise<CopilotScanResult> {
+  private async doScanUnreadMessages(opts: { dryRun?: boolean; signal?: AbortSignal }): Promise<CopilotScanResult> {
     const auth = this.feishuUser.getSafeStatus();
     if (!auth.authorized) {
       this.lastScanSummary = "等待飞书用户态 OAuth 授权";
@@ -2018,7 +2100,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
         this.touchHeartbeat();
       } else {
         try {
-          const res = await this.scanUnreadMessages();
+          // Periodically prune expired drafts & old events even when daemon runs for weeks
+          if (Date.now() - this.lastPruneMs >= 60 * 60_000) {
+            this.pruneExpiredDrafts();
+            this.lastPruneMs = Date.now();
+          }
+
+          const res = await this.scanUnreadMessages({ signal });
           this.lastError = null;
 
           // Flush queued low-urgency digest automatically when interval elapses

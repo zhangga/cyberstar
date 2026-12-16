@@ -107,7 +107,19 @@ export function heuristicExtractCommitment(input: {
   };
 }
 
+const MAX_MEMORY_PROMPT_CHARS = 2_800;
+
+function isReactionOnlyDraft(draft: CopilotDraftRecord): boolean {
+  return (
+    Boolean(draft.reactionSent?.trim()) ||
+    draft.replyMessageId.startsWith("reaction_") ||
+    draft.replyMessageId.startsWith("sim_reaction_")
+  );
+}
+
 export class MemoryCore {
+  private readonly extractingKeys = new Set<string>();
+
   constructor(
     private readonly configManager: ConfigManager,
     private readonly storage: Storage,
@@ -192,10 +204,10 @@ export class MemoryCore {
 
     if (profile && (profile.relationship || profile.tonePreference || profile.notes)) {
       const parts: string[] = [];
-      if (profile.relationship) parts.push(`关系/角色：${profile.relationship}`);
-      if (profile.tonePreference) parts.push(`偏好语气：${profile.tonePreference}`);
-      if (profile.notes) parts.push(`备注：${profile.notes}`);
-      sections.push(`【联系人画像（${profile.contactName}）】\n${parts.join("；")}`);
+      if (profile.relationship) parts.push(`关系/角色：${profile.relationship.slice(0, 120)}`);
+      if (profile.tonePreference) parts.push(`偏好语气：${profile.tonePreference.slice(0, 160)}`);
+      if (profile.notes) parts.push(`备注：${profile.notes.slice(0, 240)}`);
+      sections.push(`【联系人画像（${profile.contactName.slice(0, 60)}）】\n${parts.join("；")}`);
     }
 
     if (samples.length > 0) {
@@ -218,9 +230,15 @@ export class MemoryCore {
       };
       const lines = memories.map((m) => {
         const statusTag = m.category === "commitment" && m.status === "open" ? "未闭环" : "";
-        const due = m.dueText ? `（截止：${m.dueText}）` : "";
+        const due = m.dueText ? `（截止：${m.dueText.slice(0, 32)}）` : "";
         const tag = statusTag ? `${catLabel[m.category]}·${statusTag}` : catLabel[m.category];
-        return `- [${tag}] ${m.title}${due}`;
+        const titleClean = m.title.trim().slice(0, 80);
+        const contentClean = m.content.replace(/\s+/g, " ").trim();
+        const detail =
+          contentClean && contentClean !== titleClean
+            ? ` — ${contentClean.slice(0, 100)}`
+            : "";
+        return `- [${tag}] ${titleClean}${due}${detail}`;
       });
       sections.push(`【召回的相关个人记忆】\n${lines.join("\n")}`);
     }
@@ -229,7 +247,7 @@ export class MemoryCore {
     if (matchedProjects.length > 0) {
       const projLines = matchedProjects.map((hit) => {
         const branch = hit.project.gitBranch ? `（分支 ${hit.project.gitBranch}）` : "";
-        const desc = hit.project.description ? `：${hit.project.description}` : "";
+        const desc = hit.project.description ? `：${hit.project.description.slice(0, 120)}` : "";
         const filesStr =
           hit.matchedFiles.length > 0
             ? `\n  疑似相关文件：${hit.matchedFiles
@@ -254,8 +272,14 @@ export class MemoryCore {
           : `📁 关联工程：${primary.project.name}`;
     }
 
+    const rawPromptBlock = sections.join("\n\n");
+    const promptBlock =
+      rawPromptBlock.length > MAX_MEMORY_PROMPT_CHARS
+        ? `${rawPromptBlock.slice(0, MAX_MEMORY_PROMPT_CHARS)}…`
+        : rawPromptBlock;
+
     return {
-      promptBlock: sections.join("\n\n"),
+      promptBlock,
       usedSamples: samples.length,
       usedMemories: memories.length,
       contactProfile: profile,
@@ -274,6 +298,10 @@ export class MemoryCore {
     const cfg = this.configManager.config.memory;
     if (!cfg.enabled) return { learnedSample: false, extractedMemories: [] };
     if (!opts.allowSimulated && draft.feishuMessageId.startsWith("sim_")) {
+      return { learnedSample: false, extractedMemories: [] };
+    }
+    // Never learn unsent AI suggestions from emoji-reaction-only replies as real voice samples
+    if (isReactionOnlyDraft(draft)) {
       return { learnedSample: false, extractedMemories: [] };
     }
 
@@ -345,72 +373,90 @@ export class MemoryCore {
     finalReply?: string,
   ): Promise<MemoryRecord[]> {
     const baseRef = `${direction}:${draft.id}`;
-    if (this.storage.hasMemoryBySourceRef(`${baseRef}:0`)) {
+    if (
+      this.extractingKeys.has(baseRef) ||
+      this.storage.hasMemoryBySourceRefPrefix(`${baseRef}:`)
+    ) {
+      return [];
+    }
+    // Avoid duplicating commitments already extracted for the same draft on incoming scan
+    if (direction === "sent" && this.storage.hasMemoryBySourceRefPrefix(`incoming:${draft.id}:`)) {
       return [];
     }
 
-    const contactName =
-      draft.senderName || draft.chatName || (draft.chatType === "group" ? "群成员" : "联系人");
+    this.extractingKeys.add(baseRef);
+    try {
+      const contactName =
+        draft.senderName || draft.chatName || (draft.chatType === "group" ? "群成员" : "联系人");
 
-    let items: Array<{
-      category: MemoryCategory;
-      title: string;
-      content: string;
-      dueText: string;
-      importance: Urgency;
-      tags: string[];
-    }> = [];
+      let items: Array<{
+        category: MemoryCategory;
+        title: string;
+        content: string;
+        dueText: string;
+        importance: Urgency;
+        tags: string[];
+      }> = [];
 
-    if (this.ai.isReady()) {
-      const extracted = await this.ai.extractMemoriesFromConversation({
-        chatName: draft.chatName,
-        chatType: draft.chatType,
-        contactName,
-        incomingText: draft.originalText,
-        userReply: finalReply,
-      });
-      items = extracted;
-    } else {
-      const h = heuristicExtractCommitment({
-        direction,
-        contactName,
-        originalText: draft.originalText,
-        replyText: finalReply,
-      });
-      if (h) {
-        items = [{ category: "commitment", ...h }];
+      const runHeuristic = () => {
+        const h = heuristicExtractCommitment({
+          direction,
+          contactName,
+          originalText: draft.originalText,
+          replyText: finalReply,
+        });
+        return h ? [{ category: "commitment" as MemoryCategory, ...h }] : [];
+      };
+
+      if (this.ai.isReady()) {
+        try {
+          items = await this.ai.extractMemoriesFromConversation({
+            chatName: draft.chatName,
+            chatType: draft.chatType,
+            contactName,
+            incomingText: draft.originalText,
+            userReply: finalReply,
+          });
+        } catch {
+          // Fall back to deterministic heuristic extraction when AI call fails
+          items = runHeuristic();
+        }
+      } else {
+        items = runHeuristic();
       }
-    }
 
-    const saved: MemoryRecord[] = [];
-    items.slice(0, 3).forEach((item, idx) => {
-      const sourceRef = `${baseRef}:${idx}`;
-      if (this.storage.hasMemoryBySourceRef(sourceRef)) return;
-      if (!item.title.trim()) return;
-      const rec = this.storage.insertMemory({
-        category: item.category,
-        title: item.title,
-        content: item.content,
-        contactName,
-        chatId: draft.chatId,
-        chatName: draft.chatName,
-        sourceType: direction === "sent" ? "copilot_sent" : "copilot_incoming",
-        sourceRef,
-        dueText: item.dueText,
-        status: "open",
-        importance: item.importance,
-        tags: item.tags,
+      const saved: MemoryRecord[] = [];
+      items.slice(0, 3).forEach((item, idx) => {
+        const sourceRef = `${baseRef}:${idx}`;
+        if (this.storage.hasMemoryBySourceRef(sourceRef)) return;
+        if (!item.title.trim()) return;
+        const rec = this.storage.insertMemory({
+          category: item.category,
+          title: item.title,
+          content: item.content,
+          contactName,
+          chatId: draft.chatId,
+          chatName: draft.chatName,
+          sourceType: direction === "sent" ? "copilot_sent" : "copilot_incoming",
+          sourceRef,
+          dueText: item.dueText,
+          status: "open",
+          importance: item.importance,
+          tags: item.tags,
+        });
+        saved.push(rec);
       });
-      saved.push(rec);
-    });
 
-    if (saved.length > 0) {
-      this.bus.emit({
-        type: "memory",
-        data: { event: "memory_extracted", count: saved.length, draftId: draft.id },
-      });
+      if (saved.length > 0) {
+        this.bus.emit({
+          type: "memory",
+          data: { event: "memory_extracted", count: saved.length, draftId: draft.id },
+        });
+      }
+      return saved;
+    } finally {
+      this.extractingKeys.delete(baseRef);
     }
-    return saved;
   }
 
   /**
@@ -423,6 +469,7 @@ export class MemoryCore {
 
     for (const d of sentDrafts) {
       if (d.feishuMessageId.startsWith("sim_")) continue;
+      if (isReactionOnlyDraft(d)) continue;
       if (this.storage.hasReplySampleByDraftId(d.id)) continue;
       const finalReply = (d.editedReply || d.suggestedReply).trim();
       if (!finalReply) continue;
@@ -469,12 +516,12 @@ export class MemoryCore {
   buildDailyRecap(now = new Date()): MemoryRecapPayload {
     const activity = this.storage.getTodayCopilotActivity();
     const stats = this.storage.getMemoryStats();
-    const openCommitments = this.storage
-      .listMemories({ category: "commitment", status: "open", limit: 12 })
-      .sort((a, b) => {
-        const rank = (u: Urgency) => (u === "high" ? 0 : u === "normal" ? 1 : 2);
-        return rank(a.importance) - rank(b.importance) || b.id - a.id;
-      });
+    const openCommitments = this.storage.listMemories({
+      category: "commitment",
+      status: "open",
+      limit: 12,
+      orderByImportance: true,
+    });
     const recentContacts = this.storage.listContactProfiles({ limit: 6 });
 
     return {
@@ -497,8 +544,9 @@ export class MemoryCore {
   }> {
     const recap = this.buildDailyRecap();
     const { host, port } = this.configManager.config.server;
+    const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
     const card = FeishuClient.buildMemoryRecapCard(recap, {
-      consoleUrl: `http://${host}:${port}`,
+      consoleUrl: `http://${safeHost}:${port}`,
     });
 
     let cardMessageId = "";
@@ -532,7 +580,7 @@ export class MemoryCore {
     const lastSent = this.storage.getKv<string>(LAST_RECAP_DATE_KV, null);
     if (lastSent === today) return false;
 
-    const targetHHMM = /^\d{2}:\d{2}$/.test(cfg.dailyRecapTime.trim())
+    const targetHHMM = /^([01]\d|2[0-3]):[0-5]\d$/.test(cfg.dailyRecapTime.trim())
       ? cfg.dailyRecapTime.trim()
       : "18:30";
     if (localTimeHHMM(now) < targetHHMM) return false;

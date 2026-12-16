@@ -6,6 +6,7 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { OverviewResponse } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
+import { escapeHtml } from "../core/security.js";
 import {
   getDaemonServiceStatus,
   installAutostart,
@@ -39,8 +40,81 @@ function resolveWebDistDir(): string {
   return candidates[1];
 }
 
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
+
+function extractHostname(hostHeader: string): string {
+  const raw = hostHeader.trim().toLowerCase();
+  if (!raw) return "";
+  if (raw.startsWith("[")) {
+    const end = raw.indexOf("]");
+    return end > 0 ? raw.slice(0, end + 1) : raw;
+  }
+  return raw.split(":")[0] ?? "";
+}
+
 export function createApp(rt: CyberStarRuntime): Hono {
   const app = new Hono();
+
+  // Global error handler returning consistent JSON on /api/*
+  app.onError((err, c) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (c.req.path.startsWith("/api/")) {
+      return c.json({ ok: false, error: msg || "服务器内部错误" }, 500);
+    }
+    return c.text(`Internal Server Error: ${msg}`, 500);
+  });
+
+  // Security headers + DNS rebinding / cross-site CSRF protection for local control plane
+  app.use("*", async (c, next) => {
+    c.header("X-Content-Type-Options", "nosniff");
+    c.header("X-Frame-Options", "DENY");
+    c.header("Referrer-Policy", "no-referrer");
+
+    if (c.req.path.startsWith("/api/")) {
+      const configuredHost = rt.configManager.config.server.host.trim().toLowerCase();
+      const hostHeader = c.req.header("host");
+      if (hostHeader) {
+        const reqHost = extractHostname(hostHeader);
+        const hostAllowed =
+          LOOPBACK_HOSTS.has(reqHost) ||
+          (configuredHost !== "" &&
+            configuredHost !== "0.0.0.0" &&
+            configuredHost !== "::" &&
+            reqHost === configuredHost) ||
+          configuredHost === "0.0.0.0" ||
+          configuredHost === "::";
+        if (!hostAllowed) {
+          return c.json({ ok: false, error: `已拒绝非法 Host 请求头：${reqHost}` }, 403);
+        }
+      }
+
+      const method = c.req.method.toUpperCase();
+      if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        const origin = c.req.header("origin");
+        if (origin) {
+          let originAllowed = false;
+          try {
+            const originUrl = new URL(origin);
+            const originHost = originUrl.hostname.toLowerCase();
+            const reqHost = hostHeader ? extractHostname(hostHeader).replace(/^\[|\]$/g, "") : "";
+            originAllowed =
+              LOOPBACK_HOSTS.has(originHost) ||
+              (Boolean(reqHost) && originHost === reqHost) ||
+              (configuredHost !== "" &&
+                configuredHost !== "0.0.0.0" &&
+                originHost === configuredHost);
+          } catch {
+            originAllowed = false;
+          }
+          if (!originAllowed) {
+            return c.json({ ok: false, error: `已拦截跨站请求 Origin：${origin}` }, 403);
+          }
+        }
+      }
+    }
+
+    await next();
+  });
 
   app.get("/api/overview", (c) => {
     const cfg = rt.configManager.config;
@@ -137,26 +211,64 @@ export function createApp(rt: CyberStarRuntime): Hono {
 
   app.get("/api/events/stream", (c) => {
     return streamSSE(c, async (stream) => {
-      await stream.writeSSE({ event: "connected", data: "{}" });
+      let cleaned = false;
+      let keepalive: ReturnType<typeof setInterval> | null = null;
+      let unsubscribe: (() => void) | null = null;
+      let finishResolve: (() => void) | null = null;
 
-      const unsubscribe = rt.bus.subscribe((msg) => {
-        void stream.writeSSE({
+      const cleanup = () => {
+        if (cleaned) return;
+        cleaned = true;
+        if (keepalive) {
+          clearInterval(keepalive);
+          keepalive = null;
+        }
+        if (unsubscribe) {
+          unsubscribe();
+          unsubscribe = null;
+        }
+        finishResolve?.();
+      };
+
+      const done = new Promise<void>((resolve) => {
+        finishResolve = resolve;
+      });
+      stream.onAbort(cleanup);
+
+      const safeWrite = async (payload: { event: string; data: string }) => {
+        if (cleaned || stream.aborted) {
+          cleanup();
+          return;
+        }
+        try {
+          await stream.writeSSE(payload);
+        } catch {
+          cleanup();
+        }
+      };
+
+      await safeWrite({ event: "connected", data: "{}" });
+      if (cleaned || stream.aborted) {
+        cleanup();
+        return;
+      }
+
+      unsubscribe = rt.bus.subscribe((msg) => {
+        void safeWrite({
           event: msg.type,
           data: JSON.stringify(msg),
         });
       });
 
-      const keepalive = setInterval(() => {
-        void stream.writeSSE({ event: "ping", data: "{}" });
+      keepalive = setInterval(() => {
+        void safeWrite({ event: "ping", data: "{}" });
       }, 20_000);
 
-      await new Promise<void>((resolve) => {
-        stream.onAbort(() => {
-          clearInterval(keepalive);
-          unsubscribe();
-          resolve();
-        });
-      });
+      try {
+        await done;
+      } finally {
+        cleanup();
+      }
     });
   });
 
@@ -411,12 +523,13 @@ export function createApp(rt: CyberStarRuntime): Hono {
     const error = c.req.query("error");
     const code = c.req.query("code");
     const state = c.req.query("state");
+    c.header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'");
 
     if (error) {
       return c.html(
         `<html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
           <h2>❌ 飞书用户态授权未完成</h2>
-          <p>飞书返回错误：<code>${error}</code></p>
+          <p>飞书返回错误：<code>${escapeHtml(error)}</code></p>
           <p><a href="/">返回 CyberStar 管理后台</a></p>
         </body></html>`,
         400,
@@ -441,10 +554,11 @@ export function createApp(rt: CyberStarRuntime): Hono {
         resolveCopilotCallbackUrl(c.req.url),
       );
       rt.bus.emit({ type: "copilot", data: { event: "auth_updated", auth } });
+      const safeUser = escapeHtml(auth.userName || auth.openId);
       return c.html(
         `<html><meta charset="utf-8"><meta http-equiv="refresh" content="2;url=/" /><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
           <h2>✅ CyberStar 飞书用户态授权成功</h2>
-          <p>已绑定账号：<strong>${auth.userName || auth.openId}</strong></p>
+          <p>已绑定账号：<strong>${safeUser}</strong></p>
           <p>2 秒后自动返回 CyberStar 管理后台…… <a href="/">立即返回</a></p>
         </body></html>`,
       );
@@ -453,7 +567,7 @@ export function createApp(rt: CyberStarRuntime): Hono {
       return c.html(
         `<html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
           <h2>❌ 飞书 OAuth 换取 Token 失败</h2>
-          <p>${msg}</p>
+          <p>${escapeHtml(msg)}</p>
           <p><a href="/">返回 CyberStar 管理后台</a></p>
         </body></html>`,
         400,
@@ -807,6 +921,7 @@ export function createApp(rt: CyberStarRuntime): Hono {
 
   app.delete("/api/ai-commands", (c) => {
     const deleted = rt.storage.clearAiCommands();
+    rt.aiCommands.clearSavedBaselines();
     rt.bus.emit({ type: "ai_command", data: { event: "cleared" } });
     return c.json({ deleted });
   });
@@ -888,18 +1003,32 @@ export function createApp(rt: CyberStarRuntime): Hono {
       return c.json({ ok: false, error: "无效记忆 ID" }, 400);
     }
     try {
-      const body = (await c.req.json()) as {
-        category?: "commitment" | "fact" | "preference" | "contact_note";
-        title?: string;
-        content?: string;
-        contactName?: string;
-        chatName?: string;
-        dueText?: string;
-        status?: "open" | "done" | "archived";
-        importance?: "high" | "normal" | "low";
-        tags?: string[];
-      };
-      const updated = rt.storage.updateMemory(id, body);
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const patch: Parameters<typeof rt.storage.updateMemory>[1] = {};
+      if (
+        body.category === "commitment" ||
+        body.category === "fact" ||
+        body.category === "preference" ||
+        body.category === "contact_note"
+      ) {
+        patch.category = body.category;
+      }
+      if (typeof body.title === "string") patch.title = body.title;
+      if (typeof body.content === "string") patch.content = body.content;
+      if (typeof body.contactName === "string") patch.contactName = body.contactName;
+      if (typeof body.chatName === "string") patch.chatName = body.chatName;
+      if (typeof body.dueText === "string") patch.dueText = body.dueText;
+      if (body.status === "open" || body.status === "done" || body.status === "archived") {
+        patch.status = body.status;
+      }
+      if (body.importance === "high" || body.importance === "normal" || body.importance === "low") {
+        patch.importance = body.importance;
+      }
+      if (Array.isArray(body.tags)) {
+        patch.tags = body.tags.map((t) => String(t).trim()).filter(Boolean).slice(0, 12);
+      }
+
+      const updated = rt.storage.updateMemory(id, patch);
       if (!updated) {
         return c.json({ ok: false, error: "记忆不存在" }, 404);
       }
@@ -970,19 +1099,27 @@ export function createApp(rt: CyberStarRuntime): Hono {
     if (!Number.isFinite(id) || id <= 0) {
       return c.json({ ok: false, error: "无效联系人画像 ID" }, 400);
     }
-    const body = (await c.req.json()) as {
-      contactName?: string;
-      chatType?: "p2p" | "group";
-      relationship?: string;
-      tonePreference?: string;
-      notes?: string;
-    };
-    const item = rt.storage.updateContactProfile(id, body);
-    if (!item) {
-      return c.json({ ok: false, error: "联系人画像不存在" }, 404);
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const patch: Parameters<typeof rt.storage.updateContactProfile>[1] = {};
+      if (typeof body.contactName === "string") patch.contactName = body.contactName;
+      if (body.chatType === "p2p" || body.chatType === "group") patch.chatType = body.chatType;
+      if (typeof body.relationship === "string") patch.relationship = body.relationship;
+      if (typeof body.tonePreference === "string") patch.tonePreference = body.tonePreference;
+      if (typeof body.notes === "string") patch.notes = body.notes;
+
+      const item = rt.storage.updateContactProfile(id, patch);
+      if (!item) {
+        return c.json({ ok: false, error: "联系人画像不存在" }, 404);
+      }
+      rt.bus.emit({ type: "memory", data: { event: "contact_updated", id } });
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
     }
-    rt.bus.emit({ type: "memory", data: { event: "contact_updated", id } });
-    return c.json({ ok: true, item });
   });
 
   app.delete("/api/memory/contacts/:id", (c) => {
@@ -1090,18 +1227,30 @@ export function createApp(rt: CyberStarRuntime): Hono {
     if (!Number.isFinite(id) || id <= 0) {
       return c.json({ ok: false, error: "无效工程 ID" }, 400);
     }
-    const body = (await c.req.json()) as {
-      name?: string;
-      description?: string;
-      aliases?: string[];
-      boundChats?: string[];
-      enabled?: boolean;
-    };
-    const item = rt.storage.updateLocalProject(id, body);
-    if (!item) {
-      return c.json({ ok: false, error: "本地工程不存在" }, 404);
+    try {
+      const body = (await c.req.json()) as Record<string, unknown>;
+      const patch: Parameters<typeof rt.storage.updateLocalProject>[1] = {};
+      if (typeof body.name === "string") patch.name = body.name;
+      if (typeof body.description === "string") patch.description = body.description;
+      if (Array.isArray(body.aliases)) {
+        patch.aliases = body.aliases.map((a) => String(a).trim()).filter(Boolean);
+      }
+      if (Array.isArray(body.boundChats)) {
+        patch.boundChats = body.boundChats.map((b) => String(b).trim()).filter(Boolean);
+      }
+      if (typeof body.enabled === "boolean") patch.enabled = body.enabled;
+
+      const item = rt.storage.updateLocalProject(id, patch);
+      if (!item) {
+        return c.json({ ok: false, error: "本地工程不存在" }, 404);
+      }
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
     }
-    return c.json({ ok: true, item });
   });
 
   app.delete("/api/memory/projects/:id", (c) => {
@@ -1236,25 +1385,32 @@ export function createApp(rt: CyberStarRuntime): Hono {
   });
 
   app.post("/api/simulate/wechat", async (c) => {
-    const body = (await c.req.json()) as {
-      sender?: string;
-      subtitle?: string;
-      body?: string;
-      dryRun?: boolean;
-    };
-    const record = await rt.bus.process(
-      {
-        source: "simulator",
-        appBundle: "com.tencent.xinWeChat",
-        sender: (body.sender ?? "").trim() || "测试联系人",
-        subtitle: (body.subtitle ?? "").trim(),
-        body: (body.body ?? "").trim() || "这是一条测试微信消息",
-        receivedAt: new Date().toISOString(),
-        externalId: "",
-      },
-      { dryRun: Boolean(body.dryRun), skipDedup: true },
-    );
-    return c.json(record);
+    try {
+      const body = (await c.req.json()) as {
+        sender?: string;
+        subtitle?: string;
+        body?: string;
+        dryRun?: boolean;
+      };
+      const record = await rt.bus.process(
+        {
+          source: "simulator",
+          appBundle: "com.tencent.xinWeChat",
+          sender: String(body.sender ?? "").trim() || "测试联系人",
+          subtitle: String(body.subtitle ?? "").trim(),
+          body: String(body.body ?? "").trim() || "这是一条测试微信消息",
+          receivedAt: new Date().toISOString(),
+          externalId: "",
+        },
+        { dryRun: Boolean(body.dryRun), skipDedup: true },
+      );
+      return c.json(record);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
   });
 
   // Serve built React SPA static files (dist/web)
@@ -1286,7 +1442,13 @@ export function createApp(rt: CyberStarRuntime): Hono {
     const ext = path.extname(target).toLowerCase();
     const mime = MIME_TYPES[ext] ?? "application/octet-stream";
     const data = fs.readFileSync(target);
-    return c.body(data, 200, { "Content-Type": mime });
+    const cacheControl =
+      target === indexHtmlPath
+        ? "no-cache"
+        : c.req.path.startsWith("/assets/")
+          ? "public, max-age=31536000, immutable"
+          : "public, max-age=3600";
+    return c.body(data, 200, { "Content-Type": mime, "Cache-Control": cacheControl });
   });
 
   return app;

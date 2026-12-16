@@ -151,31 +151,70 @@ export function MemoryPage({
     setDailyRecapTime(m.dailyRecapTime || "18:30");
   }, [config]);
 
-  const loadData = useCallback(async () => {
-    try {
-      const [memRes, projRes, contactRes, sampleRes] = await Promise.all([
-        api.listMemories({
-          category: categoryFilter,
-          status: statusFilter,
-          search,
-          limit: 100,
-        }),
-        api.listLocalProjects(),
-        api.listMemoryContacts(subTab === "contacts" ? search : ""),
-        api.listMemorySamples(subTab === "samples" ? search : ""),
-      ]);
-      setMemories(memRes.items);
-      setStats(memRes.stats);
-      setProjects(projRes.items);
-      setContacts(contactRes.items);
-      setSamples(sampleRes.items);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    }
-  }, [categoryFilter, statusFilter, search, subTab, onToast]);
+  const [debouncedSearch, setDebouncedSearch] = useState(search);
 
   useEffect(() => {
-    void loadData();
+    const timer = setTimeout(() => setDebouncedSearch(search), 250);
+    return () => clearTimeout(timer);
+  }, [search]);
+
+  const loadData = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        if (subTab === "memories") {
+          const [memRes, projRes] = await Promise.all([
+            api.listMemories(
+              {
+                category: categoryFilter,
+                status: statusFilter,
+                search: debouncedSearch,
+                limit: 100,
+              },
+              { signal },
+            ),
+            api.listLocalProjects({ signal }),
+          ]);
+          if (signal?.aborted) return;
+          setMemories(memRes.items);
+          setStats(memRes.stats);
+          setProjects(projRes.items);
+        } else if (subTab === "projects") {
+          const [projRes, memStatsRes] = await Promise.all([
+            api.listLocalProjects({ signal }),
+            api.listMemories({ limit: 1 }, { signal }),
+          ]);
+          if (signal?.aborted) return;
+          setProjects(projRes.items);
+          setStats(memStatsRes.stats);
+        } else if (subTab === "contacts") {
+          const [contactRes, memStatsRes] = await Promise.all([
+            api.listMemoryContacts(debouncedSearch, { signal }),
+            api.listMemories({ limit: 1 }, { signal }),
+          ]);
+          if (signal?.aborted) return;
+          setContacts(contactRes.items);
+          setStats(memStatsRes.stats);
+        } else {
+          const [sampleRes, memStatsRes] = await Promise.all([
+            api.listMemorySamples(debouncedSearch, { signal }),
+            api.listMemories({ limit: 1 }, { signal }),
+          ]);
+          if (signal?.aborted) return;
+          setSamples(sampleRes.items);
+          setStats(memStatsRes.stats);
+        }
+      } catch (err) {
+        if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
+        onToast(err instanceof Error ? err.message : String(err), "err");
+      }
+    },
+    [categoryFilter, statusFilter, debouncedSearch, subTab, onToast],
+  );
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadData(ctrl.signal);
+    return () => ctrl.abort();
   }, [loadData, refreshSignal]);
 
   async function handleCreateMemory(e: FormEvent) {
@@ -525,13 +564,14 @@ export function MemoryPage({
     }
   }
 
-  async function handleOpenPath(absPath: string, line?: number, editor?: "vscode" | "explorer") {
+  async function handleOpenPath(absPath: string, line?: number, editor?: "vscode" | "cursor" | "explorer") {
+    const chosen = editor ?? config?.memory.preferredEditor ?? "vscode";
     try {
-      await api.openProjectInEditor({ absPath, line, editor: editor ?? "vscode" });
+      await api.openProjectInEditor({ absPath, line, editor: chosen });
       onToast(
-        editor === "explorer"
+        chosen === "explorer"
           ? "已在文件资源管理器中定位"
-          : `已在 VS Code 中打开${line && line > 1 ? `（第 ${line} 行）` : ""}`,
+          : `已在 ${chosen === "cursor" ? "Cursor" : "VS Code"} 中打开${line && line > 1 ? `（第 ${line} 行）` : ""}`,
         "ok",
       );
     } catch (err) {
@@ -560,7 +600,7 @@ export function MemoryPage({
           injectIntoDrafts,
           injectProjectsIntoDrafts,
           autoInvestigateOnDraft,
-          preferredEditor: "vscode",
+          preferredEditor: config?.memory.preferredEditor ?? "vscode",
           dailyRecapEnabled,
           dailyRecapTime: dailyRecapTime.trim() || "18:30",
         },
@@ -1421,12 +1461,28 @@ export function MemoryPage({
                   </button>
                 </div>
               )}
-              {projects.length === 0 ? (
-                <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-14 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
-                  尚未关联本地工程。在左侧输入目录路径或点击「发现工程」批量勾选后，飞书消息遇到相关问题时会自动定位工程与疑似文件。
-                </div>
-              ) : (
-                projects.map((p) => (
+              {(() => {
+                const needle = debouncedSearch.trim().toLowerCase();
+                const visibleProjects = needle
+                  ? projects.filter(
+                      (p) =>
+                        p.name.toLowerCase().includes(needle) ||
+                        p.rootPath.toLowerCase().includes(needle) ||
+                        p.description.toLowerCase().includes(needle) ||
+                        p.aliases.some((a) => a.toLowerCase().includes(needle)) ||
+                        p.boundChats.some((b) => b.toLowerCase().includes(needle)),
+                    )
+                  : projects;
+                if (visibleProjects.length === 0) {
+                  return (
+                    <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-14 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
+                      {projects.length === 0
+                        ? "尚未关联本地工程。在左侧输入目录路径或点击「发现工程」批量勾选后，飞书消息遇到相关问题时会自动定位工程与疑似文件。"
+                        : `未找到匹配「${debouncedSearch.trim()}」的本地工程。`}
+                    </div>
+                  );
+                }
+                return visibleProjects.map((p) => (
                   <div
                     key={p.id}
                     className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
@@ -1503,8 +1559,8 @@ export function MemoryPage({
                       </div>
                     </div>
                   </div>
-                ))
-              )}
+                ));
+              })()}
             </div>
           </div>
         </div>

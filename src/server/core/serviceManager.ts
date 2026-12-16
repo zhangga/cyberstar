@@ -149,6 +149,29 @@ export function getDaemonServiceStatus(
   };
 }
 
+function escapeXml(value: string): string {
+  return value
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&apos;");
+}
+
+function buildMacLaunchPath(nodeExe: string): string {
+  const parts = [
+    path.dirname(nodeExe),
+    ...(process.env.PATH ? process.env.PATH.split(":") : []),
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "/usr/bin",
+    "/bin",
+    "/usr/sbin",
+    "/sbin",
+  ].filter(Boolean);
+  return Array.from(new Set(parts)).join(":");
+}
+
 export function installAutostart(
   dataDir: string,
   opts?: ServiceManagerOptions,
@@ -172,7 +195,7 @@ export function installAutostart(
       `@echo off\r\n` +
       `chcp 65001 >nul\r\n` +
       `cd /d "${repoRoot}"\r\n` +
-      `"${nodeExe}" --no-warnings=ExperimentalWarning "${cliJs}" serve >> "${logPath}" 2>&1\r\n`;
+      `"${nodeExe}" --no-warnings=ExperimentalWarning "${cliJs}" serve --data-dir "${dataDir}" >> "${logPath}" 2>&1\r\n`;
     fs.writeFileSync(cmdPath, cmdBody, "utf-8");
 
     const vbsContent =
@@ -212,46 +235,48 @@ export function installAutostart(
   }
 
   if (platform === "darwin") {
-    const run = getRunner(opts);
     const plistPath = resolveMacPlistPath();
     fs.mkdirSync(path.dirname(plistPath), { recursive: true });
+    const nodeExe = opts?.nodeExe ?? process.execPath;
+    const launchPath = buildMacLaunchPath(nodeExe);
     const plistXml = `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${MAC_PLIST_LABEL}</string>
+  <string>${escapeXml(MAC_PLIST_LABEL)}</string>
   <key>WorkingDirectory</key>
-  <string>${repoRoot}</string>
+  <string>${escapeXml(repoRoot)}</string>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${escapeXml(launchPath)}</string>
+  </dict>
   <key>ProgramArguments</key>
   <array>
-    <string>${opts?.nodeExe ?? process.execPath}</string>
+    <string>${escapeXml(nodeExe)}</string>
     <string>--no-warnings=ExperimentalWarning</string>
-    <string>${cliJs}</string>
+    <string>${escapeXml(cliJs)}</string>
     <string>serve</string>
+    <string>--data-dir</string>
+    <string>${escapeXml(dataDir)}</string>
   </array>
   <key>RunAtLoad</key>
   <true/>
   <key>KeepAlive</key>
-  <true/>
+  <dict>
+    <key>SuccessfulExit</key>
+    <false/>
+  </dict>
   <key>StandardOutPath</key>
-  <string>${logPath}</string>
+  <string>${escapeXml(logPath)}</string>
   <key>StandardErrorPath</key>
-  <string>${logPath}</string>
+  <string>${escapeXml(logPath)}</string>
 </dict>
 </plist>
 `;
     fs.writeFileSync(plistPath, plistXml, "utf-8");
-    try {
-      run("launchctl", ["unload", plistPath], { stdio: "ignore" });
-    } catch {
-      // Ignore if not previously loaded
-    }
-    try {
-      run("launchctl", ["load", plistPath], { stdio: "pipe" });
-    } catch (err) {
-      throw formatExecError("加载 macOS LaunchAgent 失败", err);
-    }
+    // Avoid immediate `launchctl load` while current server holds the port (prevents EADDRINUSE crash loop).
     return getDaemonServiceStatus(dataDir, opts);
   }
 
@@ -295,14 +320,9 @@ export function uninstallAutostart(
   }
 
   if (platform === "darwin") {
-    const run = getRunner(opts);
     const plistPath = resolveMacPlistPath();
     if (fs.existsSync(plistPath)) {
-      try {
-        run("launchctl", ["unload", plistPath], { stdio: "ignore" });
-      } catch {
-        // Ignore unload error
-      }
+      // Remove plist first so we never SIGTERM ourselves mid-HTTP-request if running inside LaunchAgent
       fs.rmSync(plistPath, { force: true });
     }
     return getDaemonServiceStatus(dataDir, opts);

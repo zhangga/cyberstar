@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import type { EventRecord, OverviewResponse, SafeAppConfig } from "../shared/schemas.js";
 import { api } from "./lib/api";
 import { Sidebar, type NavTab } from "./components/Sidebar";
@@ -23,21 +23,52 @@ export function App() {
   const [config, setConfig] = useState<SafeAppConfig | null>(null);
   const [recentEvents, setRecentEvents] = useState<EventRecord[]>([]);
   const [sseConnected, setSseConnected] = useState(false);
-  const [refreshSignal, setRefreshSignal] = useState(0);
+  const [eventSignal, setEventSignal] = useState(0);
+  const [copilotSignal, setCopilotSignal] = useState(0);
+  const [memorySignal, setMemorySignal] = useState(0);
+  const [aiCommandSignal, setAiCommandSignal] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
-  const [dark, setDark] = useState(() => localStorage.getItem("cyberstar-theme") === "dark");
+  const [dark, setDark] = useState(() => {
+    try {
+      return localStorage.getItem("cyberstar-theme") === "dark";
+    } catch {
+      return false;
+    }
+  });
+  const hadDisconnectRef = useRef(false);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
-    localStorage.setItem("cyberstar-theme", dark ? "dark" : "light");
+    try {
+      localStorage.setItem("cyberstar-theme", dark ? "dark" : "light");
+    } catch {
+      // Ignore storage quota / private mode errors
+    }
   }, [dark]);
 
   const pushToast = useCallback((msg: string, tone?: "ok" | "err") => {
     const id = Date.now() + Math.random();
-    setToasts((prev) => [...prev, { id, msg, tone }]);
+    setToasts((prev) => [...prev.slice(-4), { id, msg, tone }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
     }, 3800);
+  }, []);
+
+  /**
+   * Lightweight background refresh triggered by SSE — intentionally does NOT refetch `config`
+   * so unsaved edits & typed secrets across config pages are NEVER wiped by incoming events.
+   */
+  const loadStatus = useCallback(async () => {
+    try {
+      const [ov, recent] = await Promise.all([
+        api.getOverview(),
+        api.listEvents({ limit: 6 }),
+      ]);
+      setOverview(ov);
+      setRecentEvents(recent.items);
+    } catch {
+      // Avoid spamming error toasts on background SSE ticks
+    }
   }, []);
 
   const loadAll = useCallback(async () => {
@@ -61,24 +92,37 @@ export function App() {
 
   useEffect(() => {
     const es = new EventSource("/api/events/stream");
-    es.addEventListener("connected", () => setSseConnected(true));
+    es.addEventListener("connected", () => {
+      setSseConnected(true);
+      if (hadDisconnectRef.current) {
+        hadDisconnectRef.current = false;
+        void loadStatus();
+        setEventSignal((n) => n + 1);
+        setCopilotSignal((n) => n + 1);
+        setMemorySignal((n) => n + 1);
+        setAiCommandSignal((n) => n + 1);
+      }
+    });
     es.addEventListener("event", () => {
-      void loadAll();
-      setRefreshSignal((n) => n + 1);
+      void loadStatus();
+      setEventSignal((n) => n + 1);
     });
     es.addEventListener("copilot", () => {
-      void loadAll();
-      setRefreshSignal((n) => n + 1);
+      void loadStatus();
+      setCopilotSignal((n) => n + 1);
     });
     es.addEventListener("memory", () => {
-      setRefreshSignal((n) => n + 1);
+      setMemorySignal((n) => n + 1);
     });
     es.addEventListener("ai_command", () => {
-      setRefreshSignal((n) => n + 1);
+      setAiCommandSignal((n) => n + 1);
     });
-    es.onerror = () => setSseConnected(false);
+    es.onerror = () => {
+      hadDisconnectRef.current = true;
+      setSseConnected(false);
+    };
     return () => es.close();
-  }, [loadAll]);
+  }, [loadStatus]);
 
   return (
     <div className="flex min-h-screen flex-col lg:flex-row">
@@ -106,7 +150,7 @@ export function App() {
         {tab === "copilot" && (
           <CopilotPage
             config={config}
-            refreshSignal={refreshSignal}
+            refreshSignal={copilotSignal}
             onReloadApp={loadAll}
             onToast={pushToast}
           />
@@ -114,7 +158,7 @@ export function App() {
         {tab === "ai-commands" && (
           <AiCommandPage
             config={config}
-            refreshSignal={refreshSignal}
+            refreshSignal={aiCommandSignal}
             onReloadApp={loadAll}
             onToast={pushToast}
           />
@@ -122,7 +166,7 @@ export function App() {
         {tab === "memory" && (
           <MemoryPage
             config={config}
-            refreshSignal={refreshSignal}
+            refreshSignal={memorySignal}
             onReloadApp={loadAll}
             onToast={pushToast}
           />
@@ -143,7 +187,7 @@ export function App() {
         )}
         {tab === "history" && (
           <HistoryPage
-            refreshSignal={refreshSignal}
+            refreshSignal={eventSignal}
             onCleared={loadAll}
             onToast={pushToast}
           />

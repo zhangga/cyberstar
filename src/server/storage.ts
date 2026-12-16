@@ -29,20 +29,50 @@ import type {
   Urgency,
 } from "../shared/schemas.js";
 
+function escapeSqlLike(term: string): string {
+  return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
 export class Storage {
   readonly dbPath: string;
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
     this.dbPath = dbPath;
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+    fs.mkdirSync(path.dirname(dbPath), { recursive: true, mode: 0o700 });
     this.db = new DatabaseSync(dbPath);
+    if (process.platform !== "win32") {
+      try {
+        fs.chmodSync(dbPath, 0o600);
+      } catch {
+        // Ignore permission adjustment failure on restricted filesystems
+      }
+    }
     this.initSchema();
+  }
+
+  private transaction<T>(fn: () => T): T {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const res = fn();
+      this.db.exec("COMMIT");
+      return res;
+    } catch (err) {
+      try {
+        this.db.exec("ROLLBACK");
+      } catch {
+        // Ignore if SQLite already auto-rolled back
+      }
+      throw err;
+    }
   }
 
   private initSchema(): void {
     this.db.exec(`
       PRAGMA journal_mode = WAL;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
       CREATE TABLE IF NOT EXISTS kv_store (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL,
@@ -68,6 +98,8 @@ export class Storage {
       );
       CREATE INDEX IF NOT EXISTS idx_events_created_at ON events(created_at DESC);
       CREATE INDEX IF NOT EXISTS idx_events_external_id ON events(external_id);
+      CREATE INDEX IF NOT EXISTS idx_events_status_id ON events(status, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_events_sender_created ON events(sender, created_at DESC);
 
       CREATE TABLE IF NOT EXISTS copilot_drafts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -96,6 +128,8 @@ export class Storage {
       );
       CREATE INDEX IF NOT EXISTS idx_copilot_drafts_status ON copilot_drafts(status, id DESC);
       CREATE INDEX IF NOT EXISTS idx_copilot_drafts_card_msg ON copilot_drafts(card_message_id);
+      CREATE INDEX IF NOT EXISTS idx_copilot_drafts_chat ON copilot_drafts(chat_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_copilot_drafts_updated ON copilot_drafts(updated_at);
 
       CREATE TABLE IF NOT EXISTS copilot_seen_messages (
         feishu_message_id TEXT PRIMARY KEY,
@@ -103,6 +137,7 @@ export class Storage {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_copilot_seen_draft ON copilot_seen_messages(draft_id);
+      CREATE INDEX IF NOT EXISTS idx_copilot_seen_created ON copilot_seen_messages(created_at);
 
       CREATE TABLE IF NOT EXISTS copilot_recalled_reactions (
         reaction_id TEXT PRIMARY KEY,
@@ -111,6 +146,7 @@ export class Storage {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_copilot_recalled_msg ON copilot_recalled_reactions(feishu_message_id);
+      CREATE INDEX IF NOT EXISTS idx_copilot_recalled_created ON copilot_recalled_reactions(created_at);
 
       CREATE TABLE IF NOT EXISTS memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -132,6 +168,7 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_memories_status_cat ON memories(status, category, id DESC);
       CREATE INDEX IF NOT EXISTS idx_memories_chat_contact ON memories(chat_id, contact_name);
       CREATE INDEX IF NOT EXISTS idx_memories_source_ref ON memories(source_ref);
+      CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC);
 
       CREATE TABLE IF NOT EXISTS reply_samples (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -149,6 +186,7 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_reply_samples_chat ON reply_samples(chat_id, id DESC);
       CREATE INDEX IF NOT EXISTS idx_reply_samples_contact ON reply_samples(contact_name, id DESC);
       CREATE INDEX IF NOT EXISTS idx_reply_samples_draft ON reply_samples(draft_id);
+      CREATE INDEX IF NOT EXISTS idx_reply_samples_type_edited ON reply_samples(chat_type, was_edited DESC, id DESC);
 
       CREATE TABLE IF NOT EXISTS contact_profiles (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -164,6 +202,7 @@ export class Storage {
         UNIQUE(chat_id, contact_name)
       );
       CREATE INDEX IF NOT EXISTS idx_contact_profiles_recent ON contact_profiles(last_interaction_at DESC);
+      CREATE INDEX IF NOT EXISTS idx_contact_profiles_name ON contact_profiles(contact_name, updated_at DESC);
 
       CREATE TABLE IF NOT EXISTS local_projects (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -258,6 +297,9 @@ export class Storage {
         "ALTER TABLE copilot_drafts ADD COLUMN reaction_sent TEXT NOT NULL DEFAULT '';",
       );
     }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_copilot_drafts_digest ON copilot_drafts(status, digest_state, id ASC);",
+    );
   }
 
   close(): void {
@@ -315,7 +357,7 @@ export class Storage {
       .prepare(
         `
         SELECT 1 AS hit FROM events
-        WHERE sender = ? AND body = ? AND created_at >= ?
+        WHERE sender = ? AND body = ? AND status != 'filtered' AND created_at >= ?
         LIMIT 1
         `,
       )
@@ -482,16 +524,20 @@ export class Storage {
   }
 
   markCopilotMessagesSeen(messageIds: string[], draftId: number): void {
-    const now = new Date().toISOString();
-    const stmt = this.db.prepare(
-      `
-      INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
-      VALUES (?, ?, ?)
-      `,
-    );
-    for (const mid of messageIds) {
-      if (mid) stmt.run(mid, draftId, now);
-    }
+    const cleanIds = messageIds.filter(Boolean);
+    if (cleanIds.length === 0) return;
+    this.transaction(() => {
+      const now = new Date().toISOString();
+      const stmt = this.db.prepare(
+        `
+        INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
+        VALUES (?, ?, ?)
+        `,
+      );
+      for (const mid of cleanIds) {
+        stmt.run(mid, draftId, now);
+      }
+    });
   }
 
   insertCopilotDraft(
@@ -694,9 +740,9 @@ export class Storage {
     }
     if (opts.search && opts.search.trim()) {
       clauses.push(
-        "(chat_name LIKE ? OR sender_name LIKE ? OR original_text LIKE ? OR ai_summary LIKE ? OR suggested_reply LIKE ?)",
+        "(chat_name LIKE ? ESCAPE '\\' OR sender_name LIKE ? ESCAPE '\\' OR original_text LIKE ? ESCAPE '\\' OR ai_summary LIKE ? ESCAPE '\\' OR suggested_reply LIKE ? ESCAPE '\\')",
       );
-      const like = `%${opts.search.trim()}%`;
+      const like = `%${escapeSqlLike(opts.search.trim())}%`;
       params.push(like, like, like, like, like);
     }
 
@@ -736,10 +782,12 @@ export class Storage {
   }
 
   clearCopilotDrafts(): number {
-    this.db.prepare("DELETE FROM copilot_seen_messages").run();
-    this.db.prepare("DELETE FROM copilot_recalled_reactions").run();
-    const res = this.db.prepare("DELETE FROM copilot_drafts").run();
-    return Number(res.changes ?? 0);
+    return this.transaction(() => {
+      this.db.prepare("DELETE FROM copilot_seen_messages").run();
+      this.db.prepare("DELETE FROM copilot_recalled_reactions").run();
+      const res = this.db.prepare("DELETE FROM copilot_drafts").run();
+      return Number(res.changes ?? 0);
+    });
   }
 
   /**
@@ -756,32 +804,38 @@ export class Storage {
     }
     const nowMs = Date.now();
     const cutoffIso = new Date(nowMs - retentionHours * 3600_000).toISOString();
-
-    this.db
-      .prepare(
-        `
-        INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
-        SELECT feishu_message_id, id, created_at
-        FROM copilot_drafts
-        WHERE updated_at < ?
-        `,
-      )
-      .run(cutoffIso);
-
-    const delRes = this.db
-      .prepare("DELETE FROM copilot_drafts WHERE updated_at < ?")
-      .run(cutoffIso);
-
     const effectiveSeenHours = Math.max(retentionHours, seenRetentionHours);
     const seenCutoffIso = new Date(nowMs - effectiveSeenHours * 3600_000).toISOString();
-    const seenRes = this.db
-      .prepare("DELETE FROM copilot_seen_messages WHERE created_at < ?")
-      .run(seenCutoffIso);
 
-    return {
-      deletedDrafts: Number(delRes.changes ?? 0),
-      prunedSeen: Number(seenRes.changes ?? 0),
-    };
+    return this.transaction(() => {
+      this.db
+        .prepare(
+          `
+          INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
+          SELECT feishu_message_id, id, created_at
+          FROM copilot_drafts
+          WHERE updated_at < ?
+          `,
+        )
+        .run(cutoffIso);
+
+      const delRes = this.db
+        .prepare("DELETE FROM copilot_drafts WHERE updated_at < ?")
+        .run(cutoffIso);
+
+      const seenRes = this.db
+        .prepare("DELETE FROM copilot_seen_messages WHERE created_at < ?")
+        .run(seenCutoffIso);
+
+      this.db
+        .prepare("DELETE FROM copilot_recalled_reactions WHERE created_at < ?")
+        .run(seenCutoffIso);
+
+      return {
+        deletedDrafts: Number(delRes.changes ?? 0),
+        prunedSeen: Number(seenRes.changes ?? 0),
+      };
+    });
   }
 
   // ---- Digital Memory Core (memories / reply_samples / contact_profiles) ----
@@ -820,6 +874,15 @@ export class Storage {
     const row = this.db
       .prepare("SELECT 1 AS hit FROM memories WHERE source_ref = ? LIMIT 1")
       .get(sourceRef);
+    return Boolean(row);
+  }
+
+  hasMemoryBySourceRefPrefix(prefix: string): boolean {
+    if (!prefix) return false;
+    const like = `${escapeSqlLike(prefix)}%`;
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM memories WHERE source_ref LIKE ? ESCAPE '\\' LIMIT 1")
+      .get(like);
     return Boolean(row);
   }
 
@@ -956,6 +1019,7 @@ export class Storage {
       chatId?: string;
       search?: string;
       limit?: number;
+      orderByImportance?: boolean;
     } = {},
   ): MemoryRecord[] {
     const clauses: string[] = [];
@@ -974,8 +1038,8 @@ export class Storage {
       params.push(opts.chatId.trim());
     }
     if (opts.contactName?.trim()) {
-      clauses.push("contact_name LIKE ?");
-      params.push(`%${opts.contactName.trim()}%`);
+      clauses.push("contact_name LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeSqlLike(opts.contactName.trim())}%`);
     }
 
     const terms = (opts.search ?? "")
@@ -988,9 +1052,9 @@ export class Storage {
     if (terms.length > 0) {
       const termClauses: string[] = [];
       for (const term of terms) {
-        const like = `%${term}%`;
+        const like = `%${escapeSqlLike(term)}%`;
         termClauses.push(
-          "(title LIKE ? OR content LIKE ? OR contact_name LIKE ? OR chat_name LIKE ? OR tags LIKE ? OR due_text LIKE ?)",
+          "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR contact_name LIKE ? ESCAPE '\\' OR chat_name LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR due_text LIKE ? ESCAPE '\\')",
         );
         params.push(like, like, like, like, like, like);
       }
@@ -999,10 +1063,13 @@ export class Storage {
 
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(opts.limit ?? 80, 300));
+    const orderSql = opts.orderByImportance
+      ? "CASE importance WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, id DESC"
+      : "id DESC";
     params.push(limit);
 
     const rows = this.db
-      .prepare(`SELECT * FROM memories ${where} ORDER BY id DESC LIMIT ?`)
+      .prepare(`SELECT * FROM memories ${where} ORDER BY ${orderSql} LIMIT ?`)
       .all(...params) as Array<Record<string, unknown>>;
 
     const records = rows.map((r) => this.mapMemoryRow(r));
@@ -1039,32 +1106,102 @@ export class Storage {
     limit?: number;
   }): MemoryRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 5, 20));
-    const pool = this.db
-      .prepare(
-        `
-        SELECT * FROM memories
-        WHERE status != 'archived'
-        ORDER BY id DESC
-        LIMIT 200
-        `,
-      )
-      .all() as Array<Record<string, unknown>>;
-
     const chatId = (opts.chatId ?? "").trim();
-    const contactL = (opts.contactName ?? "").trim().toLowerCase();
-    const chatNameL = (opts.chatName ?? "").trim().toLowerCase();
+    const contactName = (opts.contactName ?? "").trim();
+    const chatName = (opts.chatName ?? "").trim();
+    const contactL = contactName.toLowerCase();
+    const chatNameL = chatName.toLowerCase();
     const kws = (opts.keywords ?? [])
       .map((k) => k.trim().toLowerCase())
       .filter((k) => k.length >= 2)
       .slice(0, 10);
 
+    // Gather candidates from targeted SQL queries (only active status = 'open', avoiding done/archived
+    // AND eliminating the 200-row recency cliff so older global preferences & facts stay recallable).
+    const poolById = new Map<number, MemoryRecord>();
+    const addRows = (rows: Array<Record<string, unknown>>) => {
+      for (const row of rows) {
+        const rec = this.mapMemoryRow(row);
+        if (!poolById.has(rec.id)) poolById.set(rec.id, rec);
+      }
+    };
+
+    // 1) All active global preferences (never lost regardless of total memory count)
+    addRows(
+      this.db
+        .prepare(
+          `
+          SELECT * FROM memories
+          WHERE status = 'open' AND category = 'preference' AND contact_name = '' AND chat_id = ''
+          ORDER BY id DESC
+          LIMIT 50
+          `,
+        )
+        .all() as Array<Record<string, unknown>>,
+    );
+
+    // 2) Active memories bound to this chat / contact / chat name
+    const ctxClauses: string[] = [];
+    const ctxParams: string[] = [];
+    if (chatId) {
+      ctxClauses.push("chat_id = ?");
+      ctxParams.push(chatId);
+    }
+    if (contactName) {
+      ctxClauses.push("LOWER(contact_name) = ?");
+      ctxParams.push(contactL);
+      if (contactName.length >= 2) {
+        ctxClauses.push("contact_name LIKE ? ESCAPE '\\'");
+        ctxParams.push(`%${escapeSqlLike(contactName)}%`);
+      }
+    }
+    if (chatName) {
+      ctxClauses.push("LOWER(chat_name) = ?");
+      ctxParams.push(chatNameL);
+    }
+    if (ctxClauses.length > 0) {
+      addRows(
+        this.db
+          .prepare(
+            `SELECT * FROM memories WHERE status = 'open' AND (${ctxClauses.join(" OR ")}) ORDER BY id DESC LIMIT 80`,
+          )
+          .all(...ctxParams) as Array<Record<string, unknown>>,
+      );
+    }
+
+    // 3) Keyword-matched active memories across entire history (no 200-row cliff)
+    if (kws.length > 0) {
+      const kwClauses: string[] = [];
+      const kwParams: string[] = [];
+      for (const kw of kws.slice(0, 6)) {
+        const like = `%${escapeSqlLike(kw)}%`;
+        kwClauses.push(
+          "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')",
+        );
+        kwParams.push(like, like, like);
+      }
+      addRows(
+        this.db
+          .prepare(
+            `SELECT * FROM memories WHERE status = 'open' AND (${kwClauses.join(" OR ")}) ORDER BY id DESC LIMIT 80`,
+          )
+          .all(...kwParams) as Array<Record<string, unknown>>,
+      );
+    }
+
+    // 4) Recent active memories fallback pool
+    addRows(
+      this.db
+        .prepare("SELECT * FROM memories WHERE status = 'open' ORDER BY id DESC LIMIT 120")
+        .all() as Array<Record<string, unknown>>,
+    );
+
     const scored: Array<{ rec: MemoryRecord; score: number }> = [];
-    for (const row of pool) {
-      const rec = this.mapMemoryRow(row);
+    for (const rec of poolById.values()) {
       let score = 0;
       if (chatId && rec.chatId && rec.chatId === chatId) score += 10;
       if (contactL && rec.contactName.toLowerCase() === contactL) score += 9;
-      else if (contactL && rec.contactName.toLowerCase().includes(contactL)) score += 5;
+      else if (contactL.length >= 2 && rec.contactName.toLowerCase().includes(contactL)) score += 5;
       if (chatNameL && rec.chatName.toLowerCase() === chatNameL) score += 6;
       if (rec.category === "preference" && !rec.contactName && !rec.chatId) score += 4;
 
@@ -1148,11 +1285,13 @@ export class Storage {
     const rows = opts.contactName?.trim()
       ? (this.db
           .prepare(
-            "SELECT * FROM reply_samples WHERE contact_name LIKE ? OR chat_name LIKE ? ORDER BY id DESC LIMIT ?",
+            "SELECT * FROM reply_samples WHERE contact_name LIKE ? ESCAPE '\\' OR chat_name LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
           )
-          .all(`%${opts.contactName.trim()}%`, `%${opts.contactName.trim()}%`, limit) as Array<
-          Record<string, unknown>
-        >)
+          .all(
+            `%${escapeSqlLike(opts.contactName.trim())}%`,
+            `%${escapeSqlLike(opts.contactName.trim())}%`,
+            limit,
+          ) as Array<Record<string, unknown>>)
       : (this.db
           .prepare("SELECT * FROM reply_samples ORDER BY id DESC LIMIT ?")
           .all(limit) as Array<Record<string, unknown>>);
@@ -1255,12 +1394,31 @@ export class Storage {
     const lastInteractionAt = input.lastInteractionAt || now;
     const inc = input.incrementSamples ?? 0;
 
-    const existing = this.db
+    let existing = this.db
       .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? AND contact_name = ? LIMIT 1")
       .get(chatId, contactName) as Record<string, unknown> | undefined;
 
+    // Adopt manually-created profile (`chat_id = ''`) when a real reply arrives with a concrete `chatId`,
+    // so auto-created blank rows NEVER shadow user-configured persona preferences!
+    let adoptedChatId = chatId;
+    if (!existing && chatId) {
+      existing = this.db
+        .prepare("SELECT * FROM contact_profiles WHERE chat_id = '' AND contact_name = ? LIMIT 1")
+        .get(contactName) as Record<string, unknown> | undefined;
+    } else if (!existing && !chatId) {
+      // If user edits/creates a profile by name in UI and a chat-bound row already exists, enrich it directly
+      const byName = this.db
+        .prepare("SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1")
+        .get(contactName) as Record<string, unknown> | undefined;
+      if (byName) {
+        existing = byName;
+        adoptedChatId = String(byName.chat_id ?? "");
+      }
+    }
+
     if (existing) {
       const cur = this.mapContactProfileRow(existing);
+      const nextChatId = adoptedChatId || cur.chatId;
       const nextRel = input.relationship !== undefined ? input.relationship.trim() : cur.relationship;
       const nextTone =
         input.tonePreference !== undefined ? input.tonePreference.trim() : cur.tonePreference;
@@ -1270,6 +1428,7 @@ export class Storage {
         .prepare(
           `
           UPDATE contact_profiles SET
+            chat_id = ?,
             chat_type = ?,
             relationship = ?,
             tone_preference = ?,
@@ -1281,6 +1440,7 @@ export class Storage {
           `,
         )
         .run(
+          nextChatId,
           chatType,
           nextRel,
           nextTone,
@@ -1292,6 +1452,7 @@ export class Storage {
         );
       return {
         ...cur,
+        chatId: nextChatId,
         chatType,
         relationship: nextRel,
         tonePreference: nextTone,
@@ -1344,32 +1505,42 @@ export class Storage {
   }
 
   findContactProfile(opts: { chatId?: string; contactName?: string }): ContactProfileRecord | null {
-    if (opts.chatId?.trim()) {
-      const byChat = this.db
-        .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? ORDER BY updated_at DESC LIMIT 1")
-        .get(opts.chatId.trim()) as Record<string, unknown> | undefined;
-      if (byChat) return this.mapContactProfileRow(byChat);
+    const byChatRow = opts.chatId?.trim()
+      ? (this.db
+          .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? ORDER BY updated_at DESC LIMIT 1")
+          .get(opts.chatId.trim()) as Record<string, unknown> | undefined)
+      : undefined;
+    const byNameRow = opts.contactName?.trim()
+      ? (this.db
+          .prepare(
+            "SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1",
+          )
+          .get(opts.contactName.trim()) as Record<string, unknown> | undefined)
+      : undefined;
+
+    const byChat = byChatRow ? this.mapContactProfileRow(byChatRow) : null;
+    const byName = byNameRow ? this.mapContactProfileRow(byNameRow) : null;
+
+    if (byChat && byName && byChat.id !== byName.id) {
+      return {
+        ...byChat,
+        relationship: byChat.relationship || byName.relationship,
+        tonePreference: byChat.tonePreference || byName.tonePreference,
+        notes: byChat.notes || byName.notes,
+      };
     }
-    if (opts.contactName?.trim()) {
-      const byName = this.db
-        .prepare(
-          "SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1",
-        )
-        .get(opts.contactName.trim()) as Record<string, unknown> | undefined;
-      if (byName) return this.mapContactProfileRow(byName);
-    }
-    return null;
+    return byChat ?? byName;
   }
 
   listContactProfiles(opts: { limit?: number; search?: string } = {}): ContactProfileRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 300));
     if (opts.search?.trim()) {
-      const like = `%${opts.search.trim()}%`;
+      const like = `%${escapeSqlLike(opts.search.trim())}%`;
       const rows = this.db
         .prepare(
           `
           SELECT * FROM contact_profiles
-          WHERE contact_name LIKE ? OR relationship LIKE ? OR tone_preference LIKE ? OR notes LIKE ?
+          WHERE contact_name LIKE ? ESCAPE '\\' OR relationship LIKE ? ESCAPE '\\' OR tone_preference LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\'
           ORDER BY sample_count DESC, last_interaction_at DESC
           LIMIT ?
           `,
@@ -1686,9 +1857,11 @@ export class Storage {
   }
 
   deleteLocalProject(id: number): boolean {
-    this.db.prepare("DELETE FROM project_files WHERE project_id = ?").run(id);
-    const res = this.db.prepare("DELETE FROM local_projects WHERE id = ?").run(id);
-    return Number(res.changes ?? 0) > 0;
+    return this.transaction(() => {
+      this.db.prepare("DELETE FROM project_files WHERE project_id = ?").run(id);
+      const res = this.db.prepare("DELETE FROM local_projects WHERE id = ?").run(id);
+      return Number(res.changes ?? 0) > 0;
+    });
   }
 
   replaceProjectFiles(
@@ -1701,8 +1874,7 @@ export class Storage {
       mtimeMs: number;
     }>,
   ): void {
-    this.db.exec("BEGIN");
-    try {
+    this.transaction(() => {
       this.db.prepare("DELETE FROM project_files WHERE project_id = ?").run(projectId);
       const stmt = this.db.prepare(
         `
@@ -1720,11 +1892,7 @@ export class Storage {
           f.mtimeMs,
         );
       }
-      this.db.exec("COMMIT");
-    } catch (err) {
-      this.db.exec("ROLLBACK");
-      throw err;
-    }
+    });
   }
 
   listProjectFiles(projectId: number, limit = 2500): ProjectFileEntry[] {

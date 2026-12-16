@@ -32,8 +32,11 @@ export class CyberStarRuntime {
   readonly plugins: PluginManager;
   readonly copilot: FeishuCopilotPlugin;
 
-  constructor(opts: { dataDir?: string } = {}) {
-    loadDotenv(path.resolve(process.cwd(), ".env"));
+  constructor(opts: { dataDir?: string; loadEnv?: boolean } = {}) {
+    const shouldLoadEnv = opts.loadEnv ?? !process.env.VITEST;
+    if (shouldLoadEnv) {
+      loadDotenv(path.resolve(process.cwd(), ".env"));
+    }
     this.dataDir = resolveDataDir(opts.dataDir);
     this.storage = new Storage(path.join(this.dataDir, "cyberstar.db"));
     this.configManager = new ConfigManager(this.storage);
@@ -90,8 +93,8 @@ export class CyberStarRuntime {
 
   async stop(): Promise<void> {
     await this.plugins.stopAll();
-    this.aiCommands.shutdown();
-    this.copilot.shutdown();
+    await this.aiCommands.shutdown();
+    await this.copilot.shutdown();
     this.storage.close();
   }
 }
