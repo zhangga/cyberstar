@@ -1,6 +1,12 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { CheckCircle2, Search, Send, Sparkles, Users } from "lucide-react";
-import type { FeishuDomain, ReceiveIdType, SafeAppConfig } from "../../shared/schemas.js";
+import { CheckCircle2, ListFilter, Search, Send, Sparkles, Users } from "lucide-react";
+import type {
+  AIProvider,
+  FeishuDomain,
+  ReasoningEffort,
+  ReceiveIdType,
+  SafeAppConfig,
+} from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Switch } from "../components/Badge";
 
@@ -33,12 +39,16 @@ export function SettingsPage({
   const [chats, setChats] = useState<Array<{ chatId: string; name: string }>>([]);
 
   // AI form
+  const [aiProvider, setAiProvider] = useState<AIProvider>("openai");
   const [aiEnabled, setAiEnabled] = useState(false);
   const [aiBaseUrl, setAiBaseUrl] = useState("");
   const [aiApiKey, setAiApiKey] = useState("");
   const [aiModel, setAiModel] = useState("");
-  const [aiTimeout, setAiTimeout] = useState(15);
+  const [aiReasoningEffort, setAiReasoningEffort] = useState<ReasoningEffort>("default");
+  const [aiCliBin, setAiCliBin] = useState("");
+  const [aiTimeout, setAiTimeout] = useState(30);
   const [aiPrompt, setAiPrompt] = useState("");
+  const [aiModels, setAiModels] = useState<string[]>([]);
 
   const [busy, setBusy] = useState<string | null>(null);
 
@@ -50,10 +60,13 @@ export function SettingsPage({
     setReceiveIdType(config.feishu.receiveIdType);
     setReceiveId(config.feishu.receiveId);
 
+    setAiProvider(config.ai.provider);
     setAiEnabled(config.ai.enabled);
     setAiBaseUrl(config.ai.baseUrl);
     setAiApiKey("");
     setAiModel(config.ai.model);
+    setAiReasoningEffort(config.ai.reasoningEffort ?? "default");
+    setAiCliBin(config.ai.cliBin);
     setAiTimeout(config.ai.timeoutSeconds);
     setAiPrompt(config.ai.systemPrompt);
   }, [config]);
@@ -154,17 +167,41 @@ export function SettingsPage({
     setBusy("ai-save");
     try {
       const aiPatch: Record<string, unknown> = {
+        provider: aiProvider,
         enabled: aiEnabled,
         baseUrl: aiBaseUrl.trim(),
         model: aiModel.trim(),
-        timeoutSeconds: Number(aiTimeout) || 15,
+        reasoningEffort: aiReasoningEffort,
+        cliBin: aiCliBin.trim(),
+        timeoutSeconds: Number(aiTimeout) || 30,
         systemPrompt: aiPrompt.trim(),
       };
       if (aiApiKey.trim()) aiPatch.apiKey = aiApiKey.trim();
       await api.updateConfig({ ai: aiPatch });
       setAiApiKey("");
-      onToast("AI 研判配置已保存", "ok");
+      onToast("AI 配置已保存", "ok");
       await onReload();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleFetchModels() {
+    setBusy("ai-models");
+    try {
+      const res = await api.listAiModels({
+        provider: aiProvider,
+        baseUrl: aiBaseUrl.trim() || undefined,
+        apiKey: aiApiKey.trim() || undefined,
+      });
+      if (res.ok && res.models.length > 0) {
+        setAiModels(res.models);
+        onToast(`已拉取 ${res.models.length} 个可用模型`, "ok");
+      } else {
+        onToast(res.error || "未获取到模型列表", "err");
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -175,9 +212,21 @@ export function SettingsPage({
   async function handleTestAi() {
     setBusy("ai-test");
     try {
-      const res = await api.testAi();
+      const res = await api.testAi({
+        provider: aiProvider,
+        baseUrl: aiBaseUrl.trim() || undefined,
+        apiKey: aiApiKey.trim() || undefined,
+        model: aiModel.trim(),
+        reasoningEffort: aiReasoningEffort,
+        cliBin: aiCliBin.trim(),
+        timeoutSeconds: aiTimeout,
+      });
       if (res.ok) {
-        onToast(`AI 连通正常（${res.model}）：${res.reply}`, "ok");
+        const effortTag =
+          res.reasoningEffort && res.reasoningEffort !== "default"
+            ? ` · effort=${res.reasoningEffort}`
+            : "";
+        onToast(`AI 连通正常（${res.model}${effortTag}）：${res.reply}`, "ok");
       } else {
         onToast(`AI 连通失败：${res.error}`, "err");
       }
@@ -391,90 +440,209 @@ export function SettingsPage({
       <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
         <div className="flex items-center gap-2">
           <Sparkles className="h-4 w-4 text-blue-600" />
-          <h2 className="text-base font-semibold">AI 重要度研判（可选）</h2>
+          <h2 className="text-base font-semibold">AI 研判与飞书副驾大脑</h2>
         </div>
         <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-          兼容 OpenAI 格式接口；超时或异常时自动降级放行（fail-open），确保不会漏掉重要消息。
+          支持任意 OpenAI 兼容接口（自动兼容 Chat Completions 与 Responses 双协议），也支持免 API Key 直接调用本机 Gemini (agy) 或 Codex CLI 订阅；异常时自动降级，绝不漏消息。
         </p>
 
         <form onSubmit={saveAi} className="mt-4 space-y-4">
           <div className="flex items-center justify-between gap-4 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950">
             <div>
-              <div className="text-sm font-medium">启用 AI 智能过滤与一句话摘要</div>
+              <div className="text-sm font-medium">启用 AI 智能分级、摘要与草稿改写</div>
               <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                对非白名单普通消息做重要度研判，并可在隐私脱敏模式下生成概括。
+                同时服务于「微信通知智能过滤」与「飞书 AI 副驾草稿起草 / 快捷风格改写」。
               </div>
             </div>
             <Switch checked={aiEnabled} onChange={setAiEnabled} />
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-xs text-zinc-500">快捷预设：</span>
-            {AI_PRESETS.map((p) => (
-              <button
-                key={p.label}
-                type="button"
-                onClick={() => {
-                  setAiBaseUrl(p.baseUrl);
-                  setAiModel(p.model);
-                  onToast(`已填入 ${p.label} 预设`);
-                }}
-                className="rounded-full border border-zinc-200 bg-zinc-50 px-3 py-1 text-xs font-medium hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800"
-              >
-                {p.label}
-              </button>
-            ))}
-          </div>
-
-          <div className="grid gap-3 md:grid-cols-3">
+          <div className="grid gap-3 md:grid-cols-4">
             <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium">API Base URL</label>
-              <input
-                value={aiBaseUrl}
-                onChange={(e) => setAiBaseUrl(e.target.value)}
-                placeholder="https://api.openai.com/v1"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
+              <label className="mb-1 block text-xs font-medium">AI 后端来源</label>
+              <select
+                value={aiProvider}
+                onChange={(e) => {
+                  const next = e.target.value as AIProvider;
+                  setAiProvider(next);
+                  if (next === "agy_cli") {
+                    setAiModel("gemini-4-hydrogen-low");
+                    setAiReasoningEffort("low");
+                    if (aiTimeout < 30) setAiTimeout(45);
+                  } else if (next === "codex_cli") {
+                    setAiModel("");
+                    setAiReasoningEffort("low");
+                    if (aiTimeout < 30) setAiTimeout(45);
+                  } else if (!aiBaseUrl) {
+                    setAiBaseUrl("https://api.openai.com/v1");
+                  }
+                }}
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+              >
+                <option value="openai">OpenAI 兼容 API（支持自定义中转，最快 ~1s）</option>
+                <option value="agy_cli">本地 Gemini / Antigravity 订阅（agy CLI，免 API Key）</option>
+                <option value="codex_cli">本地 Codex 订阅（codex exec，免 API Key）</option>
+              </select>
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium">模型名称</label>
-              <input
-                value={aiModel}
-                onChange={(e) => setAiModel(e.target.value)}
-                placeholder="gpt-4o-mini / deepseek-chat"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-          </div>
-
-          <div className="grid gap-3 md:grid-cols-3">
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium">API Key</label>
-              <input
-                type="password"
-                value={aiApiKey}
-                onChange={(e) => setAiApiKey(e.target.value)}
-                placeholder={
-                  config?.ai.hasApiKey
-                    ? `已保存（${config.ai.apiKeyPreview}），留空不变`
-                    : "粘贴 API Key"
-                }
-                autoComplete="new-password"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
+              <label className="mb-1 block text-xs font-medium">推理强度</label>
+              <select
+                value={aiReasoningEffort}
+                onChange={(e) => setAiReasoningEffort(e.target.value as ReasoningEffort)}
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+              >
+                <option value="default">默认（不传参）</option>
+                <option value="none">关闭（none）</option>
+                <option value="minimal">极低（minimal）</option>
+                <option value="low">低（low · 推荐副驾）</option>
+                <option value="medium">中（medium）</option>
+                <option value="high">高（high）</option>
+                <option value="xhigh">极高（xhigh）</option>
+              </select>
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium">超时（秒）</label>
               <input
                 type="number"
                 min={3}
-                max={60}
+                max={180}
                 value={aiTimeout}
                 onChange={(e) => setAiTimeout(Number(e.target.value))}
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
           </div>
+
+          {aiProvider === "openai" ? (
+            <>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-xs text-zinc-500">快捷预设：</span>
+                {AI_PRESETS.map((p) => (
+                  <button
+                    key={p.label}
+                    type="button"
+                    onClick={() => {
+                      setAiBaseUrl(p.baseUrl);
+                      setAiModel(p.model);
+                      onToast(`已填入 ${p.label} 预设`);
+                    }}
+                    className="rounded-full border border-zinc-200 bg-zinc-50 px-3 py-1 text-xs font-medium hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800"
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+
+              <div className="grid gap-3 md:grid-cols-3">
+                <div className="md:col-span-2">
+                  <label className="mb-1 block text-xs font-medium">API Base URL</label>
+                  <input
+                    value={aiBaseUrl}
+                    onChange={(e) => setAiBaseUrl(e.target.value)}
+                    placeholder="https://api.openai.com/v1"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                  <p className="mt-1 text-[11px] text-zinc-400">
+                    按填写地址原样拼接 /models、/chat/completions 或 /responses，多数服务需包含 /v1
+                  </p>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium">模型名称</label>
+                  <div className="flex gap-1.5">
+                    <input
+                      value={aiModel}
+                      onChange={(e) => setAiModel(e.target.value)}
+                      placeholder="gpt-4o-mini / gemini-2.5-flash"
+                      className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                    <button
+                      type="button"
+                      disabled={busy !== null}
+                      onClick={() => void handleFetchModels()}
+                      title="拉取可用模型列表"
+                      className="inline-flex shrink-0 items-center rounded-lg border border-zinc-200 bg-zinc-100 px-2.5 text-xs hover:bg-zinc-200 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+                    >
+                      <ListFilter className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              {aiModels.length > 0 && (
+                <div>
+                  <label className="mb-1 block text-xs text-zinc-500">
+                    从已拉取的可用模型中选择（共 {aiModels.length} 个）：
+                  </label>
+                  <select
+                    value={aiModels.includes(aiModel) ? aiModel : ""}
+                    onChange={(e) => {
+                      if (e.target.value) setAiModel(e.target.value);
+                    }}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  >
+                    <option value="">选择一个模型...</option>
+                    {aiModels.map((m) => (
+                      <option key={m} value={m}>
+                        {m}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
+              <div>
+                <label className="mb-1 block text-xs font-medium">API Key</label>
+                <input
+                  type="password"
+                  value={aiApiKey}
+                  onChange={(e) => setAiApiKey(e.target.value)}
+                  placeholder={
+                    config?.ai.hasApiKey
+                      ? `已保存（${config.ai.apiKeyPreview}），留空不变`
+                      : "粘贴 OpenAI 兼容 API Key"
+                  }
+                  autoComplete="new-password"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+            </>
+          ) : (
+            <div className="grid gap-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 md:grid-cols-2 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+              <div>
+                <label className="mb-1 block text-xs font-medium">
+                  模型名称（留空使用本地订阅默认模型）
+                </label>
+                <input
+                  value={aiModel}
+                  onChange={(e) => setAiModel(e.target.value)}
+                  placeholder={
+                    aiProvider === "agy_cli"
+                      ? "如 gemini-4-hydrogen-low 或留空"
+                      : "留空使用 Codex config.toml 默认模型"
+                  }
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">
+                  可选 CLI 路径覆盖（留空自动查找 {aiProvider === "agy_cli" ? "agy" : "codex"}）
+                </label>
+                <input
+                  value={aiCliBin}
+                  onChange={(e) => setAiCliBin(e.target.value)}
+                  placeholder={aiProvider === "agy_cli" ? "agy" : "codex"}
+                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div className="md:col-span-2 text-[11px] text-emerald-700 dark:text-emerald-300">
+                ✅ 免填 API Key：直接复用本机已登录的{" "}
+                {aiProvider === "agy_cli"
+                  ? "Antigravity / Gemini 订阅（无头低推理耗时 ~5-9s）"
+                  : "Codex CLI 订阅（ephemeral 只读模式，不污染会话列表）"}
+                ；点击「保存 AI 配置」后再点「测试 AI 连通」即可验证。
+              </div>
+            </div>
+          )}
 
           <div>
             <label className="mb-1 block text-xs font-medium">研判系统提示词（System Prompt）</label>

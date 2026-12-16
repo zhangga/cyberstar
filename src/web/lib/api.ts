@@ -2,7 +2,9 @@ import type {
   AppUpgradeSessionView,
   CopilotDraftCounts,
   CopilotDraftRecord,
+  CopilotRewriteStyle,
   CopilotStatusResponse,
+  DaemonServiceStatus,
   DeviceAuthSessionView,
   EventRecord,
   EventStats,
@@ -72,10 +74,41 @@ export const api = {
       { method: "POST", body: JSON.stringify(payload) },
     ),
 
-  testAi: () =>
-    request<{ ok: boolean; model?: string; reply?: string; error?: string }>("/api/ai/test", {
-      method: "POST",
-    }),
+  testAi: (payload?: {
+    provider?: "openai" | "agy_cli" | "codex_cli";
+    baseUrl?: string;
+    apiKey?: string;
+    model?: string;
+    reasoningEffort?: "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+    cliBin?: string;
+    timeoutSeconds?: number;
+  }) =>
+    request<{
+      ok: boolean;
+      provider?: string;
+      model?: string;
+      reasoningEffort?: string;
+      reply?: string;
+      error?: string;
+    }>(
+      "/api/ai/test",
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
+  listAiModels: (payload?: {
+    provider?: "openai" | "agy_cli" | "codex_cli";
+    baseUrl?: string;
+    apiKey?: string;
+  }) =>
+    request<{ ok: boolean; models: string[]; error?: string }>(
+      "/api/ai/models",
+      {
+        method: "POST",
+        body: JSON.stringify(payload ?? {}),
+      },
+    ),
 
   simulateWechat: (payload: {
     sender: string;
@@ -173,6 +206,11 @@ export const api = {
   },
   clearCopilotDrafts: () =>
     request<{ deleted: number }>("/api/copilot/drafts", { method: "DELETE" }),
+  pruneCopilotDrafts: () =>
+    request<{ ok: boolean; deleted: number; retentionHours: number; counts: CopilotDraftCounts }>(
+      "/api/copilot/drafts/prune",
+      { method: "POST" },
+    ),
   scanCopilotUnread: (payload: { dryRun?: boolean } = {}) =>
     request<{
       ok: boolean;
@@ -193,11 +231,20 @@ export const api = {
     senderName?: string;
     messageText?: string;
     sendCard?: boolean;
+    respectDigest?: boolean;
   }) =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>("/api/copilot/simulate", {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+  flushCopilotDigest: (dryRun = false) =>
+    request<{ ok: boolean; count: number; cardMessageId: string; message: string }>(
+      "/api/copilot/digest/flush",
+      {
+        method: "POST",
+        body: JSON.stringify({ dryRun }),
+      },
+    ),
   sendCopilotDraft: (id: number, replyText?: string) =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/send`, {
       method: "POST",
@@ -207,12 +254,23 @@ export const api = {
     request<{ ok: boolean; draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/dismiss`, {
       method: "POST",
     }),
-  regenerateCopilotDraft: (id: number, instruction?: string) =>
+  regenerateCopilotDraft: (
+    id: number,
+    opts: { instruction?: string; style?: CopilotRewriteStyle } = {},
+  ) =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>(
       `/api/copilot/drafts/${id}/regenerate`,
       {
         method: "POST",
-        body: JSON.stringify({ instruction }),
+        body: JSON.stringify(opts),
       },
     ),
+
+  getDaemonServiceStatus: () =>
+    request<{ ok: boolean; service: DaemonServiceStatus }>("/api/system/service"),
+  setDaemonAutostart: (enabled: boolean) =>
+    request<{ ok: boolean; service: DaemonServiceStatus }>("/api/system/service/autostart", {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    }),
 };

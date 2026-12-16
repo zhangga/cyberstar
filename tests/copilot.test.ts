@@ -45,6 +45,12 @@ describe("Feishu Copilot (Phase 2)", () => {
     expect(
       parseFeishuMessageContent("file", JSON.stringify({ file_name: "release-notes.pdf" })),
     ).toBe("[文件] release-notes.pdf");
+    expect(
+      parseFeishuMessageContent("text", JSON.stringify({ text: "@_user_1 请看下 @_all" }), [
+        { key: "@_user_1", id: "ou_me", idType: "open_id", name: "张三" },
+        { key: "@_all", id: "all", idType: "", name: "所有人" },
+      ]),
+    ).toBe("@张三 请看下 @所有人");
     expect(parseFeishuMessageContent("image", "{}")).toBe("[图片]");
   });
 
@@ -67,6 +73,7 @@ describe("Feishu Copilot (Phase 2)", () => {
       cardMessageId: "om_card_1",
       replyMessageId: "",
       status: "pending",
+      digestState: "none",
       errorMessage: "",
       createdAt: "2026-12-15T14:00:01.000Z",
       updatedAt: "2026-12-15T14:00:01.000Z",
@@ -79,9 +86,11 @@ describe("Feishu Copilot (Phase 2)", () => {
     };
     expect(pendingCard.schema).toBe("2.0");
     expect(pendingCard.header.template).toBe("red");
-    expect(pendingCard.body.elements.some((el) => el.tag === "form" && el.name === "copilot_form_7")).toBe(
-      true,
-    );
+    expect(
+      pendingCard.body.elements.some(
+        (el) => el.tag === "form" && Boolean(el.name?.startsWith("copilot_form_7_")),
+      ),
+    ).toBe(true);
 
     const sentCard = FeishuClient.buildCopilotDraftCard(
       { ...baseDraft, status: "sent", replyMessageId: "om_reply_999" },
@@ -206,11 +215,68 @@ describe("Feishu Copilot (Phase 2)", () => {
       const listRes = await app.request("/api/copilot/drafts");
       const listJson = (await listRes.json()) as {
         items: CopilotDraftRecord[];
-        counts: { total: number; sent: number; dismissed: number };
+        counts: { total: number; sent: number; dismissed: number; digestQueued: number };
       };
       expect(listJson.counts.total).toBe(2);
       expect(listJson.counts.sent).toBe(1);
       expect(listJson.counts.dismissed).toBe(1);
+
+      // Simulate draft #3 (low-urgency group message -> queued into digest) + quick rewrite + digest flush + dismiss_digest
+      const sim3Res = await app.request("/api/copilot/simulate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          chatType: "group",
+          chatName: "茶水间闲聊群",
+          senderName: "小陈",
+          messageText: "今天下午茶到了，大家自取哈",
+          sendCard: false,
+          respectDigest: true,
+        }),
+      });
+      const sim3 = ((await sim3Res.json()) as { draft: CopilotDraftRecord }).draft;
+      expect(sim3.urgency).toBe("low");
+      expect(sim3.digestState).toBe("queued");
+
+      // Tone rewrite via card callback ("polite")
+      const rewriteResp = (await rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner_1" },
+        action: {
+          value: { action: "rewrite", style: "polite", draftId: String(sim3.id) },
+        },
+      })) as { toast?: { type: string; content: string }; card?: { data: { schema: string } } };
+      expect(rewriteResp.toast?.type).toBe("success");
+      expect(rewriteResp.toast?.content).toContain("更委婉");
+      expect(rewriteResp.card?.data.schema).toBe("2.0");
+      expect(rt.storage.getCopilotDraft(sim3.id)?.suggestedReply).toContain("感谢");
+
+      // Flush digest queue (dryRun) + dismiss_digest callback
+      const flushRes = await app.request("/api/copilot/digest/flush", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dryRun: true }),
+      });
+      const flushJson = (await flushRes.json()) as { ok: boolean; count: number };
+      expect(flushJson.ok).toBe(true);
+      expect(flushJson.count).toBe(1);
+      expect(rt.storage.getCopilotDraft(sim3.id)?.digestState).toBe("sent");
+
+      const digestDismissResp = (await rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner_1" },
+        action: {
+          value: { action: "dismiss_digest", draftIds: String(sim3.id) },
+        },
+      })) as { toast?: { type: string }; card?: { data: { header: { template: string } } } };
+      expect(digestDismissResp.toast?.type).toBe("info");
+      expect(digestDismissResp.card?.data.header.template).toBe("grey");
+      expect(rt.storage.getCopilotDraft(sim3.id)?.status).toBe("dismissed");
+
+      // Background service status endpoint
+      const svcRes = await app.request("/api/system/service");
+      expect(svcRes.status).toBe(200);
+      const svcJson = (await svcRes.json()) as { ok: boolean; service: { pid: number; logPath: string } };
+      expect(svcJson.ok).toBe(true);
+      expect(svcJson.service.pid).toBeGreaterThan(0);
     } finally {
       await rt.stop();
     }
@@ -316,6 +382,10 @@ describe("Feishu Copilot (Phase 2)", () => {
       expect(scan1.drafts[0].originalText).toContain("上线方案需要你确认");
       expect(scan1.drafts[0].urgency).toBe("high");
 
+      // Second scan while both om_unread_1 and om_unread_2 remain unread must NOT duplicate om_unread_1
+      const scan2 = await rt.copilot.scanUnreadMessages({ dryRun: true });
+      expect(scan2.draftsCreated).toBe(0);
+
       // Default delivery mode ("web_browser") routes real drafts via FeishuWebSender
       const webSendSpy = vi
         .spyOn(rt.feishuWebSender, "sendMessageToChat")
@@ -362,5 +432,401 @@ describe("Feishu Copilot (Phase 2)", () => {
     expect(
       selectBestChatMatch([{ index: 0, text: "研发架构群\n你好" }], "产品小王"),
     ).toBeNull();
+  });
+
+  it("supports OpenAI /responses fallback and keyless agy_cli / codex_cli readiness", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    await rt.start();
+    try {
+      // agy_cli & codex_cli require no API key once enabled
+      rt.configManager.updateFromPatch({ ai: { enabled: true, provider: "agy_cli", apiKey: "" } });
+      expect(rt.ai.isReady()).toBe(true);
+
+      rt.configManager.updateFromPatch({ ai: { enabled: true, provider: "codex_cli", apiKey: "" } });
+      expect(rt.ai.isReady()).toBe(true);
+
+      // openai provider falls back seamlessly from /chat/completions to /responses and forwards reasoning effort
+      rt.configManager.updateFromPatch({
+        ai: {
+          enabled: true,
+          provider: "openai",
+          baseUrl: "https://api.example.com/v1",
+          apiKey: "test-key",
+          model: "gpt-test-responses",
+          reasoningEffort: "medium",
+        },
+      });
+      const fetchSpy = vi
+        .spyOn(globalThis, "fetch")
+        .mockResolvedValueOnce(new Response("chat/completions unsupported", { status: 400 }))
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              output_text: JSON.stringify({
+                should_notify: true,
+                urgency: "high",
+                summary: "产品催促接口评审意见",
+                suggested_reply: "好的，我明早 9 点半前把评审意见发你。",
+                reason: "含明确截止时间",
+              }),
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          ),
+        );
+
+      const res = await rt.ai.draftFeishuReply({
+        chatName: "小王",
+        chatType: "p2p",
+        senderName: "小王",
+        messageText: "明天上午10点前能发我评审意见吗？",
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(2);
+      const chatPayload = JSON.parse(String(fetchSpy.mock.calls[0][1]?.body)) as Record<string, unknown>;
+      expect(chatPayload.reasoning_effort).toBe("medium");
+      expect(chatPayload.temperature).toBeUndefined();
+      expect(String(fetchSpy.mock.calls[1][0])).toContain("/responses");
+      const respPayload = JSON.parse(String(fetchSpy.mock.calls[1][1]?.body)) as {
+        reasoning?: { effort?: string };
+      };
+      expect(respPayload.reasoning?.effort).toBe("medium");
+      expect(res.urgency).toBe("high");
+      expect(res.summary).toBe("产品催促接口评审意见");
+      expect(res.suggestedReply).toContain("9 点半前");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("uses exact OpenAI Base URL for /models and handles HTML responses with a clear error", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    await rt.start();
+    try {
+      // 1) Requests exact baseUrl + /models without mutating path
+      const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+        new Response(JSON.stringify({ data: [{ id: "gpt-4o-mini" }, { id: "claude-3-7-sonnet" }] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        }),
+      );
+      const r1 = await rt.ai.listModels({
+        provider: "openai",
+        baseUrl: "https://api.example.com/v1/",
+        apiKey: "sk-test",
+      });
+      expect(r1.ok).toBe(true);
+      expect(r1.models).toEqual(["claude-3-7-sonnet", "gpt-4o-mini"]);
+      expect(String(fetchSpy.mock.calls[0][0])).toBe("https://api.example.com/v1/models");
+
+      // 2) Non-/v1 root endpoint returning HTML must surface a clear Chinese message (no silent URL rewriting)
+      fetchSpy.mockReset();
+      fetchSpy.mockResolvedValueOnce(
+        new Response("<!doctype html><html><body>Web Portal</body></html>", {
+          status: 200,
+          headers: { "Content-Type": "text/html" },
+        }),
+      );
+      const r2 = await rt.ai.listModels({
+        provider: "openai",
+        baseUrl: "https://api.example.com",
+        apiKey: "sk-test",
+      });
+      expect(fetchSpy).toHaveBeenCalledTimes(1);
+      expect(String(fetchSpy.mock.calls[0][0])).toBe("https://api.example.com/models");
+      expect(r2.ok).toBe(false);
+      expect(r2.error).toContain("网页 HTML");
+      expect(r2.error).toContain("/v1");
+      expect(r2.error).not.toContain("Unexpected token");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("guarantees @me delivery in muted groups, thread replies, and bot mentions with configurable toggles", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    await rt.start();
+    try {
+      rt.configManager.updateFromPatch({
+        feishuCopilot: {
+          excludeMuted: true,
+          scanMutedForMentions: true,
+          includeThreadReplies: true,
+          includeBotMentions: true,
+          includeMentionAll: false,
+          lowUrgencyDigestEnabled: true,
+          maxNewDraftsPerScan: 1,
+        },
+      });
+
+      vi.spyOn(rt.feishuUser, "getSafeStatus").mockReturnValue({
+        authorized: true,
+        userName: "测试用户",
+        openId: "ou_me",
+        email: "me@example.com",
+        scopes: ["offline_access", "im:chat:read", "im:message:readonly"],
+        missingScopes: [],
+        requiredScopes: [],
+        canSendViaOpenApi: false,
+        expiresAt: new Date(Date.now() + 3600_000).toISOString(),
+        refreshExpiresAt: null,
+        hasRefreshToken: true,
+        tokenValid: true,
+        updatedAt: new Date().toISOString(),
+      });
+
+      // Ordinary chat comes first, muted noisy group with @me comes second;
+      // maxNewDraftsPerScan=1 must still prioritize the @me group.
+      vi.spyOn(rt.feishuUser, "listUserChats").mockResolvedValue([
+        {
+          chatId: "oc_normal_p2p",
+          name: "普通单聊",
+          chatType: "p2p",
+          p2pTargetId: "ou_other",
+          external: false,
+          isMuted: false,
+        },
+        {
+          chatId: "oc_muted_group",
+          name: "免打扰大群",
+          chatType: "group",
+          p2pTargetId: "",
+          external: false,
+          isMuted: true,
+        },
+      ]);
+
+      const now = Date.now();
+      vi.spyOn(rt.feishuUser, "listChatMessages").mockImplementation(async (chatId) => {
+        if (chatId === "oc_normal_p2p") {
+          return [
+            {
+              messageId: "om_p2p_chatter",
+              chatId,
+              msgType: "text",
+              text: "周末愉快",
+              senderId: "ou_other",
+              senderType: "user",
+              senderName: "同事甲",
+              createdAtMs: now - 20_000,
+              createdAtIso: new Date(now - 20_000).toISOString(),
+              deleted: false,
+              threadId: "",
+              mentionedMe: false,
+              mentionedAll: false,
+            },
+          ];
+        }
+        return [
+          {
+            messageId: "om_muted_noise",
+            chatId,
+            msgType: "text",
+            text: "群里日常闲聊",
+            senderId: "ou_a",
+            senderType: "user",
+            senderName: "群友A",
+            createdAtMs: now - 30_000,
+            createdAtIso: new Date(now - 30_000).toISOString(),
+            deleted: false,
+            threadId: "",
+            mentionedMe: false,
+            mentionedAll: false,
+          },
+          {
+            messageId: "om_muted_all",
+            chatId,
+            msgType: "text",
+            text: "@所有人 下午大扫除",
+            senderId: "ou_b",
+            senderType: "user",
+            senderName: "行政",
+            createdAtMs: now - 25_000,
+            createdAtIso: new Date(now - 25_000).toISOString(),
+            deleted: false,
+            threadId: "",
+            mentionedMe: false,
+            mentionedAll: true,
+          },
+          {
+            // Old thread root created 3 hours ago, carrying threadId for reply expansion
+            messageId: "om_old_root",
+            chatId,
+            msgType: "text",
+            text: "发布故障排查讨论",
+            senderId: "ou_c",
+            senderType: "user",
+            senderName: "架构师",
+            createdAtMs: now - 3 * 3600_000,
+            createdAtIso: new Date(now - 3 * 3600_000).toISOString(),
+            deleted: false,
+            threadId: "omt_incident_1",
+            mentionedMe: false,
+            mentionedAll: false,
+          },
+          {
+            messageId: "om_bot_alert_me",
+            chatId,
+            msgType: "text",
+            text: "@测试用户 线上服务 CPU 告警",
+            senderId: "cli_alert_bot",
+            senderType: "app",
+            senderName: "告警机器人",
+            createdAtMs: now - 15_000,
+            createdAtIso: new Date(now - 15_000).toISOString(),
+            deleted: false,
+            threadId: "",
+            mentionedMe: true,
+            mentionedAll: false,
+          },
+        ];
+      });
+
+      vi.spyOn(rt.feishuUser, "listThreadMessages").mockResolvedValue([
+        {
+          messageId: "om_thread_at_me",
+          chatId: "oc_muted_group",
+          msgType: "text",
+          text: "@测试用户 话题里帮忙确认一下日志",
+          senderId: "ou_d",
+          senderType: "user",
+          senderName: "研发小李",
+          createdAtMs: now - 10_000,
+          createdAtIso: new Date(now - 10_000).toISOString(),
+          deleted: false,
+          threadId: "omt_incident_1",
+          mentionedMe: true,
+          mentionedAll: false,
+        },
+      ]);
+
+      vi.spyOn(rt.feishuUser, "batchGetReadStatus").mockResolvedValue(
+        new Map([
+          ["om_p2p_chatter", false],
+          ["om_bot_alert_me", false],
+          ["om_thread_at_me", false],
+          ["om_muted_all", false],
+        ]),
+      );
+
+      // Even if AI tries to skip / mark low, @me MUST be forced to pending + high + non-digest
+      vi.spyOn(rt.ai, "draftFeishuReply").mockResolvedValue({
+        shouldNotify: false,
+        urgency: "low",
+        summary: "测试摘要",
+        suggestedReply: "收到，我马上看。",
+        reason: "AI 原本想忽略",
+      });
+
+      const scan1 = await rt.copilot.scanUnreadMessages({ dryRun: true });
+      expect(scan1.ok).toBe(true);
+      expect(scan1.draftsCreated).toBe(1);
+      const draft = scan1.drafts[0];
+      expect(draft.chatId).toBe("oc_muted_group");
+      expect(draft.status).toBe("pending");
+      expect(draft.urgency).toBe("high");
+      expect(draft.digestState).toBe("none");
+      expect(draft.aiReason).toContain("[@我·免打扰群]");
+      // Contains both bot @me and thread reply @me, but NOT muted noise or @all
+      expect(draft.originalText).toContain("线上服务 CPU 告警");
+      expect(draft.originalText).toContain("话题里帮忙确认一下日志");
+      expect(draft.originalText).not.toContain("群里日常闲聊");
+      expect(draft.originalText).not.toContain("下午大扫除");
+
+      // Card 2.0 highlights @me explicitly in header
+      const card = FeishuClient.buildCopilotDraftCard(draft, "feishu") as {
+        header: { template: string; title: { content: string } };
+      };
+      expect(card.header.template).toBe("red");
+      expect(card.header.title.content).toContain("🔔 @我");
+
+      // Turning on includeMentionAll picks up @所有人 in muted group on next scan
+      rt.configManager.updateFromPatch({
+        feishuCopilot: { includeMentionAll: true, maxNewDraftsPerScan: 5 },
+      });
+      const scan2 = await rt.copilot.scanUnreadMessages({ dryRun: true });
+      const allDraft = scan2.drafts.find((d) => d.chatId === "oc_muted_group");
+      expect(allDraft).toBeDefined();
+      expect(allDraft?.urgency).toBe("high");
+      expect(allDraft?.aiReason).toContain("[@所有人·免打扰群]");
+      expect(allDraft?.originalText).toContain("下午大扫除");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("prunes expired copilot drafts by TTL while keeping seen message IDs to prevent re-creation", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    await rt.start();
+    const app = createApp(rt);
+
+    try {
+      const oldIso = new Date(Date.now() - 36 * 3600_000).toISOString();
+      const freshIso = new Date(Date.now() - 2 * 3600_000).toISOString();
+
+      const oldDraft = rt.storage.insertCopilotDraft({
+        feishuMessageId: "om_expired_1",
+        chatId: "oc_1",
+        chatName: "旧群",
+        chatType: "group",
+        senderId: "ou_1",
+        senderName: "旧同事",
+        originalText: "36小时前的消息",
+        messageCreatedAt: oldIso,
+        urgency: "normal",
+        aiSummary: "旧摘要",
+        aiReason: "",
+        suggestedReply: "收到",
+        editedReply: "",
+        cardMessageId: "",
+        replyMessageId: "",
+        status: "pending",
+        errorMessage: "",
+        createdAt: oldIso,
+        updatedAt: oldIso,
+      });
+
+      const freshDraft = rt.storage.insertCopilotDraft({
+        feishuMessageId: "om_fresh_2",
+        chatId: "oc_2",
+        chatName: "新群",
+        chatType: "group",
+        senderId: "ou_2",
+        senderName: "新同事",
+        originalText: "2小时前的消息",
+        messageCreatedAt: freshIso,
+        urgency: "normal",
+        aiSummary: "新摘要",
+        aiReason: "",
+        suggestedReply: "好的",
+        editedReply: "",
+        cardMessageId: "",
+        replyMessageId: "",
+        status: "pending",
+        errorMessage: "",
+        createdAt: freshIso,
+        updatedAt: freshIso,
+      });
+
+      rt.configManager.updateFromPatch({ feishuCopilot: { draftRetentionHours: 24 } });
+
+      const res = await app.request("/api/copilot/drafts/prune", { method: "POST" });
+      expect(res.status).toBe(200);
+      const json = (await res.json()) as {
+        ok: boolean;
+        deleted: number;
+        retentionHours: number;
+        counts: { total: number };
+      };
+      expect(json.ok).toBe(true);
+      expect(json.deleted).toBe(1);
+      expect(json.retentionHours).toBe(24);
+      expect(json.counts.total).toBe(1);
+
+      expect(rt.storage.getCopilotDraft(oldDraft.id)).toBeNull();
+      expect(rt.storage.getCopilotDraft(freshDraft.id)).not.toBeNull();
+      // Expired draft's message ID must remain in seen table so scan will not recreate it
+      expect(rt.storage.hasCopilotDraftByMessageId("om_expired_1")).toBe(true);
+    } finally {
+      await rt.stop();
+    }
   });
 });

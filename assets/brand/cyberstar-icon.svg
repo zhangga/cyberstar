@@ -1,0 +1,134 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>CyberStar Brand Icon (V2 Simplified)</title>
+  <defs>
+    <!-- Pure deep cosmic obsidian backdrop -->
+    <radialGradient id="cs2-bg" cx="46%" cy="42%" r="70%">
+      <stop offset="0%" stop-color="#13224D" />
+      <stop offset="48%" stop-color="#0A1128" />
+      <stop offset="100%" stop-color="#050815" />
+    </radialGradient>
+
+    <!-- Subtle squircle rim -->
+    <linearGradient id="cs2-tile-rim" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.38" />
+      <stop offset="52%" stop-color="#3B82F6" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0.34" />
+    </linearGradient>
+
+    <!-- Soft ambient glow behind center -->
+    <radialGradient id="cs2-aura" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.32" />
+      <stop offset="52%" stop-color="#6366F1" stop-opacity="0.14" />
+      <stop offset="100%" stop-color="#050815" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Smooth translucent-satin C-arc gradient (cyan -> cobalt -> violet) -->
+    <linearGradient id="cs2-c-grad" x1="16%" y1="12%" x2="84%" y2="88%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="34%" stop-color="#38BDF8" />
+      <stop offset="68%" stop-color="#4F7DFF" />
+      <stop offset="100%" stop-color="#8B7CF6" />
+    </linearGradient>
+
+    <!-- Soft top-left edge highlight along C-arc -->
+    <linearGradient id="cs2-c-sheen" x1="12%" y1="10%" x2="68%" y2="78%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.78" />
+      <stop offset="45%" stop-color="#A5F3FC" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0" />
+    </linearGradient>
+
+    <!-- 4-quadrant luminous concave star gradients (matching V2 master render) -->
+    <linearGradient id="cs2-q-tl" x1="15%" y1="15%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#BAE6FD" />
+    </linearGradient>
+    <linearGradient id="cs2-q-tr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#60A5FA" />
+    </linearGradient>
+    <linearGradient id="cs2-q-bl" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#BAE6FD" />
+      <stop offset="100%" stop-color="#60A5FA" />
+    </linearGradient>
+    <linearGradient id="cs2-q-br" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#818CF8" />
+      <stop offset="100%" stop-color="#6366F1" />
+    </linearGradient>
+
+    <!-- Center core soft white starlight -->
+    <radialGradient id="cs2-core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.92" />
+      <stop offset="50%" stop-color="#E0F7FF" stop-opacity="0.35" />
+      <stop offset="100%" stop-color="#67E8F9" stop-opacity="0" />
+    </radialGradient>
+
+    <!-- Single glowing cyan-to-violet pearl satellite orb -->
+    <radialGradient id="cs2-node" cx="32%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#67E8F9" />
+      <stop offset="75%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </radialGradient>
+
+    <filter id="cs2-glow" x="-30%" y="-30%" width="160%" height="160%">
+      <feGaussianBlur stdDeviation="10" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+    <filter id="cs2-glow-sm" x="-40%" y="-40%" width="180%" height="180%">
+      <feGaussianBlur stdDeviation="5" result="blur" />
+      <feMerge>
+        <feMergeNode in="blur" />
+        <feMergeNode in="SourceGraphic" />
+      </feMerge>
+    </filter>
+  </defs>
+
+  <!-- App Icon Container -->
+  <rect x="0" y="0" width="512" height="512" rx="116" fill="url(#cs2-bg)" />
+  <rect x="2" y="2" width="508" height="508" rx="114" stroke="url(#cs2-tile-rim)" stroke-width="3" />
+
+  <!-- Ambient Starlight Aura -->
+  <circle cx="256" cy="256" r="176" fill="url(#cs2-aura)" />
+
+  <!-- 1. Sleek Minimal C-Shaped Orbital Shield Ring (-54° to +28°) -->
+  <g>
+    <path
+      d="M 334.8 147.6 A 134 134 0 1 0 374.3 318.9"
+      stroke="url(#cs2-c-grad)"
+      stroke-width="34"
+      stroke-linecap="round"
+      opacity="0.22"
+      filter="url(#cs2-glow)"
+    />
+    <path
+      d="M 334.8 147.6 A 134 134 0 1 0 374.3 318.9"
+      stroke="url(#cs2-c-grad)"
+      stroke-width="28"
+      stroke-linecap="round"
+    />
+    <path
+      d="M 326 136 A 144 144 0 0 0 120 304"
+      stroke="url(#cs2-c-sheen)"
+      stroke-width="3.2"
+      stroke-linecap="round"
+    />
+  </g>
+
+  <!-- 2. Pure Concave 4-Point Polar Star (smooth 4-quadrant luminous sheen) -->
+  <g filter="url(#cs2-glow-sm)">
+    <path d="M 256 156 C 246 220 220 246 156 256 L 256 256 Z" fill="url(#cs2-q-tl)" />
+    <path d="M 256 156 C 266 220 292 246 356 256 L 256 256 Z" fill="url(#cs2-q-tr)" />
+    <path d="M 156 256 C 220 266 246 292 256 356 L 256 256 Z" fill="url(#cs2-q-bl)" />
+    <path d="M 356 256 C 292 266 266 292 256 356 L 256 256 Z" fill="url(#cs2-q-br)" />
+    <circle cx="256" cy="256" r="30" fill="url(#cs2-core)" />
+  </g>
+
+  <!-- 3. Single Luminous Converging Signal Orb at Upper-Right Opening -->
+  <g filter="url(#cs2-glow-sm)">
+    <circle cx="388" cy="196" r="18" fill="url(#cs2-node)" />
+    <circle cx="382.5" cy="190.5" r="4.8" fill="#FFFFFF" opacity="0.88" />
+  </g>
+</svg>

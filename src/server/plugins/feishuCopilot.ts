@@ -1,12 +1,14 @@
 import crypto from "node:crypto";
+import fs from "node:fs";
 import * as lark from "@larksuiteoapi/node-sdk";
 import type {
   CopilotChatType,
   CopilotDraftRecord,
+  CopilotRewriteStyle,
   CopilotStatusResponse,
 } from "../../shared/schemas.js";
 import type { ConfigManager } from "../config.js";
-import type { AITriageClient } from "../core/ai.js";
+import { getRewriteStyleMeta, type AITriageClient } from "../core/ai.js";
 import type { EventBus } from "../core/bus.js";
 import { FeishuAPIError, FeishuClient } from "../core/feishu.js";
 import type { FeishuUserClient, FeishuUserMessageItem } from "../core/feishuUser.js";
@@ -77,6 +79,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
   private scanInFlight: Promise<CopilotScanResult> | null = null;
   private lastScanAt: string | null = null;
   private lastScanSummary = "尚未执行扫描";
+  private lastDigestAt: string | null = null;
+  private lastDigestMs = 0;
 
   constructor(
     configManager: ConfigManager,
@@ -126,6 +130,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       counts: this.storage.getCopilotDraftCounts(),
       lastScanAt: this.lastScanAt,
       lastScanSummary: this.lastScanSummary,
+      lastDigestAt: this.lastDigestAt,
       redirectCallbackUrl,
     };
   }
@@ -264,6 +269,43 @@ export class FeishuCopilotPlugin extends BasePlugin {
       };
     }
 
+    const actionKind =
+      String(actionValue.action ?? "") ||
+      (actionName.startsWith("btn_send_") || "reply_text" in formValue ? "send_reply" : "");
+
+    if (actionKind === "dismiss_digest") {
+      const rawIds = String(actionValue.draftIds ?? "")
+        .split(",")
+        .map((s) => Number.parseInt(s.trim(), 10))
+        .filter((n) => Number.isFinite(n) && n > 0);
+      const updatedList: CopilotDraftRecord[] = [];
+      for (const id of rawIds) {
+        const d = this.storage.getCopilotDraft(id);
+        if (!d) continue;
+        const u =
+          d.status === "pending"
+            ? this.storage.updateCopilotDraft(id, {
+                status: "dismissed",
+                digestState: "sent",
+                errorMessage: "",
+              })!
+            : d;
+        updatedList.push(u);
+      }
+      this.bus.emit({ type: "copilot", data: { event: "digest_dismissed", draftIds: rawIds } });
+      const { host, port } = this.configManager.config.server;
+      return {
+        toast: { type: "info", content: `已忽略汇总中的 ${updatedList.length} 条低优消息` },
+        card: {
+          type: "raw",
+          data: FeishuClient.buildCopilotDigestCard(updatedList, {
+            consoleUrl: `http://${host}:${port}`,
+            dismissed: true,
+          }),
+        },
+      };
+    }
+
     // Resolve draft ID from actionName ("btn_send_12"), actionValue.draftId, or cardMessageId
     let draftId = Number(actionValue.draftId ?? 0);
     if (!Number.isFinite(draftId) || draftId <= 0) {
@@ -281,9 +323,34 @@ export class FeishuCopilotPlugin extends BasePlugin {
       };
     }
 
-    const actionKind =
-      String(actionValue.action ?? "") ||
-      (actionName.startsWith("btn_send_") || "reply_text" in formValue ? "send_reply" : "");
+    if (actionKind === "rewrite") {
+      const rawStyle = String(actionValue.style ?? "");
+      const style: CopilotRewriteStyle =
+        rawStyle === "concise" || rawStyle === "polite" || rawStyle === "defer"
+          ? rawStyle
+          : "concise";
+      const styleMeta = getRewriteStyleMeta(style);
+
+      // If LLM is enabled, run asynchronously to stay well under Feishu's 3-second callback timeout,
+      // then patch the card in-place with the newly generated draft.
+      if (this.ai.isReady()) {
+        void this.regenerateDraft(draft.id, undefined, style).catch(() => {});
+        return {
+          toast: { type: "info", content: `正在按「${styleMeta.label}」风格重写草稿...` },
+        };
+      }
+
+      const updated = await this.regenerateDraft(draft.id, undefined, style, {
+        skipPatchCard: true,
+      });
+      return {
+        toast: { type: "success", content: `已切换为「${styleMeta.label}」风格草稿` },
+        card: {
+          type: "raw",
+          data: FeishuClient.buildCopilotDraftCard(updated, feishuCfg.domain),
+        },
+      };
+    }
 
     if (actionKind === "dismiss") {
       const updated = await this.dismissDraft(draft.id, { skipPatchCard: true });
@@ -494,6 +561,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
   async regenerateDraft(
     draftId: number,
     extraInstruction?: string,
+    rewriteStyle?: CopilotRewriteStyle,
+    opts: { skipPatchCard?: boolean } = {},
   ): Promise<CopilotDraftRecord> {
     const draft = this.storage.getCopilotDraft(draftId);
     if (!draft) {
@@ -508,6 +577,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       urgentKeywords: this.configManager.config.filters.urgentKeywords,
       customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
       extraInstruction,
+      rewriteStyle,
     });
 
     const updated = this.storage.updateCopilotDraft(draft.id, {
@@ -520,7 +590,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
       errorMessage: "",
     })!;
 
-    if (updated.cardMessageId && updated.status === "pending" && this.feishu.isConfigured()) {
+    if (
+      !opts.skipPatchCard &&
+      updated.cardMessageId &&
+      updated.status === "pending" &&
+      this.feishu.isConfigured()
+    ) {
       try {
         await this.feishu.patchCard(
           updated.cardMessageId,
@@ -533,6 +608,79 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
+  }
+
+  /**
+   * Flush all queued low-urgency drafts into a single batched Feishu Digest card.
+   */
+  async flushLowUrgencyDigest(opts: { dryRun?: boolean } = {}): Promise<{
+    ok: boolean;
+    count: number;
+    cardMessageId: string;
+    message: string;
+  }> {
+    const queued = this.storage.listQueuedDigestDrafts(30);
+    if (queued.length === 0) {
+      return {
+        ok: true,
+        count: 0,
+        cardMessageId: "",
+        message: "当前没有待汇总的低优未读消息",
+      };
+    }
+
+    let cardMessageId = "";
+    const { host, port } = this.configManager.config.server;
+    if (!opts.dryRun && this.feishu.canSend()) {
+      if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
+        this.ensureWsConnected();
+      }
+      const card = FeishuClient.buildCopilotDigestCard(queued, {
+        consoleUrl: `http://${host}:${port}`,
+      });
+      cardMessageId = await this.feishu.sendCard(card);
+    }
+
+    for (const d of queued) {
+      this.storage.updateCopilotDraft(d.id, {
+        digestState: "sent",
+        ...(cardMessageId && !d.cardMessageId ? { cardMessageId } : {}),
+      });
+    }
+
+    this.lastDigestMs = Date.now();
+    this.lastDigestAt = new Date(this.lastDigestMs).toISOString();
+    this.bus.emit({
+      type: "copilot",
+      data: { event: "digest_flushed", count: queued.length, cardMessageId },
+    });
+
+    return {
+      ok: true,
+      count: queued.length,
+      cardMessageId,
+      message: `已将 ${queued.length} 条低优未读合并推送为 1 张汇总摘要卡`,
+    };
+  }
+
+  pruneExpiredDrafts(): { deletedDrafts: number; retentionHours: number } {
+    const cfg = this.configManager.config.feishuCopilot;
+    const retentionHours = cfg.draftRetentionHours;
+    if (retentionHours <= 0) {
+      return { deletedDrafts: 0, retentionHours: 0 };
+    }
+    const minSeenHours = Math.max(168, Math.ceil(cfg.lookbackMinutes / 60) + 2);
+    const { deletedDrafts } = this.storage.pruneExpiredCopilotDrafts(
+      retentionHours,
+      minSeenHours,
+    );
+    if (deletedDrafts > 0) {
+      this.bus.emit({
+        type: "copilot",
+        data: { event: "drafts_pruned", deleted: deletedDrafts, retentionHours },
+      });
+    }
+    return { deletedDrafts, retentionHours };
   }
 
   // ---- Unread message scanner (User identity: covers all P2P & groups without bot membership) ----
@@ -574,6 +722,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     const cfg = this.configManager.config.feishuCopilot;
+    this.pruneExpiredDrafts();
     const types: CopilotChatType[] = [];
     if (cfg.includeP2P) types.push("p2p");
     if (cfg.includeGroups) types.push("group");
@@ -581,23 +730,31 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const botOpenId = await this.resolveBotOpenId();
     const ignoredSet = new Set(cfg.ignoredChatIds.map((s) => s.trim()).filter(Boolean));
+    const keepMutedLimit =
+      cfg.excludeMuted && cfg.scanMutedForMentions && cfg.includeGroups
+        ? Math.min(20, Math.max(cfg.maxChatsPerScan, 10))
+        : 0;
 
     const chats = await this.feishuUser.listUserChats({
       types,
       pageSize: cfg.maxChatsPerScan,
       excludeMuted: cfg.excludeMuted,
+      keepMutedLimit,
     });
 
     const eligibleChats = chats.filter(
       (c) => !ignoredSet.has(c.chatId) && (!botOpenId || c.p2pTargetId !== botOpenId),
     );
 
-    const lookbackStartSec = Math.floor((Date.now() - cfg.lookbackMinutes * 60_000) / 1000);
+    const lookbackStartMs = Date.now() - cfg.lookbackMinutes * 60_000;
+    const isMentionHit = (m: FeishuUserMessageItem): boolean =>
+      Boolean(m.mentionedMe || (cfg.includeMentionAll && m.mentionedAll));
 
     type ChatCandidate = {
       chat: (typeof eligibleChats)[number];
       allRecent: FeishuUserMessageItem[];
       candidates: FeishuUserMessageItem[];
+      hasMentionCandidate: boolean;
     };
 
     const chatCandidates: ChatCandidate[] = [];
@@ -605,25 +762,63 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     for (const chat of eligibleChats) {
       try {
-        const msgs = await this.feishuUser.listChatMessages(chat.chatId, {
+        // Fetch latest N messages without start_time so recent thread roots created earlier
+        // still expose their thread_id for reply expansion; filter candidates by lookbackStartMs below.
+        const rootMsgs = await this.feishuUser.listChatMessages(chat.chatId, {
           pageSize: cfg.messagesPerChat,
-          startTimeSec: lookbackStartSec,
+          onlyThreadRoots: !cfg.includeThreadReplies,
         });
+
+        const msgById = new Map<string, FeishuUserMessageItem>();
+        for (const m of rootMsgs) {
+          msgById.set(m.messageId, m);
+        }
+
+        // Expand replies inside recent threads so @me mentions inside threads are never missed
+        if (cfg.includeThreadReplies) {
+          const threadIds = Array.from(
+            new Set(rootMsgs.map((m) => m.threadId).filter(Boolean)),
+          ).slice(0, 4);
+          for (const tid of threadIds) {
+            try {
+              const threadMsgs = await this.feishuUser.listThreadMessages(tid, chat.chatId, {
+                pageSize: 10,
+              });
+              for (const tm of threadMsgs) {
+                if (!msgById.has(tm.messageId)) {
+                  msgById.set(tm.messageId, tm);
+                }
+              }
+            } catch {
+              // Ignore per-thread fetch errors so other messages remain unaffected
+            }
+          }
+        }
+
         // Sort ascending by time for clean context building
-        const asc = [...msgs].sort((a, b) => a.createdAtMs - b.createdAtMs);
+        const asc = Array.from(msgById.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
         const candidates = asc.filter((m) => {
           if (m.deleted) return false;
           if (m.msgType === "system") return false;
           if (!m.text.trim()) return false;
+          if (m.createdAtMs < lookbackStartMs) return false;
           if (auth.openId && m.senderId === auth.openId) return false;
           if (botOpenId && m.senderId === botOpenId) return false;
-          if (m.senderType && m.senderType !== "user") return false;
           if (this.storage.hasCopilotDraftByMessageId(m.messageId)) return false;
+
+          const mentionHit = isMentionHit(m);
+          if (m.senderType && m.senderType !== "user") {
+            if (!(cfg.includeBotMentions && mentionHit)) return false;
+          }
+          if (chat.isMuted) {
+            if (!(cfg.scanMutedForMentions && mentionHit)) return false;
+          }
           return true;
         });
 
         if (candidates.length > 0) {
-          chatCandidates.push({ chat, allRecent: asc, candidates });
+          const hasMentionCandidate = candidates.some((m) => isMentionHit(m));
+          chatCandidates.push({ chat, allRecent: asc, candidates, hasMentionCandidate });
           for (const c of candidates) allCandidateIds.push(c.messageId);
         }
       } catch (err) {
@@ -642,6 +837,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (allCandidateIds.length > 0) {
       const readMap = await this.feishuUser.batchGetReadStatus(allCandidateIds);
 
+      // Process chats containing @me / @all hits FIRST so maxNewDraftsPerScan never crowds them out
+      chatCandidates.sort((a, b) => Number(b.hasMentionCandidate) - Number(a.hasMentionCandidate));
+
       for (const entry of chatCandidates) {
         if (draftsCreated >= cfg.maxNewDraftsPerScan) break;
 
@@ -649,8 +847,20 @@ export class FeishuCopilotPlugin extends BasePlugin {
         if (unreadInChat.length === 0) continue;
 
         unreadFound += unreadInChat.length;
-        // Group consecutive unread bubbles in the same chat into one draft card anchored on the latest unread message
-        const anchor = unreadInChat[unreadInChat.length - 1];
+        const directMentionMsgs = unreadInChat.filter((m) => m.mentionedMe);
+        const mentionAllMsgs = cfg.includeMentionAll
+          ? unreadInChat.filter((m) => m.mentionedAll)
+          : [];
+        const hasDirectMention = directMentionMsgs.length > 0;
+        const hasMentionAllHit = mentionAllMsgs.length > 0;
+        const isForceMention = hasDirectMention || hasMentionAllHit;
+
+        // Anchor on the latest mention message if any, otherwise the latest unread message
+        const anchor =
+          (directMentionMsgs[directMentionMsgs.length - 1] ??
+            mentionAllMsgs[mentionAllMsgs.length - 1]) ||
+          unreadInChat[unreadInChat.length - 1];
+
         const combinedText =
           unreadInChat.length === 1
             ? anchor.text
@@ -665,6 +875,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
           isSelf: Boolean(auth.openId && m.senderId === auth.openId),
         }));
 
+        const mentionHint = hasDirectMention
+          ? `对方在消息中明确 @了用户本人${entry.chat.isMuted ? "（免打扰群因 @我 强制放行）" : ""}`
+          : hasMentionAllHit
+            ? `对方在消息中 @了所有人${entry.chat.isMuted ? "（免打扰群因 @所有人 放行）" : ""}`
+            : "";
+
         const aiRes = await this.ai.draftFeishuReply({
           chatName: entry.chat.name,
           chatType: entry.chat.chatType,
@@ -673,13 +889,27 @@ export class FeishuCopilotPlugin extends BasePlugin {
           recentContext,
           urgentKeywords: this.configManager.config.filters.urgentKeywords,
           customSystemPrompt: cfg.systemPrompt,
+          mentionHint,
         });
 
         const nowIso = new Date().toISOString();
-        const shouldNotify = aiRes.shouldNotify;
+        // Hard guarantee: @me (and optional @all) are NEVER suppressed by AI or buried in digest queue
+        const shouldNotify = isForceMention ? true : aiRes.shouldNotify;
+        const finalUrgency = isForceMention ? "high" : aiRes.urgency;
         if (!shouldNotify) {
           skippedByAi += 1;
         }
+        const deferToDigest =
+          !isForceMention &&
+          shouldNotify &&
+          finalUrgency === "low" &&
+          cfg.lowUrgencyDigestEnabled;
+
+        const mentionPrefix = hasDirectMention
+          ? `[@我${entry.chat.isMuted ? "·免打扰群" : ""}] `
+          : hasMentionAllHit
+            ? `[@所有人${entry.chat.isMuted ? "·免打扰群" : ""}] `
+            : "";
 
         let draft = this.storage.insertCopilotDraft({
           feishuMessageId: anchor.messageId,
@@ -690,20 +920,32 @@ export class FeishuCopilotPlugin extends BasePlugin {
           senderName: anchor.senderName || entry.chat.name,
           originalText: combinedText,
           messageCreatedAt: anchor.createdAtIso,
-          urgency: aiRes.urgency,
+          urgency: finalUrgency,
           aiSummary: aiRes.summary,
-          aiReason: shouldNotify ? aiRes.reason : `AI 判定低噪跳过：${aiRes.reason}`,
+          aiReason: shouldNotify
+            ? deferToDigest
+              ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）`
+              : `${mentionPrefix}${aiRes.reason}`
+            : `AI 判定低噪跳过：${aiRes.reason}`,
           suggestedReply: aiRes.suggestedReply,
           editedReply: "",
           cardMessageId: "",
           replyMessageId: "",
           status: shouldNotify ? "pending" : "dismissed",
+          digestState: deferToDigest ? "queued" : "none",
           errorMessage: "",
           createdAt: nowIso,
           updatedAt: nowIso,
         });
 
-        if (shouldNotify && !opts.dryRun && this.feishu.canSend()) {
+        // Mark ALL grouped unread message IDs as seen so earlier messages in the same batch
+        // will never trigger duplicate drafts on the next poll cycle.
+        this.storage.markCopilotMessagesSeen(
+          unreadInChat.map((m) => m.messageId),
+          draft.id,
+        );
+
+        if (shouldNotify && !deferToDigest && !opts.dryRun && this.feishu.canSend()) {
           try {
             const card = FeishuClient.buildCopilotDraftCard(
               draft,
@@ -754,6 +996,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     senderName?: string;
     messageText?: string;
     sendCard?: boolean;
+    respectDigest?: boolean;
   }): Promise<CopilotDraftRecord> {
     const chatType: CopilotChatType = input.chatType === "group" ? "group" : "p2p";
     const senderName = (input.senderName ?? "").trim() || "产品经理小王";
@@ -772,6 +1015,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
       customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
     });
 
+    const cfg = this.configManager.config.feishuCopilot;
+    const deferToDigest = Boolean(
+      input.respectDigest && aiRes.urgency === "low" && cfg.lowUrgencyDigestEnabled,
+    );
+
     const nowIso = new Date().toISOString();
     let draft = this.storage.insertCopilotDraft({
       feishuMessageId: `sim_${crypto.randomBytes(8).toString("hex")}`,
@@ -784,18 +1032,19 @@ export class FeishuCopilotPlugin extends BasePlugin {
       messageCreatedAt: nowIso,
       urgency: aiRes.urgency,
       aiSummary: aiRes.summary,
-      aiReason: aiRes.reason,
+      aiReason: deferToDigest ? `${aiRes.reason}（低优已收入定时汇总队列）` : aiRes.reason,
       suggestedReply: aiRes.suggestedReply,
       editedReply: "",
       cardMessageId: "",
       replyMessageId: "",
       status: "pending",
+      digestState: deferToDigest ? "queued" : "none",
       errorMessage: "",
       createdAt: nowIso,
       updatedAt: nowIso,
     });
 
-    const shouldSendCard = input.sendCard !== false;
+    const shouldSendCard = input.sendCard !== false && !deferToDigest;
     if (shouldSendCard && this.feishu.canSend()) {
       // Ensure WSClient is up so clicking the card buttons works immediately
       if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
@@ -817,7 +1066,20 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
   protected override async runLoop(signal: AbortSignal): Promise<void> {
     this.ensureWsConnected();
+    this.pruneExpiredDrafts();
     this.touchHeartbeat();
+
+    // Gently pre-warm silent headless Feishu Web session if user already logged in before
+    const initCfg = this.configManager.config.feishuCopilot;
+    if (
+      this.resolveDeliveryChannel() === "web_browser" &&
+      initCfg.webHeadlessSend &&
+      !initCfg.webCdpUrl.trim() &&
+      fs.existsSync(this.webSender.profileDir) &&
+      this.webSender.getStatus().state === "closed"
+    ) {
+      void this.webSender.switchToHeadless().catch(() => {});
+    }
 
     while (!signal.aborted) {
       const cfg = this.configManager.config.feishuCopilot;
@@ -837,6 +1099,17 @@ export class FeishuCopilotPlugin extends BasePlugin {
         try {
           const res = await this.scanUnreadMessages();
           this.lastError = null;
+
+          // Flush queued low-urgency digest automatically when interval elapses
+          if (cfg.lowUrgencyDigestEnabled) {
+            const intervalMs = Math.max(5, cfg.digestIntervalMinutes) * 60_000;
+            if (this.lastDigestMs === 0) {
+              this.lastDigestMs = Date.now();
+            } else if (Date.now() - this.lastDigestMs >= intervalMs) {
+              await this.flushLowUrgencyDigest().catch(() => {});
+            }
+          }
+
           this.statusMessage = `${res.message}（WS 长连接：${this.getWsState().wsState}）`;
           this.touchHeartbeat();
         } catch (err) {

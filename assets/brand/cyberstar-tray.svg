@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" width="24" height="24" fill="none">
+  <title>CyberStar Monochrome Tray Icon (V2 Simplified)</title>
+  <!-- 1. Clean C-shaped orbital arc (-54° to +28°) -->
+  <path
+    d="M 16.9 5.3 A 8.3 8.3 0 1 0 19.3 15.9"
+    stroke="currentColor"
+    stroke-width="2.2"
+    stroke-linecap="round"
+  />
+  <!-- 2. Pure concave 4-point digital star -->
+  <path
+    d="M 12 6.0 C 12.6 9.8 14.2 11.4 18.0 12 C 14.2 12.6 12.6 14.2 12 18.0 C 11.4 14.2 9.8 12.6 6.0 12 C 9.8 11.4 11.4 9.8 12 6.0 Z"
+    fill="currentColor"
+  />
+  <!-- 3. Single orbital signal node -->
+  <circle cx="20.0" cy="8.5" r="1.65" fill="currentColor" />
+</svg>

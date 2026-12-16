@@ -62,6 +62,13 @@ export interface FeishuUserChatItem {
   isMuted?: boolean;
 }
 
+export interface FeishuMessageMention {
+  key: string;
+  id: string;
+  idType: string;
+  name: string;
+}
+
 export interface FeishuUserMessageItem {
   messageId: string;
   chatId: string;
@@ -74,6 +81,9 @@ export interface FeishuUserMessageItem {
   createdAtIso: string;
   deleted: boolean;
   threadId: string;
+  mentions?: FeishuMessageMention[];
+  mentionedMe?: boolean;
+  mentionedAll?: boolean;
 }
 
 function accountsBaseUrl(domain: FeishuDomain): string {
@@ -100,15 +110,95 @@ function scopeHintForCode(code: number, msg: string): string {
   return "";
 }
 
+function applyMentionReplacements(text: string, mentions?: FeishuMessageMention[]): string {
+  if (!text || !mentions || mentions.length === 0) return text;
+  let out = text;
+  for (const m of mentions) {
+    if (!m.key) continue;
+    const label = m.name.trim()
+      ? `@${m.name.trim()}`
+      : m.key === "@_all" || m.id === "all"
+        ? "@所有人"
+        : m.key;
+    out = out.split(m.key).join(label);
+  }
+  return out;
+}
+
+function extractPostAtMentions(rawContent: string): FeishuMessageMention[] {
+  if (!rawContent) return [];
+  const found: FeishuMessageMention[] = [];
+  try {
+    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+    const walkRows = (rows: unknown) => {
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        for (const node of row) {
+          if (!node || typeof node !== "object") continue;
+          const n = node as Record<string, unknown>;
+          if (n.tag !== "at") continue;
+          const uid = String(n.user_id ?? "").trim();
+          const uname = String(n.user_name ?? "").trim();
+          if (uid) {
+            found.push({
+              key: uid === "all" ? "@_all" : "",
+              id: uid,
+              idType: uid === "all" ? "" : "open_id",
+              name: uname || (uid === "all" ? "所有人" : ""),
+            });
+          }
+        }
+      }
+    };
+    if (Array.isArray(parsed.content)) {
+      walkRows(parsed.content);
+    } else {
+      const locale = (parsed.zh_cn ?? parsed.en_us ?? Object.values(parsed)[0]) as
+        | Record<string, unknown>
+        | undefined;
+      if (locale && typeof locale === "object") {
+        walkRows(locale.content);
+      }
+    }
+  } catch {
+    // Ignore malformed JSON
+  }
+  return found;
+}
+
+function extractInteractiveAtMentions(rawContent: string): FeishuMessageMention[] {
+  if (!rawContent || !rawContent.includes("<at")) return [];
+  const found: FeishuMessageMention[] = [];
+  const re = /<at\s+id=["']?([^"'\s>]+)["']?\s*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(rawContent)) !== null) {
+    const id = match[1]?.trim() ?? "";
+    if (!id) continue;
+    found.push({
+      key: id === "all" ? "@_all" : "",
+      id,
+      idType: id === "all" ? "" : "open_id",
+      name: id === "all" ? "所有人" : "",
+    });
+  }
+  return found;
+}
+
 /**
- * Parse raw Feishu message content JSON into readable plain text.
+ * Parse raw Feishu message content JSON into readable plain text,
+ * replacing raw mention placeholders (`@_user_1`, `@_all`) with real names when provided.
  */
-export function parseFeishuMessageContent(msgType: string, rawContent: string): string {
+export function parseFeishuMessageContent(
+  msgType: string,
+  rawContent: string,
+  mentions?: FeishuMessageMention[],
+): string {
   if (!rawContent) return "";
   try {
     const parsed = JSON.parse(rawContent) as Record<string, unknown>;
     if (msgType === "text") {
-      return String(parsed.text ?? "").trim();
+      return applyMentionReplacements(String(parsed.text ?? "").trim(), mentions);
     }
     if (msgType === "post") {
       const parts: string[] = [];
@@ -148,7 +238,7 @@ export function parseFeishuMessageContent(msgType: string, rawContent: string): 
           walkRows(locale.content);
         }
       }
-      return parts.join("\n").trim() || "[富文本消息]";
+      return applyMentionReplacements(parts.join("\n").trim(), mentions) || "[富文本消息]";
     }
     if (msgType === "interactive") {
       const title =
@@ -793,9 +883,17 @@ export class FeishuUserClient {
     types: CopilotChatType[];
     pageSize?: number;
     excludeMuted?: boolean;
+    keepMutedLimit?: number;
   }): Promise<FeishuUserChatItem[]> {
     const types = opts.types.length ? opts.types : (["p2p", "group"] as CopilotChatType[]);
-    const pageSize = Math.max(1, Math.min(opts.pageSize ?? 20, 100));
+    const targetUnmuted = Math.max(1, Math.min(opts.pageSize ?? 20, 100));
+    const keepMutedLimit = Math.max(0, Math.min(opts.keepMutedLimit ?? 0, 50));
+
+    // When filtering muted chats, fetch a wider active window (1 API call up to 100)
+    // so noisy muted groups occupying the top of ByActiveTimeDesc don't starve unmuted chats.
+    const fetchSize = opts.excludeMuted
+      ? Math.min(100, Math.max(targetUnmuted * 3, targetUnmuted + keepMutedLimit, 40))
+      : targetUnmuted;
 
     const data = await this.requestAsUser<{
       items?: Array<{
@@ -812,7 +910,7 @@ export class FeishuUserClient {
         sort_type: "ByActiveTimeDesc",
         types: types.join(","),
         user_id_type: "open_id",
-        page_size: pageSize,
+        page_size: fetchSize,
       },
     });
 
@@ -827,7 +925,7 @@ export class FeishuUserClient {
       }));
 
     if (!opts.excludeMuted || items.length === 0) {
-      return items;
+      return items.slice(0, targetUnmuted).map((c) => ({ ...c, isMuted: false }));
     }
 
     // Batch query mute settings (max 10 chat IDs per call). Degrade gracefully if scope missing.
@@ -853,16 +951,135 @@ export class FeishuUserClient {
           break;
         }
       }
+
+      // Stop querying remaining chunks once both quotas are already satisfied
+      let unmutedSeen = 0;
+      let mutedSeen = 0;
+      let unresolved = false;
+      for (const c of items) {
+        if (c.chatType === "p2p") {
+          unmutedSeen += 1;
+        } else if (mutedMap.has(c.chatId)) {
+          if (mutedMap.get(c.chatId)) mutedSeen += 1;
+          else unmutedSeen += 1;
+        } else {
+          unresolved = true;
+          break;
+        }
+      }
+      if (!unresolved && unmutedSeen >= targetUnmuted && mutedSeen >= keepMutedLimit) {
+        break;
+      }
     }
 
-    return items
-      .map((c) => ({ ...c, isMuted: mutedMap.get(c.chatId) ?? false }))
-      .filter((c) => !c.isMuted);
+    const unmuted: FeishuUserChatItem[] = [];
+    const muted: FeishuUserChatItem[] = [];
+    for (const c of items) {
+      const isMuted = c.chatType === "group" ? (mutedMap.get(c.chatId) ?? false) : false;
+      if (isMuted) {
+        if (muted.length < keepMutedLimit) {
+          muted.push({ ...c, isMuted: true });
+        }
+      } else if (unmuted.length < targetUnmuted) {
+        unmuted.push({ ...c, isMuted: false });
+      }
+      if (unmuted.length >= targetUnmuted && muted.length >= keepMutedLimit) {
+        break;
+      }
+    }
+
+    return [...unmuted, ...muted];
+  }
+
+  private mapRawMessages(
+    rawItems: Array<{
+      message_id?: string;
+      chat_id?: string;
+      msg_type?: string;
+      create_time?: string;
+      deleted?: boolean;
+      thread_id?: string;
+      body?: { content?: string };
+      mentions?: Array<{
+        key?: string;
+        id?: string;
+        id_type?: string;
+        name?: string;
+      }>;
+      sender?: {
+        id?: string;
+        sender_type?: string;
+        sender_name?: string;
+      };
+    }>,
+    fallbackChatId: string,
+  ): FeishuUserMessageItem[] {
+    const ownerOpenId = this.loadStoredAuth()?.openId ?? "";
+
+    return rawItems
+      .filter((m): m is typeof m & { message_id: string } => Boolean(m.message_id))
+      .map((m) => {
+        const rawTs = Number(m.create_time ?? 0);
+        const createdAtMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
+        const msgType = m.msg_type ?? "text";
+        const rawContent = m.body?.content ?? "";
+
+        const apiMentions: FeishuMessageMention[] = (m.mentions ?? [])
+          .filter((mt) => Boolean(mt && (mt.id || mt.key)))
+          .map((mt) => ({
+            key: String(mt.key ?? ""),
+            id: String(mt.id ?? ""),
+            idType: String(mt.id_type ?? ""),
+            name: String(mt.name ?? ""),
+          }));
+        const extraMentions =
+          msgType === "post"
+            ? extractPostAtMentions(rawContent)
+            : msgType === "interactive"
+              ? extractInteractiveAtMentions(rawContent)
+              : [];
+        const mergedMentions: FeishuMessageMention[] = [...apiMentions];
+        for (const em of extraMentions) {
+          if (!mergedMentions.some((existing) => existing.id && existing.id === em.id)) {
+            mergedMentions.push(em);
+          }
+        }
+
+        const mentionedAll = mergedMentions.some(
+          (mt) => mt.key === "@_all" || mt.id === "all" || mt.id === "@_all",
+        );
+        const mentionedMe = Boolean(
+          ownerOpenId &&
+            mergedMentions.some(
+              (mt) => mt.id === ownerOpenId && (!mt.idType || mt.idType === "open_id"),
+            ),
+        );
+
+        return {
+          messageId: m.message_id,
+          chatId: m.chat_id || fallbackChatId,
+          msgType,
+          text: parseFeishuMessageContent(msgType, rawContent, mergedMentions),
+          senderId: m.sender?.id ?? "",
+          senderType: m.sender?.sender_type ?? "",
+          senderName: m.sender?.sender_name?.trim() || "",
+          createdAtMs: Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : Date.now(),
+          createdAtIso:
+            Number.isFinite(createdAtMs) && createdAtMs > 0
+              ? new Date(createdAtMs).toISOString()
+              : new Date().toISOString(),
+          deleted: Boolean(m.deleted),
+          threadId: m.thread_id ?? "",
+          ...(mergedMentions.length > 0 ? { mentions: mergedMentions } : {}),
+          mentionedMe,
+          mentionedAll,
+        };
+      });
   }
 
   async listChatMessages(
     chatId: string,
-    opts: { pageSize?: number; startTimeSec?: number } = {},
+    opts: { pageSize?: number; startTimeSec?: number; onlyThreadRoots?: boolean } = {},
   ): Promise<FeishuUserMessageItem[]> {
     const pageSize = Math.max(1, Math.min(opts.pageSize ?? 15, 50));
     const data = await this.requestAsUser<{
@@ -874,6 +1091,12 @@ export class FeishuUserClient {
         deleted?: boolean;
         thread_id?: string;
         body?: { content?: string };
+        mentions?: Array<{
+          key?: string;
+          id?: string;
+          id_type?: string;
+          name?: string;
+        }>;
         sender?: {
           id?: string;
           sender_type?: string;
@@ -889,34 +1112,55 @@ export class FeishuUserClient {
         sort_type: "ByCreateTimeDesc",
         page_size: pageSize,
         with_sender_name: "true",
-        only_thread_root_messages: "true",
+        ...(opts.onlyThreadRoots ? { only_thread_root_messages: "true" } : {}),
         ...(opts.startTimeSec ? { start_time: String(Math.floor(opts.startTimeSec)) } : {}),
       },
     });
 
-    return (data.items ?? [])
-      .filter((m): m is typeof m & { message_id: string } => Boolean(m.message_id))
-      .map((m) => {
-        const rawTs = Number(m.create_time ?? 0);
-        const createdAtMs = rawTs > 1e12 ? rawTs : rawTs * 1000;
-        const msgType = m.msg_type ?? "text";
-        return {
-          messageId: m.message_id,
-          chatId: m.chat_id || chatId,
-          msgType,
-          text: parseFeishuMessageContent(msgType, m.body?.content ?? ""),
-          senderId: m.sender?.id ?? "",
-          senderType: m.sender?.sender_type ?? "",
-          senderName: m.sender?.sender_name?.trim() || "",
-          createdAtMs: Number.isFinite(createdAtMs) && createdAtMs > 0 ? createdAtMs : Date.now(),
-          createdAtIso:
-            Number.isFinite(createdAtMs) && createdAtMs > 0
-              ? new Date(createdAtMs).toISOString()
-              : new Date().toISOString(),
-          deleted: Boolean(m.deleted),
-          threadId: m.thread_id ?? "",
+    return this.mapRawMessages(data.items ?? [], chatId);
+  }
+
+  async listThreadMessages(
+    threadId: string,
+    chatId: string,
+    opts: { pageSize?: number } = {},
+  ): Promise<FeishuUserMessageItem[]> {
+    if (!threadId) return [];
+    const pageSize = Math.max(1, Math.min(opts.pageSize ?? 10, 50));
+    const data = await this.requestAsUser<{
+      items?: Array<{
+        message_id?: string;
+        chat_id?: string;
+        msg_type?: string;
+        create_time?: string;
+        deleted?: boolean;
+        thread_id?: string;
+        body?: { content?: string };
+        mentions?: Array<{
+          key?: string;
+          id?: string;
+          id_type?: string;
+          name?: string;
+        }>;
+        sender?: {
+          id?: string;
+          sender_type?: string;
+          sender_name?: string;
         };
-      });
+      }>;
+    }>({
+      method: "GET",
+      path: "/open-apis/im/v1/messages",
+      params: {
+        container_id_type: "thread",
+        container_id: threadId,
+        sort_type: "ByCreateTimeDesc",
+        page_size: pageSize,
+        with_sender_name: "true",
+      },
+    });
+
+    return this.mapRawMessages(data.items ?? [], chatId);
   }
 
   async batchGetReadStatus(messageIds: string[]): Promise<Map<string, boolean>> {

@@ -6,10 +6,10 @@ import {
   Moon,
   Settings,
   ShieldCheck,
-  Sparkles,
   Sun,
 } from "lucide-react";
 import { Badge } from "./Badge";
+import { BrandIcon } from "./BrandIcon";
 
 export type NavTab = "overview" | "copilot" | "plugins" | "rules" | "settings" | "history";
 
@@ -47,9 +47,7 @@ export function Sidebar({
   return (
     <aside className="flex w-full shrink-0 flex-col border-b border-zinc-200 bg-white px-4 py-5 dark:border-zinc-800 dark:bg-zinc-900 lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:border-r lg:border-b-0">
       <div className="flex items-center gap-3 px-2">
-        <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-gradient-to-br from-blue-600 to-indigo-600 text-white shadow-xs">
-          <Sparkles className="h-5 w-5" />
-        </div>
+        <BrandIcon className="h-9 w-9 shrink-0 rounded-xl shadow-xs ring-1 ring-black/5 dark:ring-white/10" />
         <div>
           <div className="text-base font-bold tracking-tight">CyberStar</div>
           <div className="text-xs text-zinc-500 dark:text-zinc-400">

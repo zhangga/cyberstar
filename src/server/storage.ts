@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  CopilotDigestState,
   CopilotDraftCounts,
   CopilotDraftRecord,
   CopilotDraftStatus,
@@ -67,13 +68,31 @@ export class Storage {
         card_message_id TEXT DEFAULT '',
         reply_message_id TEXT DEFAULT '',
         status TEXT NOT NULL DEFAULT 'pending',
+        digest_state TEXT NOT NULL DEFAULT 'none',
         error_message TEXT DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_copilot_drafts_status ON copilot_drafts(status, id DESC);
       CREATE INDEX IF NOT EXISTS idx_copilot_drafts_card_msg ON copilot_drafts(card_message_id);
+
+      CREATE TABLE IF NOT EXISTS copilot_seen_messages (
+        feishu_message_id TEXT PRIMARY KEY,
+        draft_id INTEGER NOT NULL,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_copilot_seen_draft ON copilot_seen_messages(draft_id);
     `);
+
+    // Idempotent schema migration for existing DBs created before digest_state existed
+    const cols = this.db.prepare("PRAGMA table_info(copilot_drafts)").all() as Array<{
+      name?: string;
+    }>;
+    if (!cols.some((c) => c.name === "digest_state")) {
+      this.db.exec(
+        "ALTER TABLE copilot_drafts ADD COLUMN digest_state TEXT NOT NULL DEFAULT 'none';",
+      );
+    }
   }
 
   close(): void {
@@ -276,6 +295,7 @@ export class Storage {
       cardMessageId: String(r.card_message_id ?? ""),
       replyMessageId: String(r.reply_message_id ?? ""),
       status: String(r.status ?? "pending") as CopilotDraftStatus,
+      digestState: (String(r.digest_state ?? "none") as CopilotDigestState),
       errorMessage: String(r.error_message ?? ""),
       createdAt: String(r.created_at ?? ""),
       updatedAt: String(r.updated_at ?? ""),
@@ -287,10 +307,30 @@ export class Storage {
     const row = this.db
       .prepare("SELECT 1 AS hit FROM copilot_drafts WHERE feishu_message_id = ? LIMIT 1")
       .get(feishuMessageId);
-    return Boolean(row);
+    if (row) return true;
+    const seen = this.db
+      .prepare("SELECT 1 AS hit FROM copilot_seen_messages WHERE feishu_message_id = ? LIMIT 1")
+      .get(feishuMessageId);
+    return Boolean(seen);
   }
 
-  insertCopilotDraft(draft: Omit<CopilotDraftRecord, "id">): CopilotDraftRecord {
+  markCopilotMessagesSeen(messageIds: string[], draftId: number): void {
+    const now = new Date().toISOString();
+    const stmt = this.db.prepare(
+      `
+      INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
+      VALUES (?, ?, ?)
+      `,
+    );
+    for (const mid of messageIds) {
+      if (mid) stmt.run(mid, draftId, now);
+    }
+  }
+
+  insertCopilotDraft(
+    draft: Omit<CopilotDraftRecord, "id" | "digestState"> & { digestState?: CopilotDigestState },
+  ): CopilotDraftRecord {
+    const digestState: CopilotDigestState = draft.digestState ?? "none";
     const res = this.db
       .prepare(
         `
@@ -298,8 +338,8 @@ export class Storage {
           feishu_message_id, chat_id, chat_name, chat_type, sender_id, sender_name,
           original_text, message_created_at, urgency, ai_summary, ai_reason,
           suggested_reply, edited_reply, card_message_id, reply_message_id,
-          status, error_message, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          status, digest_state, error_message, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
@@ -319,12 +359,14 @@ export class Storage {
         draft.cardMessageId,
         draft.replyMessageId,
         draft.status,
+        digestState,
         draft.errorMessage,
         draft.createdAt,
         draft.updatedAt,
       );
     return {
       ...draft,
+      digestState,
       id: Number(res.lastInsertRowid ?? 0),
     };
   }
@@ -357,6 +399,7 @@ export class Storage {
         | "cardMessageId"
         | "replyMessageId"
         | "status"
+        | "digestState"
         | "errorMessage"
       >
     >,
@@ -383,6 +426,7 @@ export class Storage {
           card_message_id = ?,
           reply_message_id = ?,
           status = ?,
+          digest_state = ?,
           error_message = ?,
           updated_at = ?
         WHERE id = ?
@@ -397,12 +441,27 @@ export class Storage {
         next.cardMessageId,
         next.replyMessageId,
         next.status,
+        next.digestState,
         next.errorMessage,
         next.updatedAt,
         id,
       );
 
     return next;
+  }
+
+  listQueuedDigestDrafts(limit = 30): CopilotDraftRecord[] {
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM copilot_drafts
+        WHERE status = 'pending' AND digest_state = 'queued'
+        ORDER BY id ASC
+        LIMIT ?
+        `,
+      )
+      .all(Math.max(1, Math.min(limit, 100))) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapCopilotDraftRow(r));
   }
 
   listCopilotDrafts(
@@ -443,17 +502,66 @@ export class Storage {
     const sent = map.sent ?? 0;
     const dismissed = map.dismissed ?? 0;
     const failed = map.failed ?? 0;
+    const digestRow = this.db
+      .prepare(
+        "SELECT COUNT(*) AS cnt FROM copilot_drafts WHERE status = 'pending' AND digest_state = 'queued'",
+      )
+      .get() as { cnt?: number };
     return {
       total: pending + sent + dismissed + failed,
       pending,
       sent,
       dismissed,
       failed,
+      digestQueued: Number(digestRow?.cnt ?? 0),
     };
   }
 
   clearCopilotDrafts(): number {
+    this.db.prepare("DELETE FROM copilot_seen_messages").run();
     const res = this.db.prepare("DELETE FROM copilot_drafts").run();
     return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Delete copilot drafts whose `updated_at` is older than `retentionHours`,
+   * preserving their `feishu_message_id` in `copilot_seen_messages` first so
+   * expired unread messages within the lookback window are never recreated.
+   */
+  pruneExpiredCopilotDrafts(
+    retentionHours: number,
+    seenRetentionHours = 168,
+  ): { deletedDrafts: number; prunedSeen: number } {
+    if (!Number.isFinite(retentionHours) || retentionHours <= 0) {
+      return { deletedDrafts: 0, prunedSeen: 0 };
+    }
+    const nowMs = Date.now();
+    const cutoffIso = new Date(nowMs - retentionHours * 3600_000).toISOString();
+
+    this.db
+      .prepare(
+        `
+        INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
+        SELECT feishu_message_id, id, created_at
+        FROM copilot_drafts
+        WHERE updated_at < ?
+        `,
+      )
+      .run(cutoffIso);
+
+    const delRes = this.db
+      .prepare("DELETE FROM copilot_drafts WHERE updated_at < ?")
+      .run(cutoffIso);
+
+    const effectiveSeenHours = Math.max(retentionHours, seenRetentionHours);
+    const seenCutoffIso = new Date(nowMs - effectiveSeenHours * 3600_000).toISOString();
+    const seenRes = this.db
+      .prepare("DELETE FROM copilot_seen_messages WHERE created_at < ?")
+      .run(seenCutoffIso);
+
+    return {
+      deletedDrafts: Number(delRes.changes ?? 0),
+      prunedSeen: Number(seenRes.changes ?? 0),
+    };
   }
 }

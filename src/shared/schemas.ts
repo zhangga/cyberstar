@@ -7,9 +7,21 @@ export const EventStatusSchema = z.enum(["forwarded", "filtered", "failed", "dry
 export const PluginStateSchema = z.enum(["running", "stopped", "standby", "error", "planned"]);
 export const PluginMaturitySchema = z.enum(["active", "planned"]);
 export const CopilotDraftStatusSchema = z.enum(["pending", "sending", "sent", "dismissed", "failed"]);
+export const CopilotDigestStateSchema = z.enum(["none", "queued", "sent"]);
+export const CopilotRewriteStyleSchema = z.enum(["concise", "polite", "defer"]);
 export const CopilotChatTypeSchema = z.enum(["p2p", "group"]);
 export const ReplyDeliveryModeSchema = z.enum(["web_browser", "openapi", "auto"]);
 export const WebBrowserChannelSchema = z.enum(["auto", "chrome", "msedge"]);
+export const AIProviderSchema = z.enum(["openai", "agy_cli", "codex_cli"]);
+export const ReasoningEffortSchema = z.enum([
+  "default",
+  "none",
+  "minimal",
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+]);
 
 /**
  * Core user-identity scopes required for reading all P2P & group unread messages.
@@ -51,11 +63,14 @@ export const FeishuConfigSchema = z.object({
 });
 
 export const AIConfigSchema = z.object({
+  provider: AIProviderSchema.default("openai"),
   enabled: z.boolean().default(false),
   baseUrl: z.string().default("https://api.openai.com/v1"),
   apiKey: z.string().default(""),
   model: z.string().default("gpt-4o-mini"),
-  timeoutSeconds: z.number().min(2).max(120).default(15),
+  reasoningEffort: ReasoningEffortSchema.default("default"),
+  cliBin: z.string().default(""),
+  timeoutSeconds: z.number().min(2).max(180).default(30),
   systemPrompt: z.string().default(DEFAULT_AI_SYSTEM_PROMPT),
 });
 
@@ -83,6 +98,10 @@ export const FeishuCopilotConfigSchema = z.object({
   enabled: z.boolean().default(false),
   pollIntervalSeconds: z.number().min(5).max(300).default(20),
   excludeMuted: z.boolean().default(true),
+  scanMutedForMentions: z.boolean().default(true),
+  includeMentionAll: z.boolean().default(false),
+  includeBotMentions: z.boolean().default(true),
+  includeThreadReplies: z.boolean().default(true),
   includeP2P: z.boolean().default(true),
   includeGroups: z.boolean().default(true),
   maxChatsPerScan: z.number().int().min(1).max(50).default(15),
@@ -91,6 +110,9 @@ export const FeishuCopilotConfigSchema = z.object({
   maxNewDraftsPerScan: z.number().int().min(1).max(20).default(5),
   wsCallbacksEnabled: z.boolean().default(true),
   draftConfirmationRequired: z.boolean().default(true),
+  lowUrgencyDigestEnabled: z.boolean().default(true),
+  digestIntervalMinutes: z.number().int().min(5).max(720).default(60),
+  draftRetentionHours: z.number().int().min(0).max(720).default(24),
   replyDeliveryMode: ReplyDeliveryModeSchema.default("web_browser"),
   webMessengerUrl: z.string().default("https://www.feishu.cn/messenger/"),
   webBrowserChannel: WebBrowserChannelSchema.default("auto"),
@@ -117,9 +139,13 @@ export type EventStatus = z.infer<typeof EventStatusSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 export type PluginMaturity = z.infer<typeof PluginMaturitySchema>;
 export type CopilotDraftStatus = z.infer<typeof CopilotDraftStatusSchema>;
+export type CopilotDigestState = z.infer<typeof CopilotDigestStateSchema>;
+export type CopilotRewriteStyle = z.infer<typeof CopilotRewriteStyleSchema>;
 export type CopilotChatType = z.infer<typeof CopilotChatTypeSchema>;
 export type ReplyDeliveryMode = z.infer<typeof ReplyDeliveryModeSchema>;
 export type WebBrowserChannel = z.infer<typeof WebBrowserChannelSchema>;
+export type AIProvider = z.infer<typeof AIProviderSchema>;
+export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>;
@@ -259,6 +285,7 @@ export interface CopilotDraftRecord {
   cardMessageId: string;
   replyMessageId: string;
   status: CopilotDraftStatus;
+  digestState: CopilotDigestState;
   errorMessage: string;
   createdAt: string;
   updatedAt: string;
@@ -270,6 +297,7 @@ export interface CopilotDraftCounts {
   sent: number;
   dismissed: number;
   failed: number;
+  digestQueued: number;
 }
 
 export interface SafeFeishuUserAuthStatus {
@@ -328,5 +356,16 @@ export interface CopilotStatusResponse {
   counts: CopilotDraftCounts;
   lastScanAt: string | null;
   lastScanSummary: string;
+  lastDigestAt: string | null;
   redirectCallbackUrl: string;
+}
+
+export interface DaemonServiceStatus {
+  platform: string;
+  pid: number;
+  uptimeSeconds: number;
+  autostartSupported: boolean;
+  autostartInstalled: boolean;
+  autostartLabel: string;
+  logPath: string;
 }

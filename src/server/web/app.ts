@@ -6,6 +6,11 @@ import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
 import type { OverviewResponse } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
+import {
+  getDaemonServiceStatus,
+  installAutostart,
+  uninstallAutostart,
+} from "../core/serviceManager.js";
 import { diagnoseMacosDb } from "../plugins/macWechat.js";
 import { CYBERSTAR_VERSION, type CyberStarRuntime } from "../runtime.js";
 
@@ -196,7 +201,30 @@ export function createApp(rt: CyberStarRuntime): Hono {
   });
 
   app.post("/api/ai/test", async (c) => {
-    const res = await rt.ai.testConnection();
+    const body = (await c.req.json().catch(() => ({}))) as {
+      provider?: "openai" | "agy_cli" | "codex_cli";
+      baseUrl?: string;
+      apiKey?: string;
+      model?: string;
+      reasoningEffort?: "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
+      cliBin?: string;
+      timeoutSeconds?: number;
+    };
+    const res = await rt.ai.testConnection(body);
+    return c.json(res);
+  });
+
+  app.post("/api/ai/models", async (c) => {
+    const body = (await c.req.json().catch(() => ({}))) as {
+      provider?: "openai" | "agy_cli" | "codex_cli";
+      baseUrl?: string;
+      apiKey?: string;
+    };
+    const res = await rt.ai.listModels({
+      provider: body.provider,
+      baseUrl: body.baseUrl,
+      apiKey: body.apiKey,
+    });
     return c.json(res);
   });
 
@@ -491,6 +519,7 @@ export function createApp(rt: CyberStarRuntime): Hono {
         senderName?: string;
         messageText?: string;
         sendCard?: boolean;
+        respectDigest?: boolean;
       };
       const draft = await rt.copilot.simulateIncomingMessage(body);
       return c.json({ ok: true, draft });
@@ -500,6 +529,29 @@ export function createApp(rt: CyberStarRuntime): Hono {
         400,
       );
     }
+  });
+
+  app.post("/api/copilot/digest/flush", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+      const res = await rt.copilot.flushLowUrgencyDigest({ dryRun: Boolean(body.dryRun) });
+      return c.json(res);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/drafts/prune", (c) => {
+    const res = rt.copilot.pruneExpiredDrafts();
+    return c.json({
+      ok: true,
+      deleted: res.deletedDrafts,
+      retentionHours: res.retentionHours,
+      counts: rt.storage.getCopilotDraftCounts(),
+    });
   });
 
   app.post("/api/copilot/drafts/:id/send", async (c) => {
@@ -541,9 +593,33 @@ export function createApp(rt: CyberStarRuntime): Hono {
       return c.json({ ok: false, error: "无效草稿 ID" }, 400);
     }
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { instruction?: string };
-      const draft = await rt.copilot.regenerateDraft(id, body.instruction);
+      const body = (await c.req.json().catch(() => ({}))) as {
+        instruction?: string;
+        style?: "concise" | "polite" | "defer";
+      };
+      const draft = await rt.copilot.regenerateDraft(id, body.instruction, body.style);
       return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  // ---- Background Daemon & Autostart APIs ----
+
+  app.get("/api/system/service", (c) => {
+    return c.json({ ok: true, service: getDaemonServiceStatus(rt.dataDir) });
+  });
+
+  app.post("/api/system/service/autostart", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
+      const service = body.enabled
+        ? installAutostart(rt.dataDir)
+        : uninstallAutostart(rt.dataDir);
+      return c.json({ ok: true, service });
     } catch (err) {
       return c.json(
         { ok: false, error: err instanceof Error ? err.message : String(err) },

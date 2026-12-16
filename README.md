@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="./assets/brand/cyberstar-banner.svg" alt="CyberStar — 个人数字助理与数字记忆底座" width="100%" />
+</p>
+
 # CyberStar
 
 **你的个人数字助理与数字记忆底座（TypeScript 全栈）。**

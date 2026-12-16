@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
   Bot,
+  ChevronDown,
+  ChevronRight,
+  Clock,
   ExternalLink,
   Globe,
+  Inbox,
   KeyRound,
   LogOut,
   Play,
+  Power,
   Radio,
   RefreshCw,
   Send,
@@ -18,7 +23,9 @@ import type {
   AppUpgradeSessionView,
   CopilotChatType,
   CopilotDraftRecord,
+  CopilotRewriteStyle,
   CopilotStatusResponse,
+  DaemonServiceStatus,
   DeviceAuthSessionView,
   ReplyDeliveryMode,
   SafeAppConfig,
@@ -65,7 +72,9 @@ export function CopilotPage({
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [status, setStatus] = useState<CopilotStatusResponse | null>(null);
+  const [serviceStatus, setServiceStatus] = useState<DaemonServiceStatus | null>(null);
   const [drafts, setDrafts] = useState<CopilotDraftRecord[]>([]);
+  const [draftInboxOpen, setDraftInboxOpen] = useState(false);
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [editMap, setEditMap] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
@@ -82,16 +91,24 @@ export function CopilotPage({
     "下午 3 点的版本评审你能准时参加吗？另外接口文档这边需要你确认一下字段改动。",
   );
   const [simSendCard, setSimSendCard] = useState(true);
+  const [simRespectDigest, setSimRespectDigest] = useState(false);
 
   // Config form
   const [pollInterval, setPollInterval] = useState(20);
   const [excludeMuted, setExcludeMuted] = useState(true);
+  const [scanMutedForMentions, setScanMutedForMentions] = useState(true);
+  const [includeMentionAll, setIncludeMentionAll] = useState(false);
+  const [includeBotMentions, setIncludeBotMentions] = useState(true);
+  const [includeThreadReplies, setIncludeThreadReplies] = useState(true);
   const [includeP2P, setIncludeP2P] = useState(true);
   const [includeGroups, setIncludeGroups] = useState(true);
   const [maxChatsPerScan, setMaxChatsPerScan] = useState(15);
   const [lookbackMinutes, setLookbackMinutes] = useState(60);
   const [maxNewDraftsPerScan, setMaxNewDraftsPerScan] = useState(5);
   const [wsCallbacksEnabled, setWsCallbacksEnabled] = useState(true);
+  const [lowUrgencyDigestEnabled, setLowUrgencyDigestEnabled] = useState(true);
+  const [digestIntervalMinutes, setDigestIntervalMinutes] = useState(60);
+  const [draftRetentionHours, setDraftRetentionHours] = useState(24);
   const [replyDeliveryMode, setReplyDeliveryMode] = useState<ReplyDeliveryMode>("web_browser");
   const [webMessengerUrl, setWebMessengerUrl] = useState("https://www.feishu.cn/messenger/");
   const [webBrowserChannel, setWebBrowserChannel] = useState<WebBrowserChannel>("auto");
@@ -107,12 +124,14 @@ export function CopilotPage({
 
   const loadCopilot = useCallback(async () => {
     try {
-      const [st, list] = await Promise.all([
+      const [st, list, svc] = await Promise.all([
         api.getCopilotStatus(),
         api.listCopilotDrafts({ status: statusFilter, limit: 50 }),
+        api.getDaemonServiceStatus().catch(() => null),
       ]);
       setStatus(st);
       setDrafts(list.items);
+      if (svc?.service) setServiceStatus(svc.service);
       setEditMap((prev) => {
         const next = { ...prev };
         for (const d of list.items) {
@@ -136,12 +155,19 @@ export function CopilotPage({
     const c = config.feishuCopilot;
     setPollInterval(c.pollIntervalSeconds);
     setExcludeMuted(c.excludeMuted);
+    setScanMutedForMentions(c.scanMutedForMentions ?? true);
+    setIncludeMentionAll(c.includeMentionAll ?? false);
+    setIncludeBotMentions(c.includeBotMentions ?? true);
+    setIncludeThreadReplies(c.includeThreadReplies ?? true);
     setIncludeP2P(c.includeP2P);
     setIncludeGroups(c.includeGroups);
     setMaxChatsPerScan(c.maxChatsPerScan);
     setLookbackMinutes(c.lookbackMinutes);
     setMaxNewDraftsPerScan(c.maxNewDraftsPerScan);
     setWsCallbacksEnabled(c.wsCallbacksEnabled);
+    setLowUrgencyDigestEnabled(c.lowUrgencyDigestEnabled);
+    setDigestIntervalMinutes(c.digestIntervalMinutes);
+    setDraftRetentionHours(c.draftRetentionHours ?? 24);
     setReplyDeliveryMode(c.replyDeliveryMode);
     setWebMessengerUrl(c.webMessengerUrl);
     setWebBrowserChannel(c.webBrowserChannel);
@@ -391,15 +417,44 @@ export function CopilotPage({
         chatName: simChatName || undefined,
         messageText: simMessage,
         sendCard: simSendCard,
+        respectDigest: simRespectDigest,
       });
       setEditMap((prev) => ({ ...prev, [res.draft.id]: res.draft.suggestedReply }));
       onToast(
-        res.draft.cardMessageId
-          ? `模拟草稿 #${res.draft.id} 已生成并推送交互卡片到飞书！`
-          : `模拟草稿 #${res.draft.id} 已生成`,
+        res.draft.digestState === "queued"
+          ? `模拟草稿 #${res.draft.id} 已进入低优定时汇总队列（可点「立即推送汇总卡」预览）`
+          : res.draft.cardMessageId
+            ? `模拟草稿 #${res.draft.id} 已生成并推送交互卡片到飞书！`
+            : `模拟草稿 #${res.draft.id} 已生成`,
         "ok",
       );
       await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleFlushDigest() {
+    setBusy("flush-digest");
+    try {
+      const res = await api.flushCopilotDigest(false);
+      onToast(res.message, res.count > 0 ? "ok" : "err");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleToggleAutostart(enabled: boolean) {
+    setBusy("autostart");
+    try {
+      const res = await api.setDaemonAutostart(enabled);
+      setServiceStatus(res.service);
+      onToast(enabled ? "已开启无窗口开机自启" : "已关闭开机自启", "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -440,12 +495,14 @@ export function CopilotPage({
     }
   }
 
-  async function handleRegenerate(id: number) {
-    setBusy(`regen-${id}`);
+  async function handleRegenerate(id: number, style?: CopilotRewriteStyle) {
+    setBusy(`regen-${id}-${style ?? "default"}`);
     try {
-      const res = await api.regenerateCopilotDraft(id);
+      const res = await api.regenerateCopilotDraft(id, style ? { style } : {});
       setEditMap((prev) => ({ ...prev, [id]: res.draft.suggestedReply }));
-      onToast(`草稿 #${id} 已重新生成建议回复`, "ok");
+      const styleLabel =
+        style === "concise" ? "更简短" : style === "polite" ? "更委婉" : style === "defer" ? "稍后处理" : "默认";
+      onToast(`草稿 #${id} 已按「${styleLabel}」风格改写并同步飞书卡片`, "ok");
       await loadCopilot();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -467,6 +524,28 @@ export function CopilotPage({
     }
   }
 
+  async function handlePruneDrafts() {
+    setBusy("prune");
+    try {
+      const res = await api.pruneCopilotDrafts();
+      if (res.retentionHours <= 0) {
+        onToast("当前已关闭自动过期清理（草稿自动清理时长为 0）", "ok");
+      } else {
+        onToast(
+          res.deleted > 0
+            ? `已清理 ${res.deleted} 条超过 ${res.retentionHours} 小时的过期草稿`
+            : `暂无超过 ${res.retentionHours} 小时的过期草稿`,
+          "ok",
+        );
+      }
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleSaveConfig(e: FormEvent) {
     e.preventDefault();
     setBusy("save-cfg");
@@ -475,12 +554,19 @@ export function CopilotPage({
         feishuCopilot: {
           pollIntervalSeconds: Number(pollInterval) || 20,
           excludeMuted,
+          scanMutedForMentions,
+          includeMentionAll,
+          includeBotMentions,
+          includeThreadReplies,
           includeP2P,
           includeGroups,
           maxChatsPerScan: Number(maxChatsPerScan) || 15,
           lookbackMinutes: Number(lookbackMinutes) || 60,
           maxNewDraftsPerScan: Number(maxNewDraftsPerScan) || 5,
           wsCallbacksEnabled,
+          lowUrgencyDigestEnabled,
+          digestIntervalMinutes: Number(digestIntervalMinutes) || 60,
+          draftRetentionHours: Math.max(0, Math.min(720, Math.round(Number(draftRetentionHours) || 0))),
           replyDeliveryMode,
           webMessengerUrl: webMessengerUrl.trim() || "https://www.feishu.cn/messenger/",
           webBrowserChannel,
@@ -730,6 +816,12 @@ export function CopilotPage({
 
           <div className="mt-3 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
             <div>最近巡检：{status?.lastScanSummary || "尚未执行"}</div>
+            <div className="mt-0.5 text-[11px] text-zinc-500">
+              低优待汇总队列：<span className="font-semibold text-indigo-600">{status?.counts.digestQueued ?? 0}</span> 条
+              {status?.lastDigestAt
+                ? ` · 上次汇总 ${new Date(status.lastDigestAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+                : ""}
+            </div>
             {status?.wsError && (
               <div className="mt-1 text-rose-600 dark:text-rose-400">
                 长连接异常：{status.wsError}
@@ -746,6 +838,15 @@ export function CopilotPage({
             >
               <Radio className="h-3.5 w-3.5" />
               建立/重连 WSClient
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleFlushDigest()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+            >
+              <Inbox className="h-3.5 w-3.5" />
+              {busy === "flush-digest" ? "推送中..." : "立即推送汇总卡"}
             </button>
             <button
               type="button"
@@ -873,184 +974,7 @@ export function CopilotPage({
         </div>
       </div>
 
-      {/* Draft Inbox */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold">草稿收件箱（Draft Inbox）</h2>
-            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              每条草稿均可在飞书卡片内或此处编辑确认后，以你本人身份回复原对话；修改后两边状态自动同步。
-            </p>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {(["all", "pending", "sent", "dismissed", "failed"] as const).map((st) => (
-              <button
-                key={st}
-                type="button"
-                onClick={() => setStatusFilter(st)}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                  statusFilter === st
-                    ? "bg-blue-600 text-white"
-                    : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
-                }`}
-              >
-                {st === "all" ? "全部" : DRAFT_STATUS_LABELS[st]}
-              </button>
-            ))}
-            {drafts.length > 0 && (
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleClearDrafts()}
-                className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
-              >
-                <Trash2 className="h-3 w-3" />
-                清空
-              </button>
-            )}
-          </div>
-        </div>
-
-        {drafts.length === 0 ? (
-          <div className="mt-4 rounded-lg border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-400 dark:border-zinc-800">
-            暂无副驾草稿。你可以使用下方「副驾全链路模拟器」发一张真实交互草稿卡片到飞书体验，或完成用户态 OAuth 后点击「立即扫描未读」。
-          </div>
-        ) : (
-          <div className="mt-4 space-y-3">
-            {drafts.map((d) => {
-              const isSim = d.feishuMessageId.startsWith("sim_");
-              const editable = d.status === "pending" || d.status === "failed";
-              const currentText = editMap[d.id] ?? d.editedReply ?? d.suggestedReply;
-              return (
-                <div
-                  key={d.id}
-                  className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/70"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-semibold text-sm">
-                        {d.senderName || "未知发送人"}
-                      </span>
-                      <Badge tone="neutral">
-                        {d.chatType === "p2p" ? "单聊" : `群聊 · ${d.chatName}`}
-                      </Badge>
-                      <Badge tone={d.urgency === "high" ? "high" : "neutral"}>
-                        {d.urgency === "high" ? "高优" : d.urgency === "low" ? "低优" : "普通"}
-                      </Badge>
-                      <Badge
-                        tone={
-                          d.status === "sent"
-                            ? "forwarded"
-                            : d.status === "failed"
-                              ? "failed"
-                              : d.status === "pending"
-                                ? "standby"
-                                : "filtered"
-                        }
-                      >
-                        {DRAFT_STATUS_LABELS[d.status] ?? d.status}
-                      </Badge>
-                      {isSim && <Badge tone="dry_run">模拟演练</Badge>}
-                    </div>
-                    <span className="text-[11px] text-zinc-400">
-                      #{d.id} · {new Date(d.messageCreatedAt).toLocaleString("zh-CN", { hour12: false })}
-                    </span>
-                  </div>
-
-                  <div className="mt-2.5 space-y-1 text-xs">
-                    {d.aiSummary && (
-                      <div>
-                        <span className="font-medium text-blue-600 dark:text-blue-400">
-                          AI 摘要：
-                        </span>
-                        <span>{d.aiSummary}</span>
-                      </div>
-                    )}
-                    <div className="rounded-lg bg-white p-2.5 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
-                      {d.originalText}
-                    </div>
-                    {d.aiReason && (
-                      <div className="text-[11px] text-zinc-500">依据：{d.aiReason}</div>
-                    )}
-                    {d.errorMessage && (
-                      <div className="text-rose-600 dark:text-rose-400">
-                        错误：{d.errorMessage}
-                      </div>
-                    )}
-                  </div>
-
-                  <div className="mt-3">
-                    <label className="mb-1 block text-[11px] font-medium text-zinc-500">
-                      {editable ? "建议回复草稿（可编辑后以本人身份发送）" : "回复内容"}
-                    </label>
-                    <textarea
-                      rows={2}
-                      disabled={!editable}
-                      value={currentText}
-                      onChange={(e) =>
-                        setEditMap((prev) => ({ ...prev, [d.id]: e.target.value }))
-                      }
-                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
-                    />
-                  </div>
-
-                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap gap-2">
-                      {editable && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void handleSendDraft(d)}
-                            className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                          >
-                            <Send className="h-3.5 w-3.5" />
-                            {isSim ? "确认发送（演练）" : "确认以本人身份发送"}
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void handleRegenerate(d.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
-                          >
-                            <Sparkles className="h-3.5 w-3.5" />
-                            重新生成
-                          </button>
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void dismissDraft(d.id)}
-                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
-                          >
-                            <XCircle className="h-3.5 w-3.5" />
-                            忽略
-                          </button>
-                        </>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-3 text-[11px] text-zinc-400">
-                      {d.cardMessageId && <span>卡片已推送</span>}
-                      {d.chatId.startsWith("oc_") && (
-                        <a
-                          href={`https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(d.chatId)}`}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400"
-                        >
-                          打开飞书原对话
-                          <ExternalLink className="h-3 w-3" />
-                        </a>
-                      )}
-                    </div>
-                  </div>
-                </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
-
-      {/* Bottom 2-col: Simulator + Settings */}
+      {/* Simulator + Settings */}
       <div className="grid gap-4 lg:grid-cols-2">
         {/* Simulator */}
         <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
@@ -1107,15 +1031,25 @@ export function CopilotPage({
               />
             </div>
 
-            <div className="flex items-center justify-between pt-1">
-              <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={simSendCard}
-                  onChange={(e) => setSimSendCard(e.target.checked)}
-                />
-                同步推送真实 Card 2.0 交互卡片到飞书
-              </label>
+            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+              <div className="flex flex-col gap-1">
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+                  <input
+                    type="checkbox"
+                    checked={simSendCard}
+                    onChange={(e) => setSimSendCard(e.target.checked)}
+                  />
+                  同步推送真实 Card 2.0 交互卡片到飞书
+                </label>
+                <label className="inline-flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                  <input
+                    type="checkbox"
+                    checked={simRespectDigest}
+                    onChange={(e) => setSimRespectDigest(e.target.checked)}
+                  />
+                  低优群消息走「定时汇总队列」（验证防打扰汇总卡）
+                </label>
+              </div>
               <button
                 type="submit"
                 disabled={busy !== null}
@@ -1177,6 +1111,28 @@ export function CopilotPage({
                   className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
                 />
               </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">低优汇总间隔（分钟）</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={720}
+                  value={digestIntervalMinutes}
+                  onChange={(e) => setDigestIntervalMinutes(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">草稿自动清理（小时，0=不删）</label>
+                <input
+                  type="number"
+                  min={0}
+                  max={720}
+                  value={draftRetentionHours}
+                  onChange={(e) => setDraftRetentionHours(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-3">
@@ -1231,7 +1187,7 @@ export function CopilotPage({
                   checked={excludeMuted}
                   onChange={(e) => setExcludeMuted(e.target.checked)}
                 />
-                跳过免打扰会话
+                跳过免打扰群的普通消息
               </label>
               <label className="inline-flex items-center gap-2">
                 <input
@@ -1256,6 +1212,55 @@ export function CopilotPage({
                   onChange={(e) => setIncludeGroups(e.target.checked)}
                 />
                 扫描群聊
+              </label>
+            </div>
+
+            <div className="space-y-1.5 rounded-lg border border-amber-200/80 bg-amber-50/50 p-3 text-xs dark:border-amber-500/30 dark:bg-amber-500/10">
+              <div className="font-semibold text-amber-800 dark:text-amber-300">
+                @我 必达与防漏扫保障（命中 @我 强制高优直推，不被 AI 跳过或压入汇总）
+              </div>
+              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  checked={scanMutedForMentions}
+                  onChange={(e) => setScanMutedForMentions(e.target.checked)}
+                />
+                免打扰群仍监听 @我（仅放行 @ 消息，不打扰普通群聊）
+              </label>
+              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  checked={includeThreadReplies}
+                  onChange={(e) => setIncludeThreadReplies(e.target.checked)}
+                />
+                展开检查话题（Thread）内的未读回复与 @我
+              </label>
+              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  checked={includeBotMentions}
+                  onChange={(e) => setIncludeBotMentions(e.target.checked)}
+                />
+                放行机器人 / 告警号主动 @我 的消息（未 @我 的普通机器人消息仍跳过）
+              </label>
+              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                <input
+                  type="checkbox"
+                  checked={includeMentionAll}
+                  onChange={(e) => setIncludeMentionAll(e.target.checked)}
+                />
+                将 @所有人 同样视为 @我 必达提醒
+              </label>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 text-xs">
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={lowUrgencyDigestEnabled}
+                  onChange={(e) => setLowUrgencyDigestEnabled(e.target.checked)}
+                />
+                低优未读消息防打扰：折叠进定时汇总卡（不逐条弹窗提醒）
               </label>
               <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
                 <input
@@ -1296,6 +1301,290 @@ export function CopilotPage({
             </div>
           </form>
         </div>
+      </div>
+
+      {/* Background Daemon & Autostart Strip */}
+      {serviceStatus && (
+        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex items-start gap-3">
+            <div className="mt-0.5 rounded-lg bg-emerald-50 p-2 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300">
+              <Power className="h-4 w-4" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-sm font-semibold">后台无终端常驻与开机自启</span>
+                <Badge tone={serviceStatus.autostartInstalled ? "live" : "neutral"}>
+                  {serviceStatus.autostartInstalled ? "已开启开机自启" : "未开启开机自启"}
+                </Badge>
+              </div>
+              <div className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                {serviceStatus.autostartLabel} · 当前 PID <code>{serviceStatus.pid}</code> ·
+                已运行 {Math.floor(serviceStatus.uptimeSeconds / 60)} 分钟 · 日志：
+                <code className="text-[11px]">{serviceStatus.logPath}</code>
+              </div>
+            </div>
+          </div>
+          {serviceStatus.autostartSupported && (
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                登录自动后台运行
+              </span>
+              <Switch
+                checked={serviceStatus.autostartInstalled}
+                disabled={busy !== null}
+                onChange={(next) => void handleToggleAutostart(next)}
+              />
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Collapsible Draft Inbox (default collapsed, placed at bottom) */}
+      <div className="rounded-xl border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div
+          role="button"
+          tabIndex={0}
+          onClick={() => setDraftInboxOpen((v) => !v)}
+          onKeyDown={(e) => {
+            if (e.key === "Enter" || e.key === " ") {
+              e.preventDefault();
+              setDraftInboxOpen((v) => !v);
+            }
+          }}
+          className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-4 transition-colors hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40"
+        >
+          <div className="flex flex-wrap items-center gap-2.5">
+            {draftInboxOpen ? (
+              <ChevronDown className="h-4 w-4 text-zinc-500" />
+            ) : (
+              <ChevronRight className="h-4 w-4 text-zinc-500" />
+            )}
+            <Inbox className="h-4 w-4 text-blue-600" />
+            <h2 className="text-base font-semibold">草稿收件箱（Draft Inbox）</h2>
+            <Badge tone="neutral">共 {status?.counts.total ?? drafts.length} 条</Badge>
+            {(status?.counts.pending ?? 0) > 0 && (
+              <Badge tone="standby">待确认 {status?.counts.pending}</Badge>
+            )}
+            {(status?.counts.sent ?? 0) > 0 && (
+              <Badge tone="forwarded">已发送 {status?.counts.sent}</Badge>
+            )}
+            {(status?.counts.dismissed ?? 0) > 0 && (
+              <Badge tone="filtered">已忽略 {status?.counts.dismissed}</Badge>
+            )}
+            <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
+              <Clock className="h-3 w-3" />
+              {(config?.feishuCopilot.draftRetentionHours ?? 24) > 0
+                ? `超 ${config?.feishuCopilot.draftRetentionHours ?? 24}h 自动清理`
+                : "不自动清理"}
+            </span>
+          </div>
+          <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
+            {draftInboxOpen ? "收起列表" : "点击展开"}
+          </span>
+        </div>
+
+        {draftInboxOpen && (
+          <div className="border-t border-zinc-200 px-5 pb-5 pt-4 dark:border-zinc-800">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                每条草稿均可在飞书卡片内或此处编辑确认后，以你本人身份回复原对话；超时后会自动从收件箱清理且不会重复推送。
+              </p>
+              <div className="flex flex-wrap items-center gap-2">
+                {(["all", "pending", "sent", "dismissed", "failed"] as const).map((st) => (
+                  <button
+                    key={st}
+                    type="button"
+                    onClick={() => setStatusFilter(st)}
+                    className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                      statusFilter === st
+                        ? "bg-blue-600 text-white"
+                        : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                    }`}
+                  >
+                    {st === "all" ? "全部" : DRAFT_STATUS_LABELS[st]}
+                  </button>
+                ))}
+                {(config?.feishuCopilot.draftRetentionHours ?? 24) > 0 && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handlePruneDrafts()}
+                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-blue-300 hover:text-blue-600 dark:border-zinc-700"
+                  >
+                    <Clock className="h-3 w-3" />
+                    清理过期
+                  </button>
+                )}
+                {drafts.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handleClearDrafts()}
+                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                    清空
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {drafts.length === 0 ? (
+              <div className="mt-4 rounded-lg border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-400 dark:border-zinc-800">
+                暂无副驾草稿。你可以使用上方「副驾全链路模拟器」发一张真实交互草稿卡片到飞书体验，或完成用户态 OAuth 后点击「立即扫描未读」。
+              </div>
+            ) : (
+              <div className="mt-4 space-y-3">
+                {drafts.map((d) => {
+                  const isSim = d.feishuMessageId.startsWith("sim_");
+                  const editable = d.status === "pending" || d.status === "failed";
+                  const currentText = editMap[d.id] ?? d.editedReply ?? d.suggestedReply;
+                  return (
+                    <div
+                      key={d.id}
+                      className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/70"
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="font-semibold text-sm">
+                            {d.senderName || "未知发送人"}
+                          </span>
+                          <Badge tone="neutral">
+                            {d.chatType === "p2p" ? "单聊" : `群聊 · ${d.chatName}`}
+                          </Badge>
+                          <Badge tone={d.urgency === "high" ? "high" : "neutral"}>
+                            {d.urgency === "high" ? "高优" : d.urgency === "low" ? "低优" : "普通"}
+                          </Badge>
+                          <Badge
+                            tone={
+                              d.status === "sent"
+                                ? "forwarded"
+                                : d.status === "failed"
+                                  ? "failed"
+                                  : d.status === "pending"
+                                    ? "standby"
+                                    : "filtered"
+                            }
+                          >
+                            {DRAFT_STATUS_LABELS[d.status] ?? d.status}
+                          </Badge>
+                          {isSim && <Badge tone="dry_run">模拟演练</Badge>}
+                          {d.digestState === "queued" && <Badge tone="standby">待低优汇总</Badge>}
+                        </div>
+                        <span className="text-[11px] text-zinc-400">
+                          #{d.id} ·{" "}
+                          {new Date(d.messageCreatedAt).toLocaleString("zh-CN", { hour12: false })}
+                        </span>
+                      </div>
+
+                      <div className="mt-2.5 space-y-1 text-xs">
+                        {d.aiSummary && (
+                          <div>
+                            <span className="font-medium text-blue-600 dark:text-blue-400">
+                              AI 摘要：
+                            </span>
+                            <span>{d.aiSummary}</span>
+                          </div>
+                        )}
+                        <div className="rounded-lg bg-white p-2.5 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
+                          {d.originalText}
+                        </div>
+                        {d.aiReason && (
+                          <div className="text-[11px] text-zinc-500">依据：{d.aiReason}</div>
+                        )}
+                        {d.errorMessage && (
+                          <div className="text-rose-600 dark:text-rose-400">
+                            错误：{d.errorMessage}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="mt-3">
+                        <label className="mb-1 block text-[11px] font-medium text-zinc-500">
+                          {editable ? "建议回复草稿（可编辑后以本人身份发送）" : "回复内容"}
+                        </label>
+                        <textarea
+                          rows={2}
+                          disabled={!editable}
+                          value={currentText}
+                          onChange={(e) =>
+                            setEditMap((prev) => ({ ...prev, [d.id]: e.target.value }))
+                          }
+                          className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
+                        />
+                      </div>
+
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap gap-2">
+                          {editable && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleSendDraft(d)}
+                                className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                              >
+                                <Send className="h-3.5 w-3.5" />
+                                {isSim ? "确认发送（演练）" : "确认以本人身份发送"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleRegenerate(d.id, "concise")}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                              >
+                                ⚡ 更简短
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleRegenerate(d.id, "polite")}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                              >
+                                🤝 更委婉
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleRegenerate(d.id, "defer")}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                              >
+                                ⏰ 稍后处理
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void dismissDraft(d.id)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                忽略
+                              </button>
+                            </>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+                          {d.cardMessageId && <span>卡片已推送</span>}
+                          {d.chatId.startsWith("oc_") && (
+                            <a
+                              href={`https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(d.chatId)}`}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400"
+                            >
+                              打开飞书原对话
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );

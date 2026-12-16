@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 220" width="880" height="220" fill="none">
+  <title>CyberStar Brand Wordmark Banner (V2 Simplified)</title>
+  <defs>
+    <linearGradient id="csb2-canvas" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#050816" />
+      <stop offset="58%" stop-color="#0B132B" />
+      <stop offset="100%" stop-color="#111C44" />
+    </linearGradient>
+    <radialGradient id="csb2-glow" cx="16%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#22D3EE" stop-opacity="0.22" />
+      <stop offset="55%" stop-color="#4F46E5" stop-opacity="0.10" />
+      <stop offset="100%" stop-color="#050816" stop-opacity="0" />
+    </radialGradient>
+    <linearGradient id="csb2-border" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.32" />
+      <stop offset="50%" stop-color="#6366F1" stop-opacity="0.16" />
+      <stop offset="100%" stop-color="#22D3EE" stop-opacity="0.28" />
+    </linearGradient>
+    <linearGradient id="csb2-star-text" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="52%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#818CF8" />
+    </linearGradient>
+    <linearGradient id="csb2-c-grad" x1="16%" y1="12%" x2="84%" y2="88%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="34%" stop-color="#38BDF8" />
+      <stop offset="68%" stop-color="#4F7DFF" />
+      <stop offset="100%" stop-color="#8B7CF6" />
+    </linearGradient>
+    <radialGradient id="csb2-node" cx="32%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="35%" stop-color="#67E8F9" />
+      <stop offset="75%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#8B5CF6" />
+    </radialGradient>
+  </defs>
+
+  <!-- Clean Deep-Space Banner Backdrop -->
+  <rect x="0" y="0" width="880" height="220" rx="24" fill="url(#csb2-canvas)" />
+  <rect x="0" y="0" width="880" height="220" rx="24" fill="url(#csb2-glow)" />
+  <rect x="1" y="1" width="878" height="218" rx="23" stroke="url(#csb2-border)" stroke-width="1.5" />
+
+  <!-- Simplified CyberStar Emblem -->
+  <g transform="translate(56 32) scale(0.305)">
+    <path
+      d="M 334.8 147.6 A 134 134 0 1 0 374.3 318.9"
+      stroke="url(#csb2-c-grad)"
+      stroke-width="30"
+      stroke-linecap="round"
+    />
+    <path d="M 256 156 C 246 220 220 246 156 256 L 256 256 Z" fill="#F0FDFA" />
+    <path d="M 256 156 C 266 220 292 246 356 256 L 256 256 Z" fill="#67E8F9" />
+    <path d="M 156 256 C 220 266 246 292 256 356 L 256 256 Z" fill="#93C5FD" />
+    <path d="M 356 256 C 292 266 266 292 256 356 L 256 256 Z" fill="#818CF8" />
+    <circle cx="388" cy="196" r="19" fill="url(#csb2-node)" />
+    <circle cx="382.5" cy="190.5" r="5" fill="#FFFFFF" opacity="0.88" />
+  </g>
+
+  <!-- Wordmark -->
+  <g transform="translate(236 0)">
+    <text
+      x="0"
+      y="108"
+      font-family="Inter, 'Segoe UI', -apple-system, BlinkMacSystemFont, sans-serif"
+      font-size="64"
+      font-weight="800"
+      letter-spacing="-1.5"
+    >
+      <tspan fill="#F8FAFC">Cyber</tspan><tspan fill="url(#csb2-star-text)">Star</tspan>
+    </text>
+
+    <text
+      x="3"
+      y="148"
+      fill="#94A3B8"
+      font-family="'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif"
+      font-size="18"
+      font-weight="500"
+      letter-spacing="1.2"
+    >个人数字助理与数字记忆底座 · Personal Digital Star</text>
+
+    <g transform="translate(3 166)" font-family="Inter, 'Segoe UI', sans-serif" font-size="11" font-weight="700" letter-spacing="1.4">
+      <rect x="0" y="0" width="116" height="24" rx="12" fill="#0F2147" stroke="#38BDF8" stroke-opacity="0.35" />
+      <circle cx="14" cy="12" r="3" fill="#22D3EE" />
+      <text x="24" y="16" fill="#BAE6FD">SIGNAL HUB</text>
+
+      <rect x="128" y="0" width="112" height="24" rx="12" fill="#131F48" stroke="#60A5FA" stroke-opacity="0.35" />
+      <circle cx="142" cy="12" r="3" fill="#60A5FA" />
+      <text x="152" y="16" fill="#BFDBFE">AI COPILOT</text>
+
+      <rect x="252" y="0" width="132" height="24" rx="12" fill="#1B1B4B" stroke="#A78BFA" stroke-opacity="0.35" />
+      <circle cx="266" cy="12" r="3" fill="#A78BFA" />
+      <text x="276" y="16" fill="#DDD6FE">MEMORY CORE</text>
+    </g>
+  </g>
+</svg>

@@ -271,9 +271,18 @@ export class FeishuClient {
       headerTitle = `${prefix}❌ 回复发送失败 · ${draft.senderName || "消息"}`;
       statusTag = { text: "发送失败", color: "red" };
     } else if (draft.urgency === "high") {
+      const isDirectMention = draft.aiReason.includes("[@我");
+      const isMentionAll = draft.aiReason.includes("[@所有人");
       headerTemplate = "red";
-      headerTitle = `${prefix}🔴 紧急飞书消息 · ${draft.senderName || "新消息"}`;
-      statusTag = { text: "高优先级", color: "red" };
+      headerTitle = isDirectMention
+        ? `${prefix}🔔 @我 · ${draft.senderName || "新消息"}`
+        : isMentionAll
+          ? `${prefix}📢 @所有人 · ${draft.senderName || "新消息"}`
+          : `${prefix}🔴 紧急飞书消息 · ${draft.senderName || "新消息"}`;
+      statusTag = {
+        text: isDirectMention ? "@我必达" : isMentionAll ? "@所有人" : "高优先级",
+        color: "red",
+      };
     } else if (draft.urgency === "low") {
       headerTemplate = "wathet";
       statusTag = { text: "低优先", color: "neutral" };
@@ -301,9 +310,10 @@ export class FeishuClient {
         });
       }
 
+      const formRev = draft.updatedAt.replace(/\D/g, "").slice(-6) || "0";
       bodyElements.push({
         tag: "form",
-        name: `copilot_form_${draft.id}`,
+        name: `copilot_form_${draft.id}_${formRev}`,
         vertical_spacing: "8px",
         elements: [
           {
@@ -327,6 +337,75 @@ export class FeishuClient {
               tag: "plain_text",
               content: isSimulated ? "✅ 确认发送（演练回调）" : "✅ 确认以本人身份发送",
             },
+          },
+        ],
+      });
+
+      // Quick one-click tone rewrite row
+      bodyElements.push({
+        tag: "column_set",
+        flex_mode: "trisect",
+        horizontal_spacing: "6px",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                size: "small",
+                width: "fill",
+                text: { tag: "plain_text", content: "⚡ 更简短" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "rewrite", style: "concise", draftId: String(draft.id) },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                size: "small",
+                width: "fill",
+                text: { tag: "plain_text", content: "🤝 更委婉" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "rewrite", style: "polite", draftId: String(draft.id) },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                size: "small",
+                width: "fill",
+                text: { tag: "plain_text", content: "⏰ 稍后处理" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "rewrite", style: "defer", draftId: String(draft.id) },
+                  },
+                ],
+              },
+            ],
           },
         ],
       });
@@ -451,6 +530,131 @@ export class FeishuClient {
             tag: "text_tag",
             text: { tag: "plain_text", content: statusTag.text },
             color: statusTag.color,
+          },
+        ],
+      },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements: bodyElements,
+      },
+    };
+  }
+
+  /**
+   * Build Feishu Card JSON 2.0 batched digest card for low-urgency unread messages.
+   */
+  static buildCopilotDigestCard(
+    drafts: CopilotDraftRecord[],
+    opts: { consoleUrl?: string; dismissed?: boolean } = {},
+  ): Record<string, unknown> {
+    const dismissed = Boolean(opts.dismissed);
+    const consoleUrl = opts.consoleUrl || "http://127.0.0.1:8787";
+    const lines = drafts.slice(0, 15).map((d, idx) => {
+      const scope = d.chatType === "p2p" ? "单聊" : d.chatName || "群聊";
+      const summary = (d.aiSummary || d.originalText).replace(/\s+/g, " ").trim().slice(0, 68);
+      return `**${idx + 1}. [${scope}] ${d.senderName || "未知"}**\n${summary}`;
+    });
+
+    if (drafts.length > 15) {
+      lines.push(`<font color='grey'>…… 另有 ${drafts.length - 15} 条，可在管理后台查看全部</font>`);
+    }
+
+    const bodyElements: Array<Record<string, unknown>> = [
+      {
+        tag: "markdown",
+        content: lines.join("\n\n") || "<font color='grey'>当前无待汇总低优消息。</font>",
+      },
+    ];
+
+    if (dismissed) {
+      bodyElements.push({
+        tag: "markdown",
+        content: "<font color='grey'>✅ 本批低优未读汇总已全部标记为已阅忽略。</font>",
+      });
+    } else if (drafts.length > 0) {
+      bodyElements.push({
+        tag: "column_set",
+        flex_mode: "bisect",
+        horizontal_spacing: "8px",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "primary_filled",
+                width: "fill",
+                text: { tag: "plain_text", content: "✅ 全部标记已阅忽略" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: {
+                      action: "dismiss_digest",
+                      draftIds: drafts.map((d) => d.id).join(","),
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                width: "fill",
+                text: { tag: "plain_text", content: "打开后台逐条回复" },
+                behaviors: [
+                  {
+                    type: "open_url",
+                    default_url: consoleUrl,
+                    pc_url: consoleUrl,
+                    ios_url: "",
+                    android_url: "",
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+    }
+
+    bodyElements.push({
+      tag: "markdown",
+      content: `<font color='grey'>CyberStar 飞书低优防打扰汇总 · ${formatLocalTime(new Date().toISOString())}</font>`,
+    });
+
+    return {
+      schema: "2.0",
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
+      header: {
+        template: dismissed ? "grey" : "indigo",
+        title: {
+          tag: "plain_text",
+          content: dismissed
+            ? `✅ 飞书低优未读汇总已处理（${drafts.length} 条）`
+            : `📬 飞书低优未读汇总（共 ${drafts.length} 条）`,
+        },
+        subtitle: {
+          tag: "plain_text",
+          content: "自动折叠低优群聊/普通通知，不打断专注工作",
+        },
+        text_tag_list: [
+          {
+            tag: "text_tag",
+            text: { tag: "plain_text", content: dismissed ? "已处理" : "防打扰汇总" },
+            color: dismissed ? "neutral" : "indigo",
           },
         ],
       },
