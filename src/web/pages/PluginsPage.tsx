@@ -79,11 +79,11 @@ export function PluginsPage({
       <div>
         <h1 className="text-2xl font-bold tracking-tight">插件中心</h1>
         <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          模块化插件注册表：一期激活 Mac 微信监听，二/三期扩展骨架已就绪。
+          模块化插件注册表：当前包含 Mac 微信通知监听与飞书消息 AI 副驾两个核心插件。
         </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-2">
         {plugins.map((p) => {
           const isPlanned = p.maturity === "planned";
           return (

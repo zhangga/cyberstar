@@ -6,11 +6,36 @@ export const UrgencySchema = z.enum(["high", "normal", "low"]);
 export const EventStatusSchema = z.enum(["forwarded", "filtered", "failed", "dry_run"]);
 export const PluginStateSchema = z.enum(["running", "stopped", "standby", "error", "planned"]);
 export const PluginMaturitySchema = z.enum(["active", "planned"]);
+export const CopilotDraftStatusSchema = z.enum(["pending", "sending", "sent", "dismissed", "failed"]);
+export const CopilotChatTypeSchema = z.enum(["p2p", "group"]);
+export const ReplyDeliveryModeSchema = z.enum(["web_browser", "openapi", "auto"]);
+export const WebBrowserChannelSchema = z.enum(["auto", "chrome", "msedge"]);
+
+/**
+ * Core user-identity scopes required for reading all P2P & group unread messages.
+ * `im:message.send_as_user` is optional because enterprise tenants often restrict it
+ * and use Feishu Web browser-assisted reply delivery instead.
+ */
+export const COPILOT_REQUIRED_USER_SCOPES = [
+  "offline_access",
+  "im:chat:read",
+  "im:chat.user_setting:read",
+  "im:message:readonly",
+  "im:message.p2p_msg:get_as_user",
+  "im:message.group_msg:get_as_user",
+] as const;
+
+export const COPILOT_OPTIONAL_SEND_SCOPES = ["im:message.send_as_user"] as const;
 
 export const DEFAULT_AI_SYSTEM_PROMPT =
   "你是用户的个人消息过滤副驾。用户希望在工作时不错过重要的微信消息，同时避免被无意义的闲聊、广告或群水消息打扰。\n" +
   "请根据发送人与消息内容判断是否需要立刻提醒用户，并严格返回 JSON 对象（不要包含 Markdown 代码块）：\n" +
   '{"should_notify": true/false, "urgency": "high"|"normal"|"low", "summary": "不超过40字的中文要点概括", "reason": "一句话说明判断依据"}';
+
+export const DEFAULT_COPILOT_SYSTEM_PROMPT =
+  "你是用户的飞书消息 AI 副驾。用户希望在不打断专注工作的前提下，快速掌握未读飞书单聊/群聊消息的重点，并获得可以直接以本人身份发出的自然、得体、简短的中文回复草稿。\n" +
+  "请结合会话类型（单聊/群聊）、发送人、最近上下文和最新消息判断重要度，并严格返回 JSON 对象（不要包含 Markdown 代码块）：\n" +
+  '{"should_notify": true/false, "urgency": "high"|"normal"|"low", "summary": "不超过50字的中文要点摘要", "suggested_reply": "可直接以本人身份发出的自然简短中文回复草稿（若不需要回复可为空字符串）", "reason": "一句话说明判断依据"}';
 
 export const ServerConfigSchema = z.object({
   host: z.string().default("127.0.0.1"),
@@ -58,14 +83,22 @@ export const FeishuCopilotConfigSchema = z.object({
   enabled: z.boolean().default(false),
   pollIntervalSeconds: z.number().min(5).max(300).default(20),
   excludeMuted: z.boolean().default(true),
+  includeP2P: z.boolean().default(true),
+  includeGroups: z.boolean().default(true),
+  maxChatsPerScan: z.number().int().min(1).max(50).default(15),
+  messagesPerChat: z.number().int().min(1).max(30).default(10),
+  lookbackMinutes: z.number().int().min(5).max(1440).default(60),
+  maxNewDraftsPerScan: z.number().int().min(1).max(20).default(5),
+  wsCallbacksEnabled: z.boolean().default(true),
   draftConfirmationRequired: z.boolean().default(true),
-});
-
-export const AttendanceGuardConfigSchema = z.object({
-  enabled: z.boolean().default(false),
-  clockInCheckTime: z.string().default("10:05"),
-  clockOutCheckTime: z.string().default("18:30"),
-  workdaysOnly: z.boolean().default(true),
+  replyDeliveryMode: ReplyDeliveryModeSchema.default("web_browser"),
+  webMessengerUrl: z.string().default("https://www.feishu.cn/messenger/"),
+  webBrowserChannel: WebBrowserChannelSchema.default("auto"),
+  webCdpUrl: z.string().default(""),
+  webHeadlessSend: z.boolean().default(true),
+  webAutoFillOnly: z.boolean().default(false),
+  ignoredChatIds: z.array(z.string()).default([]),
+  systemPrompt: z.string().default(DEFAULT_COPILOT_SYSTEM_PROMPT),
 });
 
 export const AppConfigSchema = z.object({
@@ -75,7 +108,6 @@ export const AppConfigSchema = z.object({
   filters: FilterConfigSchema.default({}),
   macWechat: MacWeChatConfigSchema.default({}),
   feishuCopilot: FeishuCopilotConfigSchema.default({}),
-  attendanceGuard: AttendanceGuardConfigSchema.default({}),
 });
 
 export type ReceiveIdType = z.infer<typeof ReceiveIdTypeSchema>;
@@ -84,6 +116,10 @@ export type Urgency = z.infer<typeof UrgencySchema>;
 export type EventStatus = z.infer<typeof EventStatusSchema>;
 export type PluginState = z.infer<typeof PluginStateSchema>;
 export type PluginMaturity = z.infer<typeof PluginMaturitySchema>;
+export type CopilotDraftStatus = z.infer<typeof CopilotDraftStatusSchema>;
+export type CopilotChatType = z.infer<typeof CopilotChatTypeSchema>;
+export type ReplyDeliveryMode = z.infer<typeof ReplyDeliveryModeSchema>;
+export type WebBrowserChannel = z.infer<typeof WebBrowserChannelSchema>;
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>;
@@ -91,7 +127,6 @@ export type AIConfig = z.infer<typeof AIConfigSchema>;
 export type FilterConfig = z.infer<typeof FilterConfigSchema>;
 export type MacWeChatConfig = z.infer<typeof MacWeChatConfigSchema>;
 export type FeishuCopilotConfig = z.infer<typeof FeishuCopilotConfigSchema>;
-export type AttendanceGuardConfig = z.infer<typeof AttendanceGuardConfigSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 export interface SafeAppConfig extends Omit<AppConfig, "feishu" | "ai"> {
@@ -196,4 +231,102 @@ export interface OverviewResponse {
   stats: EventStats;
   plugins: PluginInfo[];
   macDiagnostics: MacDiagnostics;
+}
+
+export interface CopilotDraftResult {
+  shouldNotify: boolean;
+  urgency: Urgency;
+  summary: string;
+  suggestedReply: string;
+  reason: string;
+}
+
+export interface CopilotDraftRecord {
+  id: number;
+  feishuMessageId: string;
+  chatId: string;
+  chatName: string;
+  chatType: CopilotChatType;
+  senderId: string;
+  senderName: string;
+  originalText: string;
+  messageCreatedAt: string;
+  urgency: Urgency;
+  aiSummary: string;
+  aiReason: string;
+  suggestedReply: string;
+  editedReply: string;
+  cardMessageId: string;
+  replyMessageId: string;
+  status: CopilotDraftStatus;
+  errorMessage: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CopilotDraftCounts {
+  total: number;
+  pending: number;
+  sent: number;
+  dismissed: number;
+  failed: number;
+}
+
+export interface SafeFeishuUserAuthStatus {
+  authorized: boolean;
+  userName: string;
+  openId: string;
+  email: string;
+  scopes: string[];
+  missingScopes: string[];
+  requiredScopes: string[];
+  canSendViaOpenApi: boolean;
+  expiresAt: string | null;
+  refreshExpiresAt: string | null;
+  hasRefreshToken: boolean;
+  tokenValid: boolean;
+  updatedAt: string | null;
+}
+
+export interface FeishuWebSenderStatus {
+  state: "closed" | "launching" | "login_required" | "ready" | "sending" | "error";
+  loggedIn: boolean;
+  headless: boolean;
+  currentUrl: string;
+  browserLabel: string;
+  profileDir: string;
+  lastError: string | null;
+  lastCheckedAt: string | null;
+  lastSentAt: string | null;
+}
+
+export interface DeviceAuthSessionView {
+  sessionId: string;
+  status: "pending" | "authorized" | "expired" | "denied" | "error";
+  userCode: string;
+  verificationUrl: string;
+  verificationUriComplete: string;
+  expiresAt: string;
+  intervalSeconds: number;
+  error?: string;
+}
+
+export interface AppUpgradeSessionView {
+  sessionId: string;
+  status: "pending" | "completed" | "expired" | "error";
+  url: string;
+  expiresAt: string | null;
+  error?: string;
+}
+
+export interface CopilotStatusResponse {
+  auth: SafeFeishuUserAuthStatus;
+  wsState: string;
+  wsError: string | null;
+  webSender: FeishuWebSenderStatus;
+  plugin: PluginInfo | null;
+  counts: CopilotDraftCounts;
+  lastScanAt: string | null;
+  lastScanSummary: string;
+  redirectCallbackUrl: string;
 }

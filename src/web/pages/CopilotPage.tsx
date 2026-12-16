@@ -1,0 +1,1302 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import {
+  Bot,
+  ExternalLink,
+  Globe,
+  KeyRound,
+  LogOut,
+  Play,
+  Radio,
+  RefreshCw,
+  Send,
+  ShieldPlus,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from "lucide-react";
+import type {
+  AppUpgradeSessionView,
+  CopilotChatType,
+  CopilotDraftRecord,
+  CopilotStatusResponse,
+  DeviceAuthSessionView,
+  ReplyDeliveryMode,
+  SafeAppConfig,
+  WebBrowserChannel,
+} from "../../shared/schemas.js";
+import { api } from "../lib/api";
+import { Badge, Switch } from "../components/Badge";
+
+const DRAFT_STATUS_LABELS: Record<string, string> = {
+  pending: "待确认",
+  sending: "网页发送中...",
+  sent: "已发送",
+  dismissed: "已忽略",
+  failed: "发送失败",
+};
+
+const WEB_SENDER_LABELS: Record<string, { label: string; tone: string }> = {
+  ready: { label: "网页版已登录就绪", tone: "live" },
+  login_required: { label: "等待扫码/SSO登录", tone: "standby" },
+  launching: { label: "正在启动浏览器...", tone: "standby" },
+  sending: { label: "正在网页版发送...", tone: "standby" },
+  error: { label: "异常", tone: "error" },
+  closed: { label: "浏览器未启动", tone: "neutral" },
+};
+
+const WS_STATE_LABELS: Record<string, { label: string; tone: string }> = {
+  connected: { label: "长连接已连通", tone: "live" },
+  connecting: { label: "正在连接...", tone: "standby" },
+  reconnecting: { label: "断线重连中...", tone: "standby" },
+  failed: { label: "连接失败", tone: "error" },
+  disabled: { label: "已关闭", tone: "stopped" },
+  idle: { label: "未连接", tone: "neutral" },
+};
+
+export function CopilotPage({
+  config,
+  refreshSignal,
+  onReloadApp,
+  onToast,
+}: {
+  config: SafeAppConfig | null;
+  refreshSignal: number;
+  onReloadApp: () => Promise<void>;
+  onToast: (msg: string, tone?: "ok" | "err") => void;
+}) {
+  const [status, setStatus] = useState<CopilotStatusResponse | null>(null);
+  const [drafts, setDrafts] = useState<CopilotDraftRecord[]>([]);
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [editMap, setEditMap] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState<string | null>(null);
+
+  // Device OAuth & App Upgrade active sessions
+  const [deviceSession, setDeviceSession] = useState<DeviceAuthSessionView | null>(null);
+  const [upgradeSession, setUpgradeSession] = useState<AppUpgradeSessionView | null>(null);
+
+  // Simulator form
+  const [simChatType, setSimChatType] = useState<CopilotChatType>("p2p");
+  const [simSender, setSimSender] = useState("产品经理小王");
+  const [simChatName, setSimChatName] = useState("");
+  const [simMessage, setSimMessage] = useState(
+    "下午 3 点的版本评审你能准时参加吗？另外接口文档这边需要你确认一下字段改动。",
+  );
+  const [simSendCard, setSimSendCard] = useState(true);
+
+  // Config form
+  const [pollInterval, setPollInterval] = useState(20);
+  const [excludeMuted, setExcludeMuted] = useState(true);
+  const [includeP2P, setIncludeP2P] = useState(true);
+  const [includeGroups, setIncludeGroups] = useState(true);
+  const [maxChatsPerScan, setMaxChatsPerScan] = useState(15);
+  const [lookbackMinutes, setLookbackMinutes] = useState(60);
+  const [maxNewDraftsPerScan, setMaxNewDraftsPerScan] = useState(5);
+  const [wsCallbacksEnabled, setWsCallbacksEnabled] = useState(true);
+  const [replyDeliveryMode, setReplyDeliveryMode] = useState<ReplyDeliveryMode>("web_browser");
+  const [webMessengerUrl, setWebMessengerUrl] = useState("https://www.feishu.cn/messenger/");
+  const [webBrowserChannel, setWebBrowserChannel] = useState<WebBrowserChannel>("auto");
+  const [webCdpUrl, setWebCdpUrl] = useState("");
+  const [webHeadlessSend, setWebHeadlessSend] = useState(true);
+  const [webAutoFillOnly, setWebAutoFillOnly] = useState(false);
+  const [systemPrompt, setSystemPrompt] = useState("");
+
+  // Quick web-sender test form
+  const [testChatName, setTestChatName] = useState("");
+  const [testText, setTestText] = useState("CyberStar 飞书网页版通道测试消息");
+  const [testFillOnly, setTestFillOnly] = useState(true);
+
+  const loadCopilot = useCallback(async () => {
+    try {
+      const [st, list] = await Promise.all([
+        api.getCopilotStatus(),
+        api.listCopilotDrafts({ status: statusFilter, limit: 50 }),
+      ]);
+      setStatus(st);
+      setDrafts(list.items);
+      setEditMap((prev) => {
+        const next = { ...prev };
+        for (const d of list.items) {
+          if (!(d.id in next)) {
+            next[d.id] = d.editedReply || d.suggestedReply;
+          }
+        }
+        return next;
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    }
+  }, [statusFilter, onToast]);
+
+  useEffect(() => {
+    void loadCopilot();
+  }, [loadCopilot, refreshSignal]);
+
+  useEffect(() => {
+    if (!config) return;
+    const c = config.feishuCopilot;
+    setPollInterval(c.pollIntervalSeconds);
+    setExcludeMuted(c.excludeMuted);
+    setIncludeP2P(c.includeP2P);
+    setIncludeGroups(c.includeGroups);
+    setMaxChatsPerScan(c.maxChatsPerScan);
+    setLookbackMinutes(c.lookbackMinutes);
+    setMaxNewDraftsPerScan(c.maxNewDraftsPerScan);
+    setWsCallbacksEnabled(c.wsCallbacksEnabled);
+    setReplyDeliveryMode(c.replyDeliveryMode);
+    setWebMessengerUrl(c.webMessengerUrl);
+    setWebBrowserChannel(c.webBrowserChannel);
+    setWebCdpUrl(c.webCdpUrl);
+    setWebHeadlessSend(c.webHeadlessSend);
+    setWebAutoFillOnly(c.webAutoFillOnly);
+    setSystemPrompt(c.systemPrompt);
+  }, [config]);
+
+  // Poll pending Device OAuth session automatically
+  useEffect(() => {
+    if (!deviceSession || deviceSession.status !== "pending") return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.getCopilotDeviceAuth(deviceSession.sessionId);
+        setDeviceSession(res.session);
+        if (res.session.status === "authorized") {
+          onToast(`飞书用户态授权成功：${res.auth.userName || res.auth.openId}`, "ok");
+          await loadCopilot();
+          await onReloadApp();
+        } else if (res.session.status !== "pending") {
+          onToast(res.session.error || `授权状态：${res.session.status}`, "err");
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, Math.max(2, deviceSession.intervalSeconds) * 1000);
+    return () => clearInterval(timer);
+  }, [deviceSession, loadCopilot, onReloadApp, onToast]);
+
+  // Poll pending App Upgrade session
+  useEffect(() => {
+    if (!upgradeSession || upgradeSession.status !== "pending") return;
+    const timer = setInterval(async () => {
+      try {
+        const res = await api.getCopilotAppUpgrade(upgradeSession.sessionId);
+        setUpgradeSession(res.session);
+        if (res.session.status === "completed") {
+          onToast("应用二期权限与卡片回调已升级完成，现在可进行用户态授权登录", "ok");
+          await loadCopilot();
+        }
+      } catch {
+        // Ignore transient poll errors
+      }
+    }, 3000);
+    return () => clearInterval(timer);
+  }, [upgradeSession, loadCopilot, onToast]);
+
+  async function handleTogglePlugin(enabled: boolean) {
+    setBusy("toggle");
+    try {
+      await api.togglePlugin("feishu_copilot", enabled);
+      onToast(`飞书消息 AI 副驾已${enabled ? "开启" : "关闭"}`, "ok");
+      await Promise.all([loadCopilot(), onReloadApp()]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleStartUpgrade() {
+    setBusy("upgrade");
+    try {
+      const res = await api.startCopilotAppUpgrade();
+      setUpgradeSession(res.session);
+      onToast("已生成一键补齐权限与卡片回调链接，请点击打开确认", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleStartDeviceAuth() {
+    setBusy("device-auth");
+    try {
+      const res = await api.startCopilotDeviceAuth();
+      setDeviceSession(res.session);
+      onToast("已发起设备码授权，请打开下方授权链接完成确认", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleWebOAuth() {
+    setBusy("web-oauth");
+    try {
+      const res = await api.getCopilotAuthorizeUrl();
+      window.open(res.url, "_blank", "noopener,noreferrer");
+      onToast("已在新标签页打开飞书 OAuth 授权页", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleLogout() {
+    setBusy("logout");
+    try {
+      await api.logoutCopilotOAuth();
+      setDeviceSession(null);
+      onToast("已退出飞书用户态登录", "ok");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleWsConnect(connect: boolean) {
+    setBusy("ws");
+    try {
+      if (connect) {
+        await api.connectCopilotWs();
+        onToast("已触发 WSClient 长连接建立", "ok");
+      } else {
+        await api.disconnectCopilotWs();
+        onToast("已断开 WSClient 长连接", "ok");
+      }
+      setTimeout(() => void loadCopilot(), 800);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleOpenWebLogin() {
+    setBusy("web-open");
+    try {
+      const res = await api.openWebSenderLogin();
+      onToast(
+        res.status.loggedIn
+          ? "飞书网页版已处于登录就绪状态"
+          : "已打开独立浏览器窗口，请在窗口中完成飞书网页版登录",
+        "ok",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCheckWebLogin() {
+    setBusy("web-check");
+    try {
+      const res = await api.checkWebSenderStatus(false);
+      onToast(
+        res.status.loggedIn
+          ? "检测通过：飞书网页版已登录就绪"
+          : `当前状态：${WEB_SENDER_LABELS[res.status.state]?.label ?? res.status.state}`,
+        res.status.loggedIn ? "ok" : "err",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCloseWebBrowser() {
+    setBusy("web-close");
+    try {
+      await api.closeWebSender();
+      onToast("已关闭独立飞书网页版浏览器", "ok");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSwitchHeadless() {
+    setBusy("web-headless");
+    try {
+      const res = await api.switchWebSenderHeadless();
+      onToast(
+        res.ok
+          ? "已切入后台无头静默模式（无窗口、不抢焦点）"
+          : res.error || "切入后台静默失败，请先打开窗口登录",
+        res.ok ? "ok" : "err",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleTestWebSend(e: FormEvent) {
+    e.preventDefault();
+    if (!testChatName.trim() || !testText.trim()) {
+      onToast("请先填写测试目标会话名（如你自己的名字或测试群）和消息内容", "err");
+      return;
+    }
+    setBusy("web-test-send");
+    try {
+      const res = await api.testWebSenderSend({
+        chatName: testChatName.trim(),
+        text: testText.trim(),
+        fillOnly: testFillOnly,
+      });
+      onToast(
+        res.result.filledOnly
+          ? `已定位「${res.result.resolvedChatTitle}」并填入输入框（未回车发送）`
+          : `已通过飞书网页版向「${res.result.resolvedChatTitle}」发出测试消息！`,
+        "ok",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleScanNow() {
+    setBusy("scan");
+    try {
+      const res = await api.scanCopilotUnread();
+      onToast(res.message || "扫描完成", res.ok ? "ok" : "err");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSimulate(e: FormEvent) {
+    e.preventDefault();
+    setBusy("simulate");
+    try {
+      const res = await api.simulateCopilot({
+        chatType: simChatType,
+        senderName: simSender,
+        chatName: simChatName || undefined,
+        messageText: simMessage,
+        sendCard: simSendCard,
+      });
+      setEditMap((prev) => ({ ...prev, [res.draft.id]: res.draft.suggestedReply }));
+      onToast(
+        res.draft.cardMessageId
+          ? `模拟草稿 #${res.draft.id} 已生成并推送交互卡片到飞书！`
+          : `模拟草稿 #${res.draft.id} 已生成`,
+        "ok",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSendDraft(d: CopilotDraftRecord) {
+    setBusy(`send-${d.id}`);
+    try {
+      const text = (editMap[d.id] ?? d.editedReply ?? d.suggestedReply).trim();
+      const res = await api.sendCopilotDraft(d.id, text);
+      onToast(
+        res.draft.feishuMessageId.startsWith("sim_")
+          ? `模拟草稿 #${d.id} 已确认（演练闭环）`
+          : `草稿 #${d.id} 已以本人身份发送回复`,
+        "ok",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilot();
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function dismissDraft(id: number) {
+    setBusy(`dismiss-${id}`);
+    try {
+      await api.dismissCopilotDraft(id);
+      onToast(`草稿 #${id} 已忽略`, "ok");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRegenerate(id: number) {
+    setBusy(`regen-${id}`);
+    try {
+      const res = await api.regenerateCopilotDraft(id);
+      setEditMap((prev) => ({ ...prev, [id]: res.draft.suggestedReply }));
+      onToast(`草稿 #${id} 已重新生成建议回复`, "ok");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleClearDrafts() {
+    setBusy("clear");
+    try {
+      const res = await api.clearCopilotDrafts();
+      onToast(`已清空 ${res.deleted} 条副驾草稿`, "ok");
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleSaveConfig(e: FormEvent) {
+    e.preventDefault();
+    setBusy("save-cfg");
+    try {
+      await api.updateConfig({
+        feishuCopilot: {
+          pollIntervalSeconds: Number(pollInterval) || 20,
+          excludeMuted,
+          includeP2P,
+          includeGroups,
+          maxChatsPerScan: Number(maxChatsPerScan) || 15,
+          lookbackMinutes: Number(lookbackMinutes) || 60,
+          maxNewDraftsPerScan: Number(maxNewDraftsPerScan) || 5,
+          wsCallbacksEnabled,
+          replyDeliveryMode,
+          webMessengerUrl: webMessengerUrl.trim() || "https://www.feishu.cn/messenger/",
+          webBrowserChannel,
+          webCdpUrl: webCdpUrl.trim(),
+          webHeadlessSend,
+          webAutoFillOnly,
+          systemPrompt: systemPrompt.trim(),
+        },
+      });
+      onToast("飞书副驾配置已保存并应用", "ok");
+      await Promise.all([loadCopilot(), onReloadApp()]);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  const auth = status?.auth;
+  const wsMeta = WS_STATE_LABELS[status?.wsState ?? "idle"] ?? WS_STATE_LABELS.idle;
+  const webSender = status?.webSender;
+  const webMeta = WEB_SENDER_LABELS[webSender?.state ?? "closed"] ?? WEB_SENDER_LABELS.closed;
+  const pluginEnabled = Boolean(config?.feishuCopilot.enabled);
+  const applinkHost =
+    config?.feishu.domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <div className="flex items-center gap-2">
+            <Bot className="h-6 w-6 text-blue-600" />
+            <h1 className="text-2xl font-bold tracking-tight">飞书消息 AI 副驾</h1>
+          </div>
+          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
+            无需拉机器人进群：以用户态 OAuth 扫描你的单聊与群聊未读消息，AI 分级摘要 + 起草回复，在飞书卡片或本页一键以本人身份发送。
+          </p>
+        </div>
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
+            <span className="text-xs font-medium">后台自动巡检</span>
+            <Switch
+              checked={pluginEnabled}
+              disabled={busy !== null}
+              onChange={(next) => void handleTogglePlugin(next)}
+            />
+          </div>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void handleScanNow()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            <Play className="h-4 w-4" />
+            {busy === "scan" ? "扫描中..." : "立即扫描未读"}
+          </button>
+          <button
+            type="button"
+            disabled={busy !== null}
+            onClick={() => void loadCopilot()}
+            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+          >
+            <RefreshCw className="h-4 w-4" />
+            刷新
+          </button>
+        </div>
+      </div>
+
+      {/* Top Status Cards: User OAuth + Web Browser Sender + WSClient */}
+      <div className="grid gap-4 lg:grid-cols-3">
+        {/* User OAuth Card */}
+        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <KeyRound className="h-4 w-4 text-blue-600" />
+              <h2 className="text-base font-semibold">1. 飞书用户态 OAuth 授权</h2>
+            </div>
+            <Badge tone={auth?.authorized && auth.tokenValid ? "live" : "standby"}>
+              {auth?.authorized
+                ? auth.tokenValid
+                  ? "已授权有效"
+                  : "Token 已过期"
+                : "待授权"}
+            </Badge>
+          </div>
+
+          {auth?.authorized ? (
+            <div className="mt-3 space-y-1.5 rounded-lg bg-zinc-50 p-3 text-xs dark:bg-zinc-950">
+              <div>
+                <span className="text-zinc-500">已绑定用户：</span>
+                <span className="font-semibold">{auth.userName || "(未知姓名)"}</span>
+                {auth.email && <span className="ml-2 text-zinc-500">({auth.email})</span>}
+              </div>
+              <div className="font-mono text-[11px] text-zinc-500">
+                open_id: {auth.openId || "-"}
+              </div>
+              <div className="text-zinc-500">
+                自动续期（refresh_token）：
+                <span className={auth.hasRefreshToken ? "text-emerald-600" : "text-amber-600"}>
+                  {auth.hasRefreshToken ? "已启用" : "未获取（约 2 小时后需重新登录）"}
+                </span>
+              </div>
+              {auth.missingScopes.length > 0 && (
+                <div className="pt-1 text-amber-600 dark:text-amber-400">
+                  尚缺用户权限：{auth.missingScopes.join(", ")}
+                </div>
+              )}
+            </div>
+          ) : (
+            <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+              先点「一键补齐应用二期权限与回调」为你的 CyberStar 独立应用开通用户态消息读写与{" "}
+              <code>card.action.trigger</code>，再完成一次设备码或网页 OAuth 授权。
+            </p>
+          )}
+
+          <div className="mt-3.5 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleStartUpgrade()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300"
+            >
+              <ShieldPlus className="h-3.5 w-3.5" />
+              {busy === "upgrade" ? "生成中..." : "一键补齐二期权限与回调"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleStartDeviceAuth()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+            >
+              <KeyRound className="h-3.5 w-3.5" />
+              {busy === "device-auth" ? "发起中..." : "设备码授权（推荐）"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleWebOAuth()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+            >
+              <ExternalLink className="h-3.5 w-3.5" />
+              网页 OAuth 授权
+            </button>
+            {auth?.authorized && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleLogout()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
+              >
+                <LogOut className="h-3.5 w-3.5" />
+                退出授权
+              </button>
+            )}
+          </div>
+
+          {upgradeSession && upgradeSession.url && (
+            <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-xs dark:border-blue-500/30 dark:bg-blue-500/10">
+              <div className="font-semibold text-blue-700 dark:text-blue-300">
+                {upgradeSession.status === "completed"
+                  ? "✅ 应用权限与回调已升级完成"
+                  : "请打开下方链接确认补齐 CyberStar 二期权限与卡片回调："}
+              </div>
+              <a
+                href={upgradeSession.url}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="mt-1.5 inline-flex items-center gap-1 break-all font-mono text-[11px] text-blue-600 underline dark:text-blue-400"
+              >
+                {upgradeSession.url}
+                <ExternalLink className="h-3 w-3 shrink-0" />
+              </a>
+            </div>
+          )}
+
+          {deviceSession && (
+            <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                  {deviceSession.status === "authorized"
+                    ? "✅ 设备码授权已完成"
+                    : deviceSession.status === "pending"
+                      ? "等待你在浏览器/飞书中确认授权..."
+                      : `授权结束：${deviceSession.error || deviceSession.status}`}
+                </span>
+                {deviceSession.userCode && (
+                  <code className="rounded bg-white px-2 py-0.5 font-mono text-xs font-bold text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
+                    {deviceSession.userCode}
+                  </code>
+                )}
+              </div>
+              {deviceSession.status === "pending" && (
+                <a
+                  href={deviceSession.verificationUriComplete}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="mt-1.5 inline-flex items-center gap-1 break-all font-mono text-[11px] text-emerald-700 underline dark:text-emerald-300"
+                >
+                  {deviceSession.verificationUriComplete}
+                  <ExternalLink className="h-3 w-3 shrink-0" />
+                </a>
+              )}
+            </div>
+          )}
+
+          {status?.redirectCallbackUrl && (
+            <div className="mt-2.5 text-[11px] text-zinc-400">
+              网页 OAuth 回调地址：<code>{status.redirectCallbackUrl}</code>
+            </div>
+          )}
+        </div>
+
+        {/* WSClient Card */}
+        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Radio className="h-4 w-4 text-emerald-600" />
+              <h2 className="text-base font-semibold">2. WSClient 长连接与卡片回调</h2>
+            </div>
+            <Badge tone={wsMeta.tone}>{wsMeta.label}</Badge>
+          </div>
+
+          <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+            通过官方 SDK <code>WSClient</code> 建立本地出站长连接（无需公网域名），接收飞书 Card
+            2.0 草稿卡片的「确认以本人身份发送 / 忽略」按钮回调（<code>card.action.trigger</code>）。
+          </p>
+
+          <div className="mt-3 grid grid-cols-4 gap-2 text-center">
+            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
+              <div className="text-lg font-bold text-blue-600">{status?.counts.pending ?? 0}</div>
+              <div className="text-[11px] text-zinc-500">待确认</div>
+            </div>
+            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
+              <div className="text-lg font-bold text-emerald-600">{status?.counts.sent ?? 0}</div>
+              <div className="text-[11px] text-zinc-500">已发送</div>
+            </div>
+            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
+              <div className="text-lg font-bold text-zinc-500">{status?.counts.dismissed ?? 0}</div>
+              <div className="text-[11px] text-zinc-500">已忽略</div>
+            </div>
+            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
+              <div className="text-lg font-bold text-rose-600">{status?.counts.failed ?? 0}</div>
+              <div className="text-[11px] text-zinc-500">失败</div>
+            </div>
+          </div>
+
+          <div className="mt-3 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
+            <div>最近巡检：{status?.lastScanSummary || "尚未执行"}</div>
+            {status?.wsError && (
+              <div className="mt-1 text-rose-600 dark:text-rose-400">
+                长连接异常：{status.wsError}
+              </div>
+            )}
+          </div>
+
+          <div className="mt-3.5 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleWsConnect(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+            >
+              <Radio className="h-3.5 w-3.5" />
+              建立/重连 WSClient
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleWsConnect(false)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+            >
+              断开长连接
+            </button>
+          </div>
+        </div>
+
+        {/* Web Browser Sender Card (Option A) */}
+        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <Globe className="h-4 w-4 text-indigo-600" />
+              <h2 className="text-base font-semibold">3. 飞书网页版发送通道</h2>
+            </div>
+            <Badge tone={webMeta.tone}>{webMeta.label}</Badge>
+          </div>
+
+          <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+            企业租户未开放 <code>im:message.send_as_user</code> 时，通过本机独立持久化浏览器窗口登录飞书网页版，确认草稿后单条自动定位原会话并以你本人身份发出。
+          </p>
+
+          <div className="mt-3 space-y-1 rounded-lg bg-zinc-50 p-2.5 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
+            <div>
+              运行模式：
+              {webSender?.state === "closed"
+                ? "未启动（发送时自动按无头静默模式拉起）"
+                : webSender?.headless
+                  ? "后台无头静默（无窗口、不抢焦点）"
+                  : webSender?.browserLabel || "可见登录窗口"}
+            </div>
+            {webSender?.currentUrl && (
+              <div className="truncate font-mono text-[11px] text-zinc-500">
+                页面：{webSender.currentUrl}
+              </div>
+            )}
+            {webSender?.lastSentAt && (
+              <div className="text-[11px] text-emerald-600">
+                最近发送：{new Date(webSender.lastSentAt).toLocaleString("zh-CN", { hour12: false })}
+              </div>
+            )}
+            {webSender?.lastError && (
+              <div className="text-rose-600 dark:text-rose-400">错误：{webSender.lastError}</div>
+            )}
+          </div>
+
+          <div className="mt-3.5 flex flex-wrap gap-2">
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleOpenWebLogin()}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              <Globe className="h-3.5 w-3.5" />
+              {busy === "web-open" ? "启动中..." : "打开飞书网页版登录"}
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleCheckWebLogin()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800"
+            >
+              检测登录
+            </button>
+            <button
+              type="button"
+              disabled={busy !== null}
+              onClick={() => void handleSwitchHeadless()}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+            >
+              {busy === "web-headless" ? "切换中..." : "切后台静默"}
+            </button>
+            {webSender?.state !== "closed" && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleCloseWebBrowser()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+              >
+                关闭浏览器
+              </button>
+            )}
+          </div>
+
+          <details className="mt-3 rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
+            <summary className="cursor-pointer font-medium text-zinc-700 dark:text-zinc-300">
+              定向测试网页版发送
+            </summary>
+            <form onSubmit={handleTestWebSend} className="mt-2.5 space-y-2">
+              <input
+                value={testChatName}
+                onChange={(e) => setTestChatName(e.target.value)}
+                placeholder="目标会话名（如你自己的名字 / 测试群）"
+                className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+              />
+              <input
+                value={testText}
+                onChange={(e) => setTestText(e.target.value)}
+                placeholder="测试消息内容"
+                className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+              />
+              <div className="flex items-center justify-between gap-2">
+                <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
+                  <input
+                    type="checkbox"
+                    checked={testFillOnly}
+                    onChange={(e) => setTestFillOnly(e.target.checked)}
+                  />
+                  仅填入输入框（不回车）
+                </label>
+                <button
+                  type="submit"
+                  disabled={busy !== null}
+                  className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  {busy === "web-test-send" ? "执行中..." : "测试发送"}
+                </button>
+              </div>
+            </form>
+          </details>
+        </div>
+      </div>
+
+      {/* Draft Inbox */}
+      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 className="text-base font-semibold">草稿收件箱（Draft Inbox）</h2>
+            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+              每条草稿均可在飞书卡片内或此处编辑确认后，以你本人身份回复原对话；修改后两边状态自动同步。
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {(["all", "pending", "sent", "dismissed", "failed"] as const).map((st) => (
+              <button
+                key={st}
+                type="button"
+                onClick={() => setStatusFilter(st)}
+                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
+                  statusFilter === st
+                    ? "bg-blue-600 text-white"
+                    : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                }`}
+              >
+                {st === "all" ? "全部" : DRAFT_STATUS_LABELS[st]}
+              </button>
+            ))}
+            {drafts.length > 0 && (
+              <button
+                type="button"
+                disabled={busy !== null}
+                onClick={() => void handleClearDrafts()}
+                className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700"
+              >
+                <Trash2 className="h-3 w-3" />
+                清空
+              </button>
+            )}
+          </div>
+        </div>
+
+        {drafts.length === 0 ? (
+          <div className="mt-4 rounded-lg border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-400 dark:border-zinc-800">
+            暂无副驾草稿。你可以使用下方「副驾全链路模拟器」发一张真实交互草稿卡片到飞书体验，或完成用户态 OAuth 后点击「立即扫描未读」。
+          </div>
+        ) : (
+          <div className="mt-4 space-y-3">
+            {drafts.map((d) => {
+              const isSim = d.feishuMessageId.startsWith("sim_");
+              const editable = d.status === "pending" || d.status === "failed";
+              const currentText = editMap[d.id] ?? d.editedReply ?? d.suggestedReply;
+              return (
+                <div
+                  key={d.id}
+                  className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/70"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="font-semibold text-sm">
+                        {d.senderName || "未知发送人"}
+                      </span>
+                      <Badge tone="neutral">
+                        {d.chatType === "p2p" ? "单聊" : `群聊 · ${d.chatName}`}
+                      </Badge>
+                      <Badge tone={d.urgency === "high" ? "high" : "neutral"}>
+                        {d.urgency === "high" ? "高优" : d.urgency === "low" ? "低优" : "普通"}
+                      </Badge>
+                      <Badge
+                        tone={
+                          d.status === "sent"
+                            ? "forwarded"
+                            : d.status === "failed"
+                              ? "failed"
+                              : d.status === "pending"
+                                ? "standby"
+                                : "filtered"
+                        }
+                      >
+                        {DRAFT_STATUS_LABELS[d.status] ?? d.status}
+                      </Badge>
+                      {isSim && <Badge tone="dry_run">模拟演练</Badge>}
+                    </div>
+                    <span className="text-[11px] text-zinc-400">
+                      #{d.id} · {new Date(d.messageCreatedAt).toLocaleString("zh-CN", { hour12: false })}
+                    </span>
+                  </div>
+
+                  <div className="mt-2.5 space-y-1 text-xs">
+                    {d.aiSummary && (
+                      <div>
+                        <span className="font-medium text-blue-600 dark:text-blue-400">
+                          AI 摘要：
+                        </span>
+                        <span>{d.aiSummary}</span>
+                      </div>
+                    )}
+                    <div className="rounded-lg bg-white p-2.5 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
+                      {d.originalText}
+                    </div>
+                    {d.aiReason && (
+                      <div className="text-[11px] text-zinc-500">依据：{d.aiReason}</div>
+                    )}
+                    {d.errorMessage && (
+                      <div className="text-rose-600 dark:text-rose-400">
+                        错误：{d.errorMessage}
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="mt-3">
+                    <label className="mb-1 block text-[11px] font-medium text-zinc-500">
+                      {editable ? "建议回复草稿（可编辑后以本人身份发送）" : "回复内容"}
+                    </label>
+                    <textarea
+                      rows={2}
+                      disabled={!editable}
+                      value={currentText}
+                      onChange={(e) =>
+                        setEditMap((prev) => ({ ...prev, [d.id]: e.target.value }))
+                      }
+                      className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                  </div>
+
+                  <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap gap-2">
+                      {editable && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleSendDraft(d)}
+                            className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            {isSim ? "确认发送（演练）" : "确认以本人身份发送"}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleRegenerate(d.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
+                          >
+                            <Sparkles className="h-3.5 w-3.5" />
+                            重新生成
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void dismissDraft(d.id)}
+                            className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300"
+                          >
+                            <XCircle className="h-3.5 w-3.5" />
+                            忽略
+                          </button>
+                        </>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-3 text-[11px] text-zinc-400">
+                      {d.cardMessageId && <span>卡片已推送</span>}
+                      {d.chatId.startsWith("oc_") && (
+                        <a
+                          href={`https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(d.chatId)}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400"
+                        >
+                          打开飞书原对话
+                          <ExternalLink className="h-3 w-3" />
+                        </a>
+                      )}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </div>
+
+      {/* Bottom 2-col: Simulator + Settings */}
+      <div className="grid gap-4 lg:grid-cols-2">
+        {/* Simulator */}
+        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <div className="flex items-center gap-2">
+            <Sparkles className="h-4 w-4 text-blue-600" />
+            <h2 className="text-base font-semibold">副驾全链路模拟器</h2>
+          </div>
+          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+            模拟一条飞书未读消息，测试 AI 摘要与草稿生成，并直接往你的飞书发送一张可编辑、可点按钮的 Card 2.0 交互卡片（确认发送仅做安全演练，不会打扰任何真实同事）。
+          </p>
+
+          <form onSubmit={handleSimulate} className="mt-4 space-y-3">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div>
+                <label className="mb-1 block text-xs font-medium">会话类型</label>
+                <select
+                  value={simChatType}
+                  onChange={(e) => setSimChatType(e.target.value as CopilotChatType)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="p2p">单聊（P2P）</option>
+                  <option value="group">群聊</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">发送人</label>
+                <input
+                  value={simSender}
+                  onChange={(e) => setSimSender(e.target.value)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+            </div>
+
+            {simChatType === "group" && (
+              <div>
+                <label className="mb-1 block text-xs font-medium">群聊名称</label>
+                <input
+                  value={simChatName}
+                  onChange={(e) => setSimChatName(e.target.value)}
+                  placeholder="项目发布同步群"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+            )}
+
+            <div>
+              <label className="mb-1 block text-xs font-medium">模拟未读消息内容</label>
+              <textarea
+                rows={3}
+                value={simMessage}
+                onChange={(e) => setSimMessage(e.target.value)}
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-1">
+              <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={simSendCard}
+                  onChange={(e) => setSimSendCard(e.target.checked)}
+                />
+                同步推送真实 Card 2.0 交互卡片到飞书
+              </label>
+              <button
+                type="submit"
+                disabled={busy !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <Send className="h-3.5 w-3.5" />
+                {busy === "simulate" ? "生成中..." : "发起模拟草稿"}
+              </button>
+            </div>
+          </form>
+        </div>
+
+        {/* Strategy & Prompt Config */}
+        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+          <h2 className="text-base font-semibold">扫描策略与副驾提示词</h2>
+          <form onSubmit={handleSaveConfig} className="mt-3 space-y-3">
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium">轮询间隔（秒）</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={300}
+                  value={pollInterval}
+                  onChange={(e) => setPollInterval(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">回溯窗口（分钟）</label>
+                <input
+                  type="number"
+                  min={5}
+                  max={1440}
+                  value={lookbackMinutes}
+                  onChange={(e) => setLookbackMinutes(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">每次最多扫描会话数</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={maxChatsPerScan}
+                  onChange={(e) => setMaxChatsPerScan(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">单次最多生成草稿数</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={20}
+                  value={maxNewDraftsPerScan}
+                  onChange={(e) => setMaxNewDraftsPerScan(Number(e.target.value))}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-3">
+              <div>
+                <label className="mb-1 block text-xs font-medium">本人回复发送通道</label>
+                <select
+                  value={replyDeliveryMode}
+                  onChange={(e) => setReplyDeliveryMode(e.target.value as ReplyDeliveryMode)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="web_browser">飞书网页版自动发送（方式 A，推荐）</option>
+                  <option value="auto">自动选择（有 OpenAPI 权限优先 API，否则网页版）</option>
+                  <option value="openapi">飞书 OpenAPI 代发（需 send_as_user）</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">本机浏览器</label>
+                <select
+                  value={webBrowserChannel}
+                  onChange={(e) => setWebBrowserChannel(e.target.value as WebBrowserChannel)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="auto">自动检测（Chrome 优先，回退 Edge）</option>
+                  <option value="chrome">Google Chrome</option>
+                  <option value="msedge">Microsoft Edge</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">飞书网页版入口 URL</label>
+                <input
+                  value={webMessengerUrl}
+                  onChange={(e) => setWebMessengerUrl(e.target.value)}
+                  placeholder="https://www.feishu.cn/messenger/"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-[11px] outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">可选 Chrome CDP 地址</label>
+                <input
+                  value={webCdpUrl}
+                  onChange={(e) => setWebCdpUrl(e.target.value)}
+                  placeholder="留空用独立 Profile；或填 http://127.0.0.1:9222"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-[11px] outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1 text-xs">
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={excludeMuted}
+                  onChange={(e) => setExcludeMuted(e.target.checked)}
+                />
+                跳过免打扰会话
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={wsCallbacksEnabled}
+                  onChange={(e) => setWsCallbacksEnabled(e.target.checked)}
+                />
+                启用 WSClient 卡片回调
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={includeP2P}
+                  onChange={(e) => setIncludeP2P(e.target.checked)}
+                />
+                扫描单聊（P2P）
+              </label>
+              <label className="inline-flex items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={includeGroups}
+                  onChange={(e) => setIncludeGroups(e.target.checked)}
+                />
+                扫描群聊
+              </label>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={webHeadlessSend}
+                  onChange={(e) => setWebHeadlessSend(e.target.checked)}
+                />
+                后台无头静默发送（平时不弹浏览器窗口、不抢前台焦点；仅首次登录弹窗）
+              </label>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={webAutoFillOnly}
+                  onChange={(e) => setWebAutoFillOnly(e.target.checked)}
+                />
+                安全确认模式：网页版仅自动定位会话并填入草稿（不自动按回车发送）
+              </label>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium">副驾系统提示词</label>
+              <textarea
+                rows={3}
+                value={systemPrompt}
+                onChange={(e) => setSystemPrompt(e.target.value)}
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs leading-relaxed outline-none dark:border-zinc-700 dark:bg-zinc-950"
+              />
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={busy !== null}
+                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                {busy === "save-cfg" ? "保存中..." : "保存副驾配置"}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}

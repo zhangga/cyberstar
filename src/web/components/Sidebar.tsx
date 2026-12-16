@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bot,
   History,
   LayoutGrid,
   Moon,
@@ -10,10 +11,11 @@ import {
 } from "lucide-react";
 import { Badge } from "./Badge";
 
-export type NavTab = "overview" | "plugins" | "rules" | "settings" | "history";
+export type NavTab = "overview" | "copilot" | "plugins" | "rules" | "settings" | "history";
 
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: "overview", label: "总览与联调", icon: Activity },
+  { id: "copilot", label: "飞书 AI 副驾", icon: Bot },
   { id: "plugins", label: "插件中心", icon: LayoutGrid },
   { id: "rules", label: "过滤与隐私规则", icon: ShieldCheck },
   { id: "settings", label: "飞书与 AI 配置", icon: Settings },

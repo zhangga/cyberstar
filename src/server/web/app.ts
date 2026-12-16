@@ -69,6 +69,13 @@ export function createApp(rt: CyberStarRuntime): Hono {
       if ("macWechat" in patch) {
         await rt.plugins.restart("mac_wechat");
       }
+      if ("feishuCopilot" in patch || "feishu" in patch) {
+        if (rt.copilot.isEnabled()) {
+          await rt.plugins.restart("feishu_copilot");
+        } else if (!rt.configManager.config.feishuCopilot.wsCallbacksEnabled) {
+          rt.copilot.stopWsClient();
+        }
+      }
       return c.json(rt.configManager.toSafeConfig());
     } catch (err) {
       return c.json(
@@ -191,6 +198,358 @@ export function createApp(rt: CyberStarRuntime): Hono {
   app.post("/api/ai/test", async (c) => {
     const res = await rt.ai.testConnection();
     return c.json(res);
+  });
+
+  // ---- Feishu Copilot (Phase 2) APIs ----
+
+  function resolveCopilotCallbackUrl(reqUrl: string): string {
+    try {
+      const u = new URL(reqUrl);
+      return `${u.origin}/api/copilot/oauth/callback`;
+    } catch {
+      const { host, port } = rt.configManager.config.server;
+      return `http://${host}:${port}/api/copilot/oauth/callback`;
+    }
+  }
+
+  app.get("/api/copilot/status", (c) => {
+    return c.json(rt.copilot.getStatus(resolveCopilotCallbackUrl(c.req.url)));
+  });
+
+  app.post("/api/copilot/ws/connect", (c) => {
+    rt.copilot.ensureWsConnected();
+    return c.json({ ok: true, ...rt.copilot.getWsState() });
+  });
+
+  app.post("/api/copilot/ws/disconnect", (c) => {
+    rt.copilot.stopWsClient();
+    return c.json({ ok: true, ...rt.copilot.getWsState() });
+  });
+
+  // ---- Feishu Web Browser Sender (Option A) ----
+
+  app.get("/api/copilot/web-sender/status", async (c) => {
+    const status = await rt.feishuWebSender.checkLoginStatus({ launchIfClosed: false });
+    return c.json({ ok: true, status });
+  });
+
+  app.post("/api/copilot/web-sender/open", async (c) => {
+    try {
+      const status = await rt.feishuWebSender.openForLogin();
+      rt.bus.emit({ type: "copilot", data: { event: "web_sender_updated", status } });
+      return c.json({ ok: true, status });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/web-sender/headless", async (c) => {
+    try {
+      const status = await rt.feishuWebSender.switchToHeadless();
+      rt.bus.emit({ type: "copilot", data: { event: "web_sender_updated", status } });
+      return c.json({ ok: status.loggedIn, status, ...(status.lastError ? { error: status.lastError } : {}) });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/web-sender/check", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { launchIfClosed?: boolean };
+      const status = await rt.feishuWebSender.checkLoginStatus({
+        launchIfClosed: Boolean(body.launchIfClosed),
+      });
+      rt.bus.emit({ type: "copilot", data: { event: "web_sender_updated", status } });
+      return c.json({ ok: true, status });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/web-sender/close", async (c) => {
+    await rt.feishuWebSender.close();
+    const status = rt.feishuWebSender.getStatus();
+    rt.bus.emit({ type: "copilot", data: { event: "web_sender_updated", status } });
+    return c.json({ ok: true, status });
+  });
+
+  app.get("/api/copilot/web-sender/inspect", async (c) => {
+    try {
+      const probeSearch = c.req.query("probeSearch") ?? "";
+      const info = await rt.feishuWebSender.inspectDom({ probeSearch });
+      return c.json({ ok: true, info });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/web-sender/test-send", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        chatId?: string;
+        chatName?: string;
+        senderName?: string;
+        chatType?: "p2p" | "group";
+        text?: string;
+        fillOnly?: boolean;
+      };
+      const res = await rt.feishuWebSender.sendMessageToChat({
+        chatId: body.chatId,
+        chatName: (body.chatName ?? "").trim(),
+        senderName: (body.senderName ?? "").trim(),
+        chatType: body.chatType === "group" ? "group" : "p2p",
+        text: (body.text ?? "").trim(),
+        fillOnly: Boolean(body.fillOnly),
+      });
+      return c.json({ ok: true, result: res, status: rt.feishuWebSender.getStatus() });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/upgrade-app/start", async (c) => {
+    try {
+      const session = await rt.feishuUser.startAppUpgrade();
+      return c.json({ ok: true, session });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.get("/api/copilot/upgrade-app/:sessionId", (c) => {
+    const session = rt.feishuUser.getAppUpgradeSession(c.req.param("sessionId"));
+    if (!session) {
+      return c.json({ ok: false, error: "未找到该权限升级会话" }, 404);
+    }
+    return c.json({ ok: true, session });
+  });
+
+  app.post("/api/copilot/oauth/device/start", async (c) => {
+    try {
+      const session = await rt.feishuUser.startDeviceAuth();
+      return c.json({ ok: true, session });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.get("/api/copilot/oauth/device/:sessionId", (c) => {
+    const session = rt.feishuUser.getDeviceSession(c.req.param("sessionId"));
+    if (!session) {
+      return c.json({ ok: false, error: "未找到该设备授权会话" }, 404);
+    }
+    return c.json({
+      ok: true,
+      session,
+      auth: rt.feishuUser.getSafeStatus(),
+    });
+  });
+
+  app.get("/api/copilot/oauth/authorize-url", (c) => {
+    try {
+      const redirectUri = resolveCopilotCallbackUrl(c.req.url);
+      const { url } = rt.feishuUser.buildAuthorizeUrl(redirectUri);
+      return c.json({ ok: true, url, redirectUri });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.get("/api/copilot/oauth/callback", async (c) => {
+    const error = c.req.query("error");
+    const code = c.req.query("code");
+    const state = c.req.query("state");
+
+    if (error) {
+      return c.html(
+        `<html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
+          <h2>❌ 飞书用户态授权未完成</h2>
+          <p>飞书返回错误：<code>${error}</code></p>
+          <p><a href="/">返回 CyberStar 管理后台</a></p>
+        </body></html>`,
+        400,
+      );
+    }
+
+    if (!code || !state) {
+      return c.html(
+        `<html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
+          <h2>❌ 缺少 OAuth 回调参数</h2>
+          <p>未收到 code 或 state 参数，请从 CyberStar 管理后台重新发起授权。</p>
+          <p><a href="/">返回 CyberStar 管理后台</a></p>
+        </body></html>`,
+        400,
+      );
+    }
+
+    try {
+      const auth = await rt.feishuUser.exchangeAuthorizationCode(
+        code,
+        state,
+        resolveCopilotCallbackUrl(c.req.url),
+      );
+      rt.bus.emit({ type: "copilot", data: { event: "auth_updated", auth } });
+      return c.html(
+        `<html><meta charset="utf-8"><meta http-equiv="refresh" content="2;url=/" /><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
+          <h2>✅ CyberStar 飞书用户态授权成功</h2>
+          <p>已绑定账号：<strong>${auth.userName || auth.openId}</strong></p>
+          <p>2 秒后自动返回 CyberStar 管理后台…… <a href="/">立即返回</a></p>
+        </body></html>`,
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      return c.html(
+        `<html><meta charset="utf-8"><body style="font-family:sans-serif;padding:40px;max-width:560px;margin:auto">
+          <h2>❌ 飞书 OAuth 换取 Token 失败</h2>
+          <p>${msg}</p>
+          <p><a href="/">返回 CyberStar 管理后台</a></p>
+        </body></html>`,
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/oauth/logout", (c) => {
+    rt.feishuUser.logout();
+    const auth = rt.feishuUser.getSafeStatus();
+    rt.bus.emit({ type: "copilot", data: { event: "auth_updated", auth } });
+    return c.json({ ok: true, auth });
+  });
+
+  app.get("/api/copilot/drafts", (c) => {
+    const limit = Number.parseInt(c.req.query("limit") ?? "50", 10);
+    const status = c.req.query("status");
+    const search = c.req.query("search");
+    const items = rt.storage.listCopilotDrafts({
+      limit: Number.isFinite(limit) ? limit : 50,
+      status,
+      search,
+    });
+    return c.json({
+      items,
+      counts: rt.storage.getCopilotDraftCounts(),
+    });
+  });
+
+  app.delete("/api/copilot/drafts", (c) => {
+    const deleted = rt.storage.clearCopilotDrafts();
+    rt.bus.emit({ type: "copilot", data: { event: "drafts_cleared" } });
+    return c.json({ deleted });
+  });
+
+  app.post("/api/copilot/scan", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+      const res = await rt.copilot.scanUnreadMessages({ dryRun: Boolean(body.dryRun) });
+      return c.json(res);
+    } catch (err) {
+      return c.json(
+        {
+          ok: false,
+          scannedChats: 0,
+          unreadFound: 0,
+          draftsCreated: 0,
+          skippedByAi: 0,
+          drafts: [],
+          message: err instanceof Error ? err.message : String(err),
+          error: err instanceof Error ? err.message : String(err),
+        },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/simulate", async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        chatName?: string;
+        chatType?: "p2p" | "group";
+        senderName?: string;
+        messageText?: string;
+        sendCard?: boolean;
+      };
+      const draft = await rt.copilot.simulateIncomingMessage(body);
+      return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/drafts/:id/send", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { replyText?: string };
+      const draft = await rt.copilot.approveAndSendDraft(id, body.replyText);
+      return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/drafts/:id/dismiss", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const draft = await rt.copilot.dismissDraft(id);
+      return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/drafts/:id/regenerate", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { instruction?: string };
+      const draft = await rt.copilot.regenerateDraft(id, body.instruction);
+      return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
   });
 
   app.post("/api/simulate/wechat", async (c) => {

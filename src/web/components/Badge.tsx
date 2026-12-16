@@ -9,7 +9,7 @@ export const STATUS_LABELS: Record<string, string> = {
   standby: "待机",
   stopped: "已停止",
   error: "异常",
-  planned: "二/三期预留",
+  planned: "规划中",
 };
 
 const TONE_CLASSES: Record<string, string> = {

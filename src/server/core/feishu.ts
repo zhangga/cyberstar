@@ -1,5 +1,11 @@
 import * as lark from "@larksuiteoapi/node-sdk";
-import type { FeishuConfig, NotificationEvent, Urgency } from "../../shared/schemas.js";
+import type {
+  CopilotDraftRecord,
+  FeishuConfig,
+  FeishuDomain,
+  NotificationEvent,
+  Urgency,
+} from "../../shared/schemas.js";
 
 export class FeishuAPIError extends Error {
   readonly code: number;
@@ -209,6 +215,252 @@ export class FeishuClient {
     } catch (err) {
       throw normalizeSdkError(err);
     }
+  }
+
+  async patchCard(messageId: string, card: Record<string, unknown>): Promise<void> {
+    if (!messageId) return;
+    try {
+      const client = this.getClient();
+      const res = await client.im.v1.message.patch({
+        path: { message_id: messageId },
+        data: { content: JSON.stringify(card) },
+      });
+      if (res.code && res.code !== 0) {
+        throw new FeishuAPIError(
+          res.code,
+          res.msg ?? "patch card failed",
+          ERROR_HINTS[res.code] ?? "",
+        );
+      }
+    } catch (err) {
+      throw normalizeSdkError(err);
+    }
+  }
+
+  /**
+   * Build Feishu Card JSON 2.0 interactive draft card for Feishu Copilot.
+   * Supports inline editable reply inside a form container + one-click send as user + dismiss + deep link.
+   */
+  static buildCopilotDraftCard(
+    draft: CopilotDraftRecord,
+    domain: FeishuDomain = "feishu",
+  ): Record<string, unknown> {
+    const applinkHost = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+    const chatLabel = draft.chatType === "p2p" ? "单聊" : `群聊 · ${draft.chatName || "未命名群"}`;
+    const isSimulated = draft.feishuMessageId.startsWith("sim_");
+    const prefix = isSimulated ? "[模拟] " : "";
+
+    let headerTemplate = "blue";
+    let headerTitle = `${prefix}🤖 飞书副驾 · ${draft.senderName || "新消息"}`;
+    let statusTag = { text: "待确认", color: "blue" };
+
+    if (draft.status === "sent") {
+      headerTemplate = "green";
+      headerTitle = `${prefix}✅ 已以本人身份回复 · ${draft.senderName || "消息"}`;
+      statusTag = { text: "已发送", color: "green" };
+    } else if (draft.status === "sending") {
+      headerTemplate = "wathet";
+      headerTitle = `${prefix}⏳ 正在通过飞书网页版发送 · ${draft.senderName || "消息"}`;
+      statusTag = { text: "发送中", color: "blue" };
+    } else if (draft.status === "dismissed") {
+      headerTemplate = "grey";
+      headerTitle = `${prefix}🙈 已忽略 · ${draft.senderName || "消息"}`;
+      statusTag = { text: "已忽略", color: "neutral" };
+    } else if (draft.status === "failed") {
+      headerTemplate = "red";
+      headerTitle = `${prefix}❌ 回复发送失败 · ${draft.senderName || "消息"}`;
+      statusTag = { text: "发送失败", color: "red" };
+    } else if (draft.urgency === "high") {
+      headerTemplate = "red";
+      headerTitle = `${prefix}🔴 紧急飞书消息 · ${draft.senderName || "新消息"}`;
+      statusTag = { text: "高优先级", color: "red" };
+    } else if (draft.urgency === "low") {
+      headerTemplate = "wathet";
+      statusTag = { text: "低优先", color: "neutral" };
+    }
+
+    const bodyElements: Array<Record<string, unknown>> = [];
+
+    const summaryLines = [
+      `**会话：** ${chatLabel}　**发送人：** ${draft.senderName || "未知"}`,
+      ...(draft.aiSummary ? [`**AI 摘要：** ${draft.aiSummary}`] : []),
+      `**原消息：** ${draft.originalText.slice(0, 400)}`,
+      ...(draft.aiReason ? [`<font color='grey'>研判依据：${draft.aiReason}</font>`] : []),
+    ];
+
+    bodyElements.push({
+      tag: "markdown",
+      content: summaryLines.join("\n"),
+    });
+
+    if (draft.status === "pending" || draft.status === "failed") {
+      if (draft.status === "failed" && draft.errorMessage) {
+        bodyElements.push({
+          tag: "markdown",
+          content: `<font color='red'>上次失败原因：${draft.errorMessage}</font>`,
+        });
+      }
+
+      bodyElements.push({
+        tag: "form",
+        name: `copilot_form_${draft.id}`,
+        vertical_spacing: "8px",
+        elements: [
+          {
+            tag: "input",
+            name: "reply_text",
+            required: true,
+            input_type: "multiline_text",
+            rows: 3,
+            width: "fill",
+            label: { tag: "plain_text", content: "建议回复（可编辑后确认发送）" },
+            placeholder: { tag: "plain_text", content: "输入要以本人身份回复的内容..." },
+            default_value: draft.editedReply || draft.suggestedReply,
+          },
+          {
+            tag: "button",
+            name: `btn_send_${draft.id}`,
+            form_action_type: "submit",
+            type: "primary_filled",
+            width: "fill",
+            text: {
+              tag: "plain_text",
+              content: isSimulated ? "✅ 确认发送（演练回调）" : "✅ 确认以本人身份发送",
+            },
+          },
+        ],
+      });
+
+      const actionColumns: Array<Record<string, unknown>> = [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: "default",
+              width: "fill",
+              text: { tag: "plain_text", content: "🙈 忽略此条" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "dismiss", draftId: String(draft.id) },
+                },
+              ],
+            },
+          ],
+        },
+      ];
+
+      if (draft.chatId.startsWith("oc_")) {
+        actionColumns.push({
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: "default",
+              width: "fill",
+              text: { tag: "plain_text", content: "打开原对话" },
+              behaviors: [
+                {
+                  type: "open_url",
+                  default_url: `https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(draft.chatId)}`,
+                  pc_url: "",
+                  ios_url: "",
+                  android_url: "",
+                },
+              ],
+            },
+          ],
+        });
+      }
+
+      bodyElements.push({
+        tag: "column_set",
+        flex_mode: "bisect",
+        horizontal_spacing: "8px",
+        columns: actionColumns,
+      });
+    } else if (draft.status === "sending") {
+      const pendingText = draft.editedReply || draft.suggestedReply;
+      bodyElements.push({
+        tag: "markdown",
+        content:
+          `**待发送内容：**\n> ${pendingText.replace(/\n/g, "\n> ")}\n` +
+          "<font color='grey'>正在通过本机飞书网页版以本人身份发送，完成后卡片会自动变为绿色……</font>",
+      });
+    } else if (draft.status === "sent") {
+      const sentText = draft.editedReply || draft.suggestedReply;
+      const isWebReply = draft.replyMessageId.startsWith("web_");
+      const isWebFilled = draft.replyMessageId.startsWith("web_fill_");
+      bodyElements.push({
+        tag: "markdown",
+        content:
+          `**${isWebFilled ? "已填入网页版输入框" : "已发送内容"}：**\n> ${sentText.replace(/\n/g, "\n> ")}\n` +
+          (isSimulated
+            ? "<font color='grey'>（模拟演练：已验证飞书卡片回调闭环，未向外部真实会话发送）</font>"
+            : isWebFilled
+              ? "<font color='grey'>（已通过飞书网页版填入原对话输入框，请切换窗口核对后回车发出）</font>"
+              : isWebReply
+                ? "<font color='grey'>（已通过本机飞书网页版以本人身份发出）</font>"
+                : `<font color='grey'>回复消息 ID：${draft.replyMessageId || "-"}</font>`),
+      });
+      if (draft.chatId.startsWith("oc_")) {
+        bodyElements.push({
+          tag: "button",
+          type: "default",
+          text: { tag: "plain_text", content: "打开原对话" },
+          behaviors: [
+            {
+              type: "open_url",
+              default_url: `https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(draft.chatId)}`,
+              pc_url: "",
+              ios_url: "",
+              android_url: "",
+            },
+          ],
+        });
+      }
+    } else if (draft.status === "dismissed") {
+      bodyElements.push({
+        tag: "markdown",
+        content: "<font color='grey'>已标记为忽略，无需回复。</font>",
+      });
+    }
+
+    bodyElements.push({
+      tag: "markdown",
+      content: `<font color='grey'>CyberStar 飞书副驾 · 草稿 #${draft.id} · ${formatLocalTime(draft.messageCreatedAt)}</font>`,
+    });
+
+    return {
+      schema: "2.0",
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
+      header: {
+        template: headerTemplate,
+        title: { tag: "plain_text", content: headerTitle },
+        subtitle: { tag: "plain_text", content: chatLabel },
+        text_tag_list: [
+          {
+            tag: "text_tag",
+            text: { tag: "plain_text", content: statusTag.text },
+            color: statusTag.color,
+          },
+        ],
+      },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements: bodyElements,
+      },
+    };
   }
 
   static buildNotificationCard(

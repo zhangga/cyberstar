@@ -6,7 +6,7 @@ import type { FeishuClient } from "./feishu.js";
 import { buildDisplayBody, evaluateRules } from "./filters.js";
 
 export type StreamMessage = {
-  type: "event" | "status";
+  type: "event" | "status" | "copilot";
   data: unknown;
 };
 
@@ -27,6 +27,10 @@ export class EventBus {
     return () => {
       this.subscribers.delete(listener);
     };
+  }
+
+  emit(msg: StreamMessage): void {
+    this.broadcast(msg);
   }
 
   private broadcast(msg: StreamMessage): void {
