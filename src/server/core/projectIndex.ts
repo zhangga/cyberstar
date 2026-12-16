@@ -709,6 +709,254 @@ export function inspectProjectRoot(rootPath: string): {
   };
 }
 
+async function yieldToEventLoop(): Promise<void> {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
+async function pathExistsAsync(target: string): Promise<boolean> {
+  try {
+    await fs.promises.access(target);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function readGitBranchAsync(rootPath: string): Promise<string> {
+  try {
+    const headPath = path.join(rootPath, ".git", "HEAD");
+    const st = await fs.promises.stat(headPath);
+    if (st.isFile()) {
+      const content = (await fs.promises.readFile(headPath, "utf-8")).trim();
+      const refMatch = content.match(/^ref:\s+refs\/heads\/(.+)$/);
+      return refMatch ? refMatch[1].trim() : content.slice(0, 12);
+    }
+  } catch {
+    // Fall through to SVN detection
+  }
+  if (await pathExistsAsync(path.join(rootPath, ".svn"))) {
+    return "svn";
+  }
+  return "";
+}
+
+async function readReadmeSummaryAsync(rootPath: string): Promise<string> {
+  const candidates = ["README.md", "readme.md", "README.zh-CN.md", "README.txt"];
+  for (const name of candidates) {
+    const full = path.join(rootPath, name);
+    try {
+      const text = (await fs.promises.readFile(full, "utf-8")).slice(0, 4000);
+      const lines = text
+        .split(/\r?\n/)
+        .map((l) => l.trim())
+        .filter(
+          (l) =>
+            l &&
+            !l.startsWith("<") &&
+            !l.startsWith("![") &&
+            !l.startsWith("[![") &&
+            !l.startsWith("---") &&
+            !l.startsWith("```"),
+        );
+      const useful = lines
+        .map((l) => l.replace(/^#+\s*/, "").replace(/\*\*/g, "").trim())
+        .filter((l) => l.length >= 6)
+        .slice(0, 2)
+        .join(" · ");
+      if (useful) return useful.slice(0, 180);
+    } catch {
+      // Missing or unreadable README candidate
+    }
+  }
+  return "";
+}
+
+export async function inspectProjectRootAsync(rootPath: string): Promise<{
+  rootPath: string;
+  name: string;
+  description: string;
+  techStack: string[];
+  gitBranch: string;
+}> {
+  const resolved = path.resolve(rootPath.trim());
+  let rootStat: fs.Stats;
+  try {
+    rootStat = await fs.promises.stat(resolved);
+  } catch {
+    throw new Error(`本地目录不存在或不是文件夹：${resolved}`);
+  }
+  if (!rootStat.isDirectory()) {
+    throw new Error(`本地目录不存在或不是文件夹：${resolved}`);
+  }
+
+  let name = path.basename(resolved);
+  let description = "";
+  const stack = new Set<string>();
+
+  const pkgPath = path.join(resolved, "package.json");
+  if (await pathExistsAsync(pkgPath)) {
+    stack.add("Node.js");
+    try {
+      const pkg = JSON.parse(await fs.promises.readFile(pkgPath, "utf-8")) as {
+        name?: string;
+        description?: string;
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+      };
+      if (pkg.name?.trim()) name = pkg.name.trim();
+      if (pkg.description?.trim()) description = pkg.description.trim();
+      const allDeps = { ...pkg.dependencies, ...pkg.devDependencies };
+      if ("typescript" in allDeps) stack.add("TypeScript");
+      if ("react" in allDeps) stack.add("React");
+      if ("vue" in allDeps) stack.add("Vue");
+      if ("next" in allDeps) stack.add("Next.js");
+      if ("hono" in allDeps) stack.add("Hono");
+      if ("express" in allDeps) stack.add("Express");
+    } catch {
+      // Ignore malformed package.json
+    }
+  }
+
+  const [hasGo, hasPom, hasGradle, hasPyProject, hasReq, hasCargo, hasDocker] = await Promise.all([
+    pathExistsAsync(path.join(resolved, "go.mod")),
+    pathExistsAsync(path.join(resolved, "pom.xml")),
+    pathExistsAsync(path.join(resolved, "build.gradle")),
+    pathExistsAsync(path.join(resolved, "pyproject.toml")),
+    pathExistsAsync(path.join(resolved, "requirements.txt")),
+    pathExistsAsync(path.join(resolved, "Cargo.toml")),
+    pathExistsAsync(path.join(resolved, "Dockerfile")),
+  ]);
+  if (hasGo) stack.add("Go");
+  if (hasPom || hasGradle) stack.add("Java");
+  if (hasPyProject || hasReq) stack.add("Python");
+  if (hasCargo) stack.add("Rust");
+  if (hasDocker) stack.add("Docker");
+
+  const [readmeDesc, gitBranch] = await Promise.all([
+    description ? Promise.resolve(description) : readReadmeSummaryAsync(resolved),
+    readGitBranchAsync(resolved),
+  ]);
+
+  return {
+    rootPath: resolved,
+    name,
+    description: readmeDesc,
+    techStack: Array.from(stack),
+    gitBranch,
+  };
+}
+
+/**
+ * Non-blocking asynchronous repository walker that processes files in small
+ * concurrent batches and yields to the Node event loop between batches so
+ * SSE heartbeats and 3s Feishu card callbacks are never stalled by large repos.
+ */
+async function walkProjectFilesAsync(
+  rootPath: string,
+  existingByRel?: Map<string, { sizeBytes: number; mtimeMs: number; headings: string[] }>,
+): Promise<
+  Array<{
+    relPath: string;
+    ext: string;
+    headings: string[];
+    sizeBytes: number;
+    mtimeMs: number;
+  }>
+> {
+  const results: Array<{
+    relPath: string;
+    ext: string;
+    headings: string[];
+    sizeBytes: number;
+    mtimeMs: number;
+  }> = [];
+
+  const stack: Array<{ dir: string; depth: number }> = [{ dir: rootPath, depth: 0 }];
+  const BATCH_SIZE = 16;
+  let dirsProcessed = 0;
+
+  while (stack.length > 0 && results.length < MAX_FILES_PER_PROJECT) {
+    const current = stack.pop()!;
+    if (current.depth > 8) continue;
+
+    let entries: fs.Dirent[];
+    try {
+      entries = await fs.promises.readdir(current.dir, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+
+    const fileEntries: Array<{ full: string; name: string }> = [];
+    for (const ent of entries) {
+      if (ent.isSymbolicLink()) continue;
+      const full = path.join(current.dir, ent.name);
+      if (ent.isDirectory()) {
+        if (IGNORED_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+        stack.push({ dir: full, depth: current.depth + 1 });
+        continue;
+      }
+      if (ent.isFile() && isIndexableFile(ent.name)) {
+        fileEntries.push({ full, name: ent.name });
+      }
+    }
+
+    for (let i = 0; i < fileEntries.length && results.length < MAX_FILES_PER_PROJECT; i += BATCH_SIZE) {
+      const remaining = MAX_FILES_PER_PROJECT - results.length;
+      const slice = fileEntries.slice(i, i + Math.min(BATCH_SIZE, remaining));
+      const batch = await Promise.all(
+        slice.map(async ({ full, name }) => {
+          let stat: fs.Stats;
+          try {
+            stat = await fs.promises.stat(full);
+          } catch {
+            return null;
+          }
+          if (stat.size > MAX_FILE_SIZE_BYTES) return null;
+
+          const relPath = path.relative(rootPath, full).replace(/\\/g, "/");
+          const ext = path.extname(name).toLowerCase();
+          const mtimeMs = Math.floor(stat.mtimeMs);
+          const cached = existingByRel?.get(relPath);
+          let headings: string[] = [];
+          if (cached && cached.sizeBytes === stat.size && cached.mtimeMs === mtimeMs) {
+            headings = cached.headings;
+          } else if (HEADING_EXTRACTION_EXTS.has(ext) && stat.size > 0 && stat.size <= 128 * 1024) {
+            try {
+              const content = await fs.promises.readFile(full, "utf-8");
+              headings = extractFileHeadings(content, ext);
+            } catch {
+              headings = [];
+            }
+          }
+
+          return {
+            relPath,
+            ext,
+            headings,
+            sizeBytes: stat.size,
+            mtimeMs,
+          };
+        }),
+      );
+
+      for (const item of batch) {
+        if (item && results.length < MAX_FILES_PER_PROJECT) {
+          results.push(item);
+        }
+      }
+
+      await yieldToEventLoop();
+    }
+
+    dirsProcessed += 1;
+    if (dirsProcessed % 8 === 0) {
+      await yieldToEventLoop();
+    }
+  }
+
+  return results;
+}
+
 function walkProjectFiles(
   rootPath: string,
   existingByRel?: Map<string, { sizeBytes: number; mtimeMs: number; headings: string[] }>,
@@ -903,6 +1151,27 @@ export class LocalProjectIndex {
     return this.reindexProject(record.id);
   }
 
+  async addAndIndexProjectAsync(input: {
+    rootPath: string;
+    name?: string;
+    description?: string;
+    aliases?: string[];
+    boundChats?: string[];
+  }): Promise<LocalProjectRecord> {
+    const meta = await inspectProjectRootAsync(input.rootPath);
+    const splitAliases = input.aliases ? splitDescriptiveAliases(input.aliases) : undefined;
+    const record = this.storage.upsertLocalProject({
+      name: input.name?.trim() || meta.name,
+      rootPath: meta.rootPath,
+      description: input.description !== undefined ? input.description : meta.description,
+      techStack: meta.techStack,
+      gitBranch: meta.gitBranch,
+      aliases: splitAliases,
+      boundChats: input.boundChats,
+    });
+    return this.reindexProjectAsync(record.id);
+  }
+
   normalizeAllProjectAliases(): Array<{ id: number; name: string; before: string[]; after: string[] }> {
     const projects = this.storage.listLocalProjects();
     const changes: Array<{ id: number; name: string; before: string[]; after: string[] }> = [];
@@ -933,6 +1202,35 @@ export class LocalProjectIndex {
       ]),
     );
     const files = walkProjectFiles(project.rootPath, existingByRel);
+    this.storage.replaceProjectFiles(project.id, files);
+    const updated = this.storage.updateLocalProject(project.id, {
+      techStack: meta.techStack,
+      gitBranch: meta.gitBranch,
+      description: project.description || meta.description,
+      fileCount: files.length,
+      lastIndexedAt: new Date().toISOString(),
+    })!;
+    this.bus.emit({
+      type: "memory",
+      data: { event: "project_indexed", projectId: updated.id, fileCount: files.length },
+    });
+    return updated;
+  }
+
+  async reindexProjectAsync(projectId: number): Promise<LocalProjectRecord> {
+    const project = this.storage.getLocalProject(projectId);
+    if (!project) {
+      throw new Error(`本地工程 #${projectId} 不存在`);
+    }
+    const meta = await inspectProjectRootAsync(project.rootPath);
+    const existingRows = this.storage.listProjectFiles(project.id);
+    const existingByRel = new Map(
+      existingRows.map((row) => [
+        row.relPath,
+        { sizeBytes: row.sizeBytes, mtimeMs: row.mtimeMs, headings: row.headings },
+      ]),
+    );
+    const files = await walkProjectFilesAsync(project.rootPath, existingByRel);
     this.storage.replaceProjectFiles(project.id, files);
     const updated = this.storage.updateLocalProject(project.id, {
       techStack: meta.techStack,
@@ -1006,6 +1304,79 @@ export class LocalProjectIndex {
     };
 
     checkDir(resolved, 0);
+    return found.sort((a, b) => a.name.localeCompare(b.name));
+  }
+
+  async discoverProjectsInParentDirAsync(parentDir: string): Promise<
+    Array<{
+      name: string;
+      rootPath: string;
+      techStack: string[];
+      gitBranch: string;
+      alreadyRegistered: boolean;
+    }>
+  > {
+    const resolved = path.resolve(parentDir.trim());
+    let rootStat: fs.Stats;
+    try {
+      rootStat = await fs.promises.stat(resolved);
+    } catch {
+      throw new Error(`扫描目录不存在：${resolved}`);
+    }
+    if (!rootStat.isDirectory()) {
+      throw new Error(`扫描目录不存在：${resolved}`);
+    }
+
+    const existingRoots = new Set(
+      this.storage.listLocalProjects().map((p) => path.resolve(p.rootPath).toLowerCase()),
+    );
+    const markers = [".git", "package.json", "go.mod", "pom.xml", "pyproject.toml", "Cargo.toml"];
+    const found: Array<{
+      name: string;
+      rootPath: string;
+      techStack: string[];
+      gitBranch: string;
+      alreadyRegistered: boolean;
+    }> = [];
+
+    const checkDir = async (dir: string, depth: number): Promise<void> => {
+      if (found.length >= 40) return;
+      const markerHits = await Promise.all(
+        markers.map((m) => pathExistsAsync(path.join(dir, m))),
+      );
+      if (markerHits.some(Boolean) && dir !== resolved) {
+        try {
+          const meta = await inspectProjectRootAsync(dir);
+          found.push({
+            name: meta.name,
+            rootPath: meta.rootPath,
+            techStack: meta.techStack,
+            gitBranch: meta.gitBranch,
+            alreadyRegistered: existingRoots.has(meta.rootPath.toLowerCase()),
+          });
+        } catch {
+          // Ignore unreadable dirs
+        }
+        return;
+      }
+      if (depth >= 2) return;
+
+      let entries: fs.Dirent[];
+      try {
+        entries = await fs.promises.readdir(dir, { withFileTypes: true });
+      } catch {
+        return;
+      }
+      for (const ent of entries) {
+        if (found.length >= 40) break;
+        if (!ent.isDirectory() || ent.isSymbolicLink()) continue;
+        if (IGNORED_DIRS.has(ent.name) || ent.name.startsWith(".")) continue;
+        await checkDir(path.join(dir, ent.name), depth + 1);
+      }
+      await yieldToEventLoop();
+    };
+
+    await checkDir(resolved, 0);
     return found.sort((a, b) => a.name.localeCompare(b.name));
   }
 

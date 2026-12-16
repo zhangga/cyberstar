@@ -10,6 +10,7 @@ import { PluginManager } from "./core/plugin.js";
 import { LocalProjectIndex } from "./core/projectIndex.js";
 import { ProjectInvestigator } from "./core/projectInvestigator.js";
 import { AiCommandRunner } from "./core/aiCommandRunner.js";
+import { resolveLogPath, rotateLogFile } from "./core/serviceManager.js";
 import { FeishuCopilotPlugin } from "./plugins/feishuCopilot.js";
 import { MacWeChatWatcherPlugin } from "./plugins/macWechat.js";
 import { Storage } from "./storage.js";
@@ -31,6 +32,7 @@ export class CyberStarRuntime {
   readonly memory: MemoryCore;
   readonly plugins: PluginManager;
   readonly copilot: FeishuCopilotPlugin;
+  private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: { dataDir?: string; loadEnv?: boolean } = {}) {
     const shouldLoadEnv = opts.loadEnv ?? !process.env.VITEST;
@@ -87,14 +89,82 @@ export class CyberStarRuntime {
     this.plugins.register(this.copilot);
   }
 
+  runMaintenance(opts: {
+    logMaxBytes?: number;
+    logMaxBackups?: number;
+    eventsMaxRows?: number;
+    eventsRetentionDays?: number;
+    aiCommandsMaxRows?: number;
+    aiCommandsRetentionDays?: number;
+  } = {}): {
+    logRotated: boolean;
+    deletedDrafts: number;
+    deletedEvents: number;
+    deletedAiCommands: number;
+  } {
+    let logRotated = false;
+    try {
+      logRotated = rotateLogFile(resolveLogPath(this.dataDir), {
+        maxBytes: opts.logMaxBytes,
+        maxBackups: opts.logMaxBackups,
+      }).rotated;
+    } catch {
+      // Non-fatal
+    }
+
+    const copilotCfg = this.configManager.config.feishuCopilot;
+    const minSeenHours = Math.max(168, Math.ceil(copilotCfg.lookbackMinutes / 60) + 2);
+    const { deletedDrafts } = this.storage.pruneExpiredCopilotDrafts(
+      copilotCfg.draftRetentionHours,
+      minSeenHours,
+    );
+    const deletedEvents = this.storage.pruneOldEvents({
+      maxRows: opts.eventsMaxRows,
+      retentionDays: opts.eventsRetentionDays,
+    });
+    const deletedAiCommands = this.storage.pruneOldAiCommands({
+      maxRows: opts.aiCommandsMaxRows,
+      retentionDays: opts.aiCommandsRetentionDays,
+    });
+    this.storage.checkpointWal();
+
+    if (logRotated || deletedDrafts > 0 || deletedEvents > 0 || deletedAiCommands > 0) {
+      console.log(
+        `[CyberStar][maintenance] logRotated=${logRotated} deletedDrafts=${deletedDrafts} deletedEvents=${deletedEvents} deletedAiCommands=${deletedAiCommands}`,
+      );
+    }
+
+    return { logRotated, deletedDrafts, deletedEvents, deletedAiCommands };
+  }
+
   async start(): Promise<void> {
+    try {
+      this.runMaintenance();
+    } catch {
+      // Non-fatal startup maintenance error
+    }
+    if (!this.maintenanceTimer) {
+      this.maintenanceTimer = setInterval(() => {
+        try {
+          this.runMaintenance();
+        } catch {
+          // Non-fatal periodic maintenance error
+        }
+      }, 60 * 60_000);
+      this.maintenanceTimer.unref?.();
+    }
     await this.plugins.startAll();
   }
 
   async stop(): Promise<void> {
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = null;
+    }
     await this.plugins.stopAll();
     await this.aiCommands.shutdown();
     await this.copilot.shutdown();
+    this.storage.checkpointWal();
     this.storage.close();
   }
 }

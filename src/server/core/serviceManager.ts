@@ -40,8 +40,93 @@ function resolveWinWscriptExe(opts?: ServiceManagerOptions): string {
   return path.win32.join(root, "System32", "wscript.exe");
 }
 
-function resolveLogPath(dataDir: string): string {
+export function resolveLogPath(dataDir: string): string {
   return path.join(dataDir, "cyberstar.log");
+}
+
+export interface LogRotationOptions {
+  maxBytes?: number;
+  maxBackups?: number;
+  /** Internal test hook to simulate locked rename (e.g. Windows cmd.exe >> redirect) */
+  forceCopyTruncate?: boolean;
+}
+
+export interface LogRotationResult {
+  rotated: boolean;
+  previousBytes: number;
+  backupPath?: string;
+}
+
+/**
+ * Rotate `cyberstar.log` when it exceeds `maxBytes` (default 10 MiB), keeping up to
+ * `maxBackups` (default 3) historical files (`cyberstar.log.1` .. `.3`).
+ * Falls back to copy+truncate when `renameSync` fails on locked Windows handles.
+ */
+export function rotateLogFile(
+  logPath: string,
+  opts: LogRotationOptions = {},
+): LogRotationResult {
+  const maxBytes = Math.max(1024, Math.floor(opts.maxBytes ?? 10 * 1024 * 1024));
+  const maxBackups = Math.max(1, Math.min(20, Math.floor(opts.maxBackups ?? 3)));
+
+  if (!fs.existsSync(logPath)) {
+    return { rotated: false, previousBytes: 0 };
+  }
+
+  let stat: fs.Stats;
+  try {
+    stat = fs.statSync(logPath);
+  } catch {
+    return { rotated: false, previousBytes: 0 };
+  }
+  if (!stat.isFile() || stat.size <= maxBytes) {
+    return { rotated: false, previousBytes: stat.size };
+  }
+
+  // Shift older backups: .(maxBackups-1) -> .maxBackups, ..., .1 -> .2
+  const oldest = `${logPath}.${maxBackups}`;
+  if (fs.existsSync(oldest)) {
+    try {
+      fs.rmSync(oldest, { force: true });
+    } catch {
+      // Best-effort cleanup
+    }
+  }
+  for (let i = maxBackups - 1; i >= 1; i -= 1) {
+    const src = `${logPath}.${i}`;
+    const dst = `${logPath}.${i + 1}`;
+    if (fs.existsSync(src)) {
+      try {
+        fs.renameSync(src, dst);
+      } catch {
+        try {
+          fs.copyFileSync(src, dst);
+          fs.rmSync(src, { force: true });
+        } catch {
+          // Ignore individual backup shift failure
+        }
+      }
+    }
+  }
+
+  const backupPath = `${logPath}.1`;
+  let renamed = false;
+  if (!opts.forceCopyTruncate) {
+    try {
+      fs.renameSync(logPath, backupPath);
+      renamed = true;
+    } catch {
+      renamed = false;
+    }
+  }
+
+  if (!renamed) {
+    // Windows `cmd.exe >> cyberstar.log` holds an open append handle; copy + truncate preserves the stream
+    fs.copyFileSync(logPath, backupPath);
+    fs.truncateSync(logPath, 0);
+  }
+
+  return { rotated: true, previousBytes: stat.size, backupPath };
 }
 
 function getRunner(opts?: ServiceManagerOptions): ServiceCommandRunner {

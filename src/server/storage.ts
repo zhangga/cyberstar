@@ -29,9 +29,17 @@ import type {
   Urgency,
 } from "../shared/schemas.js";
 
+import {
+  extractIndexTokens,
+  nextLexPrefix,
+  parseSearchQuery,
+} from "./core/textSearch.js";
+
 function escapeSqlLike(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
+
+const MEMORY_SEARCH_INDEX_VERSION = "v1";
 
 export class Storage {
   readonly dbPath: string;
@@ -170,6 +178,15 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_memories_source_ref ON memories(source_ref);
       CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC);
 
+      CREATE TABLE IF NOT EXISTS memory_search_tokens (
+        token TEXT NOT NULL,
+        memory_id INTEGER NOT NULL,
+        weight INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (token, memory_id),
+        FOREIGN KEY (memory_id) REFERENCES memories(id) ON DELETE CASCADE
+      ) WITHOUT ROWID;
+      CREATE INDEX IF NOT EXISTS idx_memory_search_tokens_mem ON memory_search_tokens(memory_id);
+
       CREATE TABLE IF NOT EXISTS reply_samples (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_id TEXT NOT NULL DEFAULT '',
@@ -300,6 +317,16 @@ export class Storage {
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_copilot_drafts_digest ON copilot_drafts(status, digest_state, id ASC);",
     );
+
+    this.ensureMemorySearchIndexBackfilled();
+  }
+
+  checkpointWal(): void {
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+    } catch {
+      // Non-fatal if another reader holds a lock
+    }
   }
 
   close(): void {
@@ -409,9 +436,9 @@ export class Storage {
     }
     if (opts.search && opts.search.trim()) {
       clauses.push(
-        "(sender LIKE ? OR body LIKE ? OR ai_summary LIKE ? OR reason LIKE ?)",
+        "(sender LIKE ? ESCAPE '\\' OR body LIKE ? ESCAPE '\\' OR ai_summary LIKE ? ESCAPE '\\' OR reason LIKE ? ESCAPE '\\')",
       );
-      const like = `%${opts.search.trim()}%`;
+      const like = `%${escapeSqlLike(opts.search.trim())}%`;
       params.push(like, like, like, like);
     }
 
@@ -479,6 +506,35 @@ export class Storage {
   clearEvents(): number {
     const res = this.db.prepare("DELETE FROM events").run();
     return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Prune old event rows by age (`retentionDays`) and row cap (`maxRows`)
+   * so long-running daemon databases never grow without bound.
+   */
+  pruneOldEvents(opts: { maxRows?: number; retentionDays?: number } = {}): number {
+    const maxRows = Math.max(100, Math.floor(opts.maxRows ?? 5000));
+    const retentionDays = Math.max(1, Math.floor(opts.retentionDays ?? 30));
+    const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+
+    return this.transaction(() => {
+      let deleted = 0;
+      const ageRes = this.db
+        .prepare("DELETE FROM events WHERE created_at < ?")
+        .run(cutoffIso);
+      deleted += Number(ageRes.changes ?? 0);
+
+      const threshold = this.db
+        .prepare("SELECT id FROM events ORDER BY id DESC LIMIT 1 OFFSET ?")
+        .get(maxRows - 1) as { id?: number } | undefined;
+      if (threshold?.id !== undefined) {
+        const capRes = this.db
+          .prepare("DELETE FROM events WHERE id < ?")
+          .run(Number(threshold.id));
+        deleted += Number(capRes.changes ?? 0);
+      }
+      return deleted;
+    });
   }
 
   // ---- Copilot drafts ----
@@ -886,6 +942,99 @@ export class Storage {
     return Boolean(row);
   }
 
+  private syncMemorySearchTokens(
+    rec: Pick<
+      MemoryRecord,
+      "id" | "title" | "content" | "contactName" | "chatName" | "dueText" | "tags"
+    >,
+  ): void {
+    this.db.prepare("DELETE FROM memory_search_tokens WHERE memory_id = ?").run(rec.id);
+    const tokens = extractIndexTokens([
+      { text: rec.title, weight: 6 },
+      { text: rec.tags.join(" "), weight: 5 },
+      { text: `${rec.contactName} ${rec.chatName}`, weight: 4 },
+      { text: rec.dueText, weight: 3 },
+      { text: rec.content, weight: 2 },
+    ]);
+    if (tokens.size === 0) return;
+    const insertStmt = this.db.prepare(
+      "INSERT OR REPLACE INTO memory_search_tokens (token, memory_id, weight) VALUES (?, ?, ?)",
+    );
+    for (const [token, weight] of tokens) {
+      insertStmt.run(token, rec.id, weight);
+    }
+  }
+
+  private ensureMemorySearchIndexBackfilled(): void {
+    const ver = this.getKv<string>("memory_search_index_version");
+    if (ver === MEMORY_SEARCH_INDEX_VERSION) return;
+    this.rebuildMemorySearchIndex();
+  }
+
+  rebuildMemorySearchIndex(): number {
+    return this.transaction(() => {
+      this.db.exec("DELETE FROM memory_search_tokens");
+      const rows = this.db
+        .prepare("SELECT * FROM memories")
+        .all() as Array<Record<string, unknown>>;
+      for (const row of rows) {
+        this.syncMemorySearchTokens(this.mapMemoryRow(row));
+      }
+      this.setKv("memory_search_index_version", MEMORY_SEARCH_INDEX_VERSION);
+      return rows.length;
+    });
+  }
+
+  private searchMemoryTokenScores(
+    exactTokens: string[],
+    prefixTerms: string[],
+  ): Map<number, number> {
+    const scores = new Map<number, number>();
+    if (exactTokens.length === 0 && prefixTerms.length === 0) return scores;
+
+    const totalRow = this.db
+      .prepare("SELECT COUNT(*) AS cnt FROM memories")
+      .get() as { cnt?: number } | undefined;
+    const totalDocs = Math.max(1, Number(totalRow?.cnt ?? 1));
+
+    const exactStmt = this.db.prepare(
+      "SELECT memory_id, weight FROM memory_search_tokens WHERE token = ? LIMIT 500",
+    );
+    for (const token of exactTokens) {
+      const hits = exactStmt.all(token) as Array<{ memory_id: number; weight: number }>;
+      if (hits.length === 0) continue;
+      const idf = Math.log(1 + totalDocs / (1 + hits.length));
+      for (const h of hits) {
+        const id = Number(h.memory_id);
+        scores.set(id, (scores.get(id) ?? 0) + Number(h.weight) * idf);
+      }
+    }
+
+    const prefixStmt = this.db.prepare(
+      `
+      SELECT memory_id, MAX(weight) AS weight
+      FROM memory_search_tokens
+      WHERE token >= ? AND token < ?
+      GROUP BY memory_id
+      LIMIT 500
+      `,
+    );
+    for (const prefix of prefixTerms) {
+      const hits = prefixStmt.all(prefix, nextLexPrefix(prefix)) as Array<{
+        memory_id: number;
+        weight: number;
+      }>;
+      if (hits.length === 0) continue;
+      const idf = Math.log(1 + totalDocs / (1 + hits.length));
+      for (const h of hits) {
+        const id = Number(h.memory_id);
+        scores.set(id, (scores.get(id) ?? 0) + Number(h.weight) * idf);
+      }
+    }
+
+    return scores;
+  }
+
   insertMemory(
     input: Omit<MemoryRecord, "id" | "createdAt" | "updatedAt"> & {
       createdAt?: string;
@@ -896,46 +1045,50 @@ export class Storage {
     const createdAt = input.createdAt || now;
     const updatedAt = input.updatedAt || now;
     const cleanTags = Array.from(new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean)));
-    const res = this.db
-      .prepare(
-        `
-        INSERT INTO memories (
-          category, title, content, contact_name, chat_id, chat_name,
-          source_type, source_ref, due_text, status, importance, tags,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `,
-      )
-      .run(
-        input.category,
-        input.title.trim(),
-        input.content.trim(),
-        input.contactName.trim(),
-        input.chatId.trim(),
-        input.chatName.trim(),
-        input.sourceType,
-        input.sourceRef.trim(),
-        input.dueText.trim(),
-        input.status,
-        input.importance,
-        JSON.stringify(cleanTags),
+    return this.transaction(() => {
+      const res = this.db
+        .prepare(
+          `
+          INSERT INTO memories (
+            category, title, content, contact_name, chat_id, chat_name,
+            source_type, source_ref, due_text, status, importance, tags,
+            created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `,
+        )
+        .run(
+          input.category,
+          input.title.trim(),
+          input.content.trim(),
+          input.contactName.trim(),
+          input.chatId.trim(),
+          input.chatName.trim(),
+          input.sourceType,
+          input.sourceRef.trim(),
+          input.dueText.trim(),
+          input.status,
+          input.importance,
+          JSON.stringify(cleanTags),
+          createdAt,
+          updatedAt,
+        );
+      const record: MemoryRecord = {
+        ...input,
+        title: input.title.trim(),
+        content: input.content.trim(),
+        contactName: input.contactName.trim(),
+        chatId: input.chatId.trim(),
+        chatName: input.chatName.trim(),
+        sourceRef: input.sourceRef.trim(),
+        dueText: input.dueText.trim(),
+        tags: cleanTags,
         createdAt,
         updatedAt,
-      );
-    return {
-      ...input,
-      title: input.title.trim(),
-      content: input.content.trim(),
-      contactName: input.contactName.trim(),
-      chatId: input.chatId.trim(),
-      chatName: input.chatName.trim(),
-      sourceRef: input.sourceRef.trim(),
-      dueText: input.dueText.trim(),
-      tags: cleanTags,
-      createdAt,
-      updatedAt,
-      id: Number(res.lastInsertRowid ?? 0),
-    };
+        id: Number(res.lastInsertRowid ?? 0),
+      };
+      this.syncMemorySearchTokens(record);
+      return record;
+    });
   }
 
   getMemory(id: number): MemoryRecord | null {
@@ -973,36 +1126,39 @@ export class Storage {
         : existing.tags,
       updatedAt,
     };
-    this.db
-      .prepare(
-        `
-        UPDATE memories SET
-          category = ?,
-          title = ?,
-          content = ?,
-          contact_name = ?,
-          chat_name = ?,
-          due_text = ?,
-          status = ?,
-          importance = ?,
-          tags = ?,
-          updated_at = ?
-        WHERE id = ?
-        `,
-      )
-      .run(
-        next.category,
-        next.title,
-        next.content,
-        next.contactName,
-        next.chatName,
-        next.dueText,
-        next.status,
-        next.importance,
-        JSON.stringify(next.tags),
-        next.updatedAt,
-        id,
-      );
+    this.transaction(() => {
+      this.db
+        .prepare(
+          `
+          UPDATE memories SET
+            category = ?,
+            title = ?,
+            content = ?,
+            contact_name = ?,
+            chat_name = ?,
+            due_text = ?,
+            status = ?,
+            importance = ?,
+            tags = ?,
+            updated_at = ?
+          WHERE id = ?
+          `,
+        )
+        .run(
+          next.category,
+          next.title,
+          next.content,
+          next.contactName,
+          next.chatName,
+          next.dueText,
+          next.status,
+          next.importance,
+          JSON.stringify(next.tags),
+          next.updatedAt,
+          id,
+        );
+      this.syncMemorySearchTokens(next);
+    });
     return next;
   }
 
@@ -1042,44 +1198,69 @@ export class Storage {
       params.push(`%${escapeSqlLike(opts.contactName.trim())}%`);
     }
 
-    const terms = (opts.search ?? "")
-      .trim()
-      .split(/\s+/)
-      .map((t) => t.trim())
-      .filter(Boolean)
-      .slice(0, 6);
-
-    if (terms.length > 0) {
-      const termClauses: string[] = [];
-      for (const term of terms) {
-        const like = `%${escapeSqlLike(term)}%`;
-        termClauses.push(
-          "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR contact_name LIKE ? ESCAPE '\\' OR chat_name LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR due_text LIKE ? ESCAPE '\\')",
-        );
-        params.push(like, like, like, like, like, like);
-      }
-      clauses.push(`(${termClauses.join(" AND ")})`);
-    }
-
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const parsedQuery = parseSearchQuery(opts.search ?? "");
+    const terms = parsedQuery.rawTerms;
     const limit = Math.max(1, Math.min(opts.limit ?? 80, 300));
     const orderSql = opts.orderByImportance
       ? "CASE importance WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, id DESC"
       : "id DESC";
-    params.push(limit);
 
-    const rows = this.db
-      .prepare(`SELECT * FROM memories ${where} ORDER BY ${orderSql} LIMIT ?`)
-      .all(...params) as Array<Record<string, unknown>>;
+    let records: MemoryRecord[];
+    let tokenScores: Map<number, number> | null = null;
 
-    const records = rows.map((r) => this.mapMemoryRow(r));
+    if (terms.length > 0 && parsedQuery.canUseIndex) {
+      tokenScores = this.searchMemoryTokenScores(
+        parsedQuery.exactTokens,
+        parsedQuery.prefixTerms,
+      );
+      if (tokenScores.size === 0) return [];
+      const candidateIds = Array.from(tokenScores.entries())
+        .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+        .slice(0, 300)
+        .map(([id]) => id);
+      const placeholders = candidateIds.map(() => "?").join(", ");
+      const indexedClauses = [...clauses, `id IN (${placeholders})`];
+      const indexedParams = [...params, ...candidateIds];
+      const where = `WHERE ${indexedClauses.join(" AND ")}`;
+      const rows = this.db
+        .prepare(`SELECT * FROM memories ${where}`)
+        .all(...indexedParams) as Array<Record<string, unknown>>;
+      const lowerTerms = terms.map((t) => t.toLowerCase());
+      // Verify exact multi-term AND substring match to prevent bigram collision false positives
+      records = rows
+        .map((r) => this.mapMemoryRow(r))
+        .filter((rec) => {
+          const hay =
+            `${rec.title}\n${rec.content}\n${rec.contactName}\n${rec.chatName}\n${rec.tags.join(" ")}\n${rec.dueText}`.toLowerCase();
+          return lowerTerms.every((t) => hay.includes(t));
+        });
+    } else {
+      if (terms.length > 0) {
+        const termClauses: string[] = [];
+        for (const term of terms) {
+          const like = `%${escapeSqlLike(term)}%`;
+          termClauses.push(
+            "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR contact_name LIKE ? ESCAPE '\\' OR chat_name LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\' OR due_text LIKE ? ESCAPE '\\')",
+          );
+          params.push(like, like, like, like, like, like);
+        }
+        clauses.push(`(${termClauses.join(" AND ")})`);
+      }
+      const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      params.push(limit);
+      const rows = this.db
+        .prepare(`SELECT * FROM memories ${where} ORDER BY ${orderSql} LIMIT ?`)
+        .all(...params) as Array<Record<string, unknown>>;
+      records = rows.map((r) => this.mapMemoryRow(r));
+    }
+
     if (terms.length === 0) return records;
 
-    // Relevance-score multi-term matches (title & tag hits rank highest)
+    // Relevance-score multi-term matches combining IDF token score + field hits
     const lowerTerms = terms.map((t) => t.toLowerCase());
     return records
       .map((rec) => {
-        let score = 0;
+        let score = tokenScores ? (tokenScores.get(rec.id) ?? 0) : 0;
         const titleL = rec.title.toLowerCase();
         const contentL = rec.content.toLowerCase();
         const contactL = rec.contactName.toLowerCase();
@@ -1095,6 +1276,7 @@ export class Storage {
         return { rec, score };
       })
       .sort((a, b) => b.score - a.score || b.rec.id - a.rec.id)
+      .slice(0, limit)
       .map((x) => x.rec);
   }
 
@@ -1169,24 +1351,47 @@ export class Storage {
       );
     }
 
-    // 3) Keyword-matched active memories across entire history (no 200-row cliff)
+    // 3) Keyword-matched active memories across entire history via B-tree inverted index (IDF/BM25 ranked)
+    let recallTokenScores: Map<number, number> | null = null;
     if (kws.length > 0) {
-      const kwClauses: string[] = [];
-      const kwParams: string[] = [];
-      for (const kw of kws.slice(0, 6)) {
-        const like = `%${escapeSqlLike(kw)}%`;
-        kwClauses.push(
-          "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')",
+      const parsedKw = parseSearchQuery(kws.join(" "), 10);
+      if (parsedKw.exactTokens.length > 0 || parsedKw.prefixTerms.length > 0) {
+        recallTokenScores = this.searchMemoryTokenScores(
+          parsedKw.exactTokens,
+          parsedKw.prefixTerms,
         );
-        kwParams.push(like, like, like);
+        const candidateIds = Array.from(recallTokenScores.entries())
+          .sort((a, b) => b[1] - a[1] || b[0] - a[0])
+          .slice(0, 80)
+          .map(([id]) => id);
+        if (candidateIds.length > 0) {
+          const placeholders = candidateIds.map(() => "?").join(", ");
+          addRows(
+            this.db
+              .prepare(
+                `SELECT * FROM memories WHERE status = 'open' AND id IN (${placeholders})`,
+              )
+              .all(...candidateIds) as Array<Record<string, unknown>>,
+          );
+        }
+      } else {
+        const kwClauses: string[] = [];
+        const kwParams: string[] = [];
+        for (const kw of kws.slice(0, 6)) {
+          const like = `%${escapeSqlLike(kw)}%`;
+          kwClauses.push(
+            "(title LIKE ? ESCAPE '\\' OR content LIKE ? ESCAPE '\\' OR tags LIKE ? ESCAPE '\\')",
+          );
+          kwParams.push(like, like, like);
+        }
+        addRows(
+          this.db
+            .prepare(
+              `SELECT * FROM memories WHERE status = 'open' AND (${kwClauses.join(" OR ")}) ORDER BY id DESC LIMIT 80`,
+            )
+            .all(...kwParams) as Array<Record<string, unknown>>,
+        );
       }
-      addRows(
-        this.db
-          .prepare(
-            `SELECT * FROM memories WHERE status = 'open' AND (${kwClauses.join(" OR ")}) ORDER BY id DESC LIMIT 80`,
-          )
-          .all(...kwParams) as Array<Record<string, unknown>>,
-      );
     }
 
     // 4) Recent active memories fallback pool
@@ -1206,8 +1411,15 @@ export class Storage {
       if (rec.category === "preference" && !rec.contactName && !rec.chatId) score += 4;
 
       const haystack = `${rec.title} ${rec.content} ${rec.tags.join(" ")}`.toLowerCase();
+      let kwHits = 0;
       for (const kw of kws) {
-        if (haystack.includes(kw)) score += 3;
+        if (haystack.includes(kw)) {
+          score += 3;
+          kwHits += 1;
+        }
+      }
+      if (kwHits > 0 && recallTokenScores) {
+        score += Math.min(12, (recallTokenScores.get(rec.id) ?? 0) * 0.6);
       }
 
       if (score <= 0) continue;
@@ -1282,14 +1494,24 @@ export class Storage {
 
   listReplySamples(opts: { limit?: number; contactName?: string } = {}): ReplySampleRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-    const rows = opts.contactName?.trim()
+    const q = opts.contactName?.trim();
+    const rows = q
       ? (this.db
           .prepare(
-            "SELECT * FROM reply_samples WHERE contact_name LIKE ? ESCAPE '\\' OR chat_name LIKE ? ESCAPE '\\' ORDER BY id DESC LIMIT ?",
+            `
+            SELECT * FROM reply_samples
+            WHERE contact_name LIKE ? ESCAPE '\\'
+               OR chat_name LIKE ? ESCAPE '\\'
+               OR incoming_text LIKE ? ESCAPE '\\'
+               OR final_reply LIKE ? ESCAPE '\\'
+            ORDER BY id DESC LIMIT ?
+            `,
           )
           .all(
-            `%${escapeSqlLike(opts.contactName.trim())}%`,
-            `%${escapeSqlLike(opts.contactName.trim())}%`,
+            `%${escapeSqlLike(q)}%`,
+            `%${escapeSqlLike(q)}%`,
+            `%${escapeSqlLike(q)}%`,
+            `%${escapeSqlLike(q)}%`,
             limit,
           ) as Array<Record<string, unknown>>)
       : (this.db
@@ -2209,9 +2431,9 @@ export class Storage {
     }
     if (opts.search && opts.search.trim()) {
       clauses.push(
-        "(instruction LIKE ? OR project_name LIKE ? OR summary LIKE ? OR analysis LIKE ? OR commit_message LIKE ? OR linked_chat_name LIKE ?)",
+        "(instruction LIKE ? ESCAPE '\\' OR project_name LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR analysis LIKE ? ESCAPE '\\' OR commit_message LIKE ? ESCAPE '\\' OR linked_chat_name LIKE ? ESCAPE '\\')",
       );
-      const like = `%${opts.search.trim()}%`;
+      const like = `%${escapeSqlLike(opts.search.trim())}%`;
       params.push(like, like, like, like, like, like);
     }
 
@@ -2248,5 +2470,36 @@ export class Storage {
   clearAiCommands(): number {
     const res = this.db.prepare("DELETE FROM ai_commands").run();
     return Number(res.changes ?? 0);
+  }
+
+  /**
+   * Prune old terminal `/ai` command records (preserving queued/running/awaiting_confirm/committing).
+   */
+  pruneOldAiCommands(opts: { maxRows?: number; retentionDays?: number } = {}): number {
+    const maxRows = Math.max(50, Math.floor(opts.maxRows ?? 500));
+    const retentionDays = Math.max(1, Math.floor(opts.retentionDays ?? 60));
+    const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+    const terminalFilter = "status IN ('committed', 'completed', 'reverted', 'cancelled', 'failed')";
+
+    return this.transaction(() => {
+      let deleted = 0;
+      const ageRes = this.db
+        .prepare(`DELETE FROM ai_commands WHERE ${terminalFilter} AND updated_at < ?`)
+        .run(cutoffIso);
+      deleted += Number(ageRes.changes ?? 0);
+
+      const threshold = this.db
+        .prepare(
+          `SELECT id FROM ai_commands WHERE ${terminalFilter} ORDER BY id DESC LIMIT 1 OFFSET ?`,
+        )
+        .get(maxRows - 1) as { id?: number } | undefined;
+      if (threshold?.id !== undefined) {
+        const capRes = this.db
+          .prepare(`DELETE FROM ai_commands WHERE ${terminalFilter} AND id < ?`)
+          .run(Number(threshold.id));
+        deleted += Number(capRes.changes ?? 0);
+      }
+      return deleted;
+    });
   }
 }

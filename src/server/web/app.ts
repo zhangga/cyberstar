@@ -1206,7 +1206,7 @@ export function createApp(rt: CyberStarRuntime): Hono {
       if (!body.rootPath?.trim()) {
         return c.json({ ok: false, error: "请填写本地工程目录路径" }, 400);
       }
-      const item = rt.projects.addAndIndexProject({
+      const item = await rt.projects.addAndIndexProjectAsync({
         rootPath: body.rootPath,
         name: body.name,
         description: body.description,
@@ -1262,13 +1262,13 @@ export function createApp(rt: CyberStarRuntime): Hono {
     return c.json({ ok: deleted, stats: rt.storage.getMemoryStats() });
   });
 
-  app.post("/api/memory/projects/:id/reindex", (c) => {
+  app.post("/api/memory/projects/:id/reindex", async (c) => {
     const id = Number.parseInt(c.req.param("id"), 10);
     if (!Number.isFinite(id) || id <= 0) {
       return c.json({ ok: false, error: "无效工程 ID" }, 400);
     }
     try {
-      const item = rt.projects.reindexProject(id);
+      const item = await rt.projects.reindexProjectAsync(id);
       return c.json({ ok: true, item });
     } catch (err) {
       return c.json(
@@ -1284,7 +1284,7 @@ export function createApp(rt: CyberStarRuntime): Hono {
       if (!body.parentDir?.trim()) {
         return c.json({ ok: false, error: "请填写要扫描的父目录路径" }, 400);
       }
-      const items = rt.projects.discoverProjectsInParentDir(body.parentDir);
+      const items = await rt.projects.discoverProjectsInParentDirAsync(body.parentDir);
       return c.json({ ok: true, items });
     } catch (err) {
       return c.json(
