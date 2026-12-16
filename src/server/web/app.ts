@@ -74,7 +74,7 @@ export function createApp(rt: CyberStarRuntime): Hono {
       if ("macWechat" in patch) {
         await rt.plugins.restart("mac_wechat");
       }
-      if ("feishuCopilot" in patch || "feishu" in patch) {
+      if ("feishuCopilot" in patch || "feishu" in patch || "aiCommand" in patch) {
         if (rt.copilot.isEnabled()) {
           await rt.plugins.restart("feishu_copilot");
         } else if (!rt.configManager.config.feishuCopilot.wsCallbacksEnabled) {
@@ -571,6 +571,23 @@ export function createApp(rt: CyberStarRuntime): Hono {
     }
   });
 
+  app.post("/api/copilot/drafts/:id/react", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { emojiType?: string };
+      const draft = await rt.copilot.reactToDraft(id, (body.emojiType ?? "THUMBSUP").trim());
+      return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
   app.post("/api/copilot/drafts/:id/dismiss", async (c) => {
     const id = Number.parseInt(c.req.param("id"), 10);
     if (!Number.isFinite(id) || id <= 0) {
@@ -605,6 +622,193 @@ export function createApp(rt: CyberStarRuntime): Hono {
         400,
       );
     }
+  });
+
+  // ---- /ai Chat Code Command APIs ----
+
+  app.get("/api/ai-commands", (c) => {
+    const limit = Number.parseInt(c.req.query("limit") ?? "40", 10);
+    const status = c.req.query("status");
+    const search = c.req.query("search");
+    const items = rt.storage.listAiCommands({
+      limit: Number.isFinite(limit) ? limit : 40,
+      status,
+      search,
+    });
+    return c.json({
+      items,
+      counts: rt.storage.getAiCommandCounts(),
+    });
+  });
+
+  app.get("/api/ai-commands/:id", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    const item = rt.storage.getAiCommand(id);
+    if (!item) {
+      return c.json({ ok: false, error: "未找到该 /ai 任务" }, 404);
+    }
+    return c.json({ ok: true, item });
+  });
+
+  app.post("/api/ai-commands/run", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        rawText?: string;
+        projectId?: number;
+        linkedDraftId?: number;
+        chatName?: string;
+        sendCard?: boolean;
+        dryRun?: boolean;
+      };
+      const prefix = rt.configManager.config.aiCommand.prefix || "/ai";
+      const rawInput = (body.rawText ?? "").trim();
+      if (!rawInput) {
+        return c.json({ ok: false, error: "请输入 /ai 指令内容" }, 400);
+      }
+      const normalized = rawInput.toLowerCase().startsWith(prefix.toLowerCase())
+        ? rawInput
+        : `${prefix} ${rawInput}`;
+      const linkedDraft =
+        body.linkedDraftId && body.linkedDraftId > 0
+          ? rt.storage.getCopilotDraft(body.linkedDraftId)
+          : null;
+
+      const item = await rt.aiCommands.enqueueCommand({
+        feishuMessageId: `console_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`,
+        sourceChannel: linkedDraft ? "draft_card" : "console",
+        chatId: linkedDraft ? linkedDraft.chatId : "console_workbench",
+        chatName: body.chatName?.trim() || linkedDraft?.chatName || "CyberStar 控制台",
+        chatType: linkedDraft?.chatType ?? "p2p",
+        isBotDm: !linkedDraft,
+        rawText: normalized,
+        explicitProjectId: body.projectId && body.projectId > 0 ? body.projectId : undefined,
+        explicitDraftId: linkedDraft?.id,
+        sendCard: body.sendCard !== false,
+        dryRun: Boolean(body.dryRun),
+      });
+      if (!item) {
+        return c.json({ ok: false, error: "指令格式未命中 /ai 前缀" }, 400);
+      }
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/commit", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        commitMessage?: string;
+        push?: boolean;
+      };
+      const item = await rt.aiCommands.commitCommand(id, {
+        commitMessage: body.commitMessage,
+        push: body.push,
+      });
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/push", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const item = await rt.aiCommands.pushCommand(id);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/revert", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const item = await rt.aiCommands.revertCommand(id);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/cancel", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const item = await rt.aiCommands.cancelCommand(id);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/retry", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const item = await rt.aiCommands.retryCommand(id);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/notify-chat", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { text?: string };
+      const item = await rt.aiCommands.notifyLinkedChat(id, body.text);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.delete("/api/ai-commands", (c) => {
+    const deleted = rt.storage.clearAiCommands();
+    rt.bus.emit({ type: "ai_command", data: { event: "cleared" } });
+    return c.json({ deleted });
   });
 
   // ---- Digital Memory Core APIs ----

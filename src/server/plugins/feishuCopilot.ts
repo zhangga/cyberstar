@@ -1,22 +1,33 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import * as lark from "@larksuiteoapi/node-sdk";
-import type {
-  CopilotChatType,
-  CopilotDraftRecord,
-  CopilotRewriteStyle,
-  CopilotStatusResponse,
+import {
+  getFeishuReactionPreset,
+  normalizeFeishuEmojiType,
+  type CopilotChatType,
+  type CopilotDraftRecord,
+  type CopilotRewriteStyle,
+  type CopilotStatusResponse,
 } from "../../shared/schemas.js";
 import type { ConfigManager } from "../config.js";
 import { getRewriteStyleMeta, type AITriageClient } from "../core/ai.js";
+import { parseAiCommandText, type AiCommandRunner } from "../core/aiCommandRunner.js";
 import type { EventBus } from "../core/bus.js";
 import { FeishuAPIError, FeishuClient } from "../core/feishu.js";
-import type { FeishuUserClient, FeishuUserMessageItem } from "../core/feishuUser.js";
+import {
+  parseFeishuMessageContent,
+  type FeishuMessageMention,
+  type FeishuUserClient,
+  type FeishuUserMessageItem,
+} from "../core/feishuUser.js";
 import type { FeishuWebSender } from "../core/feishuWebSender.js";
 import type { MemoryCore } from "../core/memory.js";
 import type { ProjectInvestigator } from "../core/projectInvestigator.js";
 import { BasePlugin } from "../core/plugin.js";
 import type { Storage } from "../storage.js";
+
+const AI_COMMAND_BASELINE_KV = "ai_command_baseline_ms";
+const REACTION_RECALL_BASELINE_KV = "copilot_reaction_recall_baseline_ms";
 
 function shouldAutoInvestigateQuestion(text: string): boolean {
   const clean = text.replace(/\s+/g, " ").trim();
@@ -75,6 +86,8 @@ export interface CopilotScanResult {
   unreadFound: number;
   draftsCreated: number;
   skippedByAi: number;
+  aiCommandsTriggered?: number;
+  reactionRecalled?: number;
   drafts: CopilotDraftRecord[];
   message: string;
   error?: string;
@@ -109,8 +122,26 @@ export class FeishuCopilotPlugin extends BasePlugin {
     private readonly ai: AITriageClient,
     private readonly memory?: MemoryCore,
     private readonly investigator?: ProjectInvestigator,
+    private readonly aiCommands?: AiCommandRunner,
   ) {
     super(configManager, storage, bus);
+    if (this.aiCommands) {
+      this.aiCommands.setExternalChatSender(async (opts) => {
+        if (this.resolveDeliveryChannel() === "web_browser") {
+          const fillOnly = this.configManager.config.feishuCopilot.webAutoFillOnly;
+          const res = await this.webSender.sendMessageToChat({
+            chatId: opts.chatId,
+            chatName: opts.chatName,
+            senderName: opts.senderName ?? "",
+            chatType: opts.chatType,
+            text: opts.text,
+            fillOnly,
+          });
+          return `${res.filledOnly ? "web_fill" : "web"}_${res.strategy}_${Date.now()}`;
+        }
+        return this.feishuUser.sendChatMessageAsUser(opts.chatId, opts.text, crypto.randomUUID());
+      });
+    }
   }
 
   isEnabled(): boolean {
@@ -195,6 +226,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
       "card.action.trigger": async (raw: unknown) => {
         return this.handleCardAction(raw);
       },
+      "im.message.receive_v1": async (raw: unknown) => {
+        void this.handleWsMessageReceive(raw).catch(() => {});
+      },
     });
 
     const client = new lark.WSClient({
@@ -258,6 +292,76 @@ export class FeishuCopilotPlugin extends BasePlugin {
     void this.webSender.close();
   }
 
+  // ---- Real-time WSClient handler for im.message.receive_v1 (/ai commands) ----
+
+  async handleWsMessageReceive(raw: unknown): Promise<void> {
+    if (!this.aiCommands || !this.configManager.config.aiCommand.enabled) return;
+
+    const outer = (raw && typeof raw === "object" ? raw : {}) as Record<string, unknown>;
+    const evt = (
+      outer.event && typeof outer.event === "object" ? outer.event : outer
+    ) as Record<string, unknown>;
+
+    const sender = (evt.sender ?? {}) as Record<string, unknown>;
+    const senderIdObj = (sender.sender_id ?? {}) as Record<string, unknown>;
+    const senderOpenId = String(senderIdObj.open_id ?? "");
+    const senderType = String(sender.sender_type ?? "");
+    if (senderType && senderType !== "user") return;
+
+    // Strict owner guard: only allow the authorized user to trigger /ai commands
+    const authStatus = this.feishuUser.getSafeStatus();
+    const feishuCfg = this.configManager.config.feishu;
+    const expectedOpenId =
+      authStatus.openId ||
+      (feishuCfg.receiveIdType === "open_id" ? feishuCfg.receiveId.trim() : "");
+    if (!expectedOpenId || !senderOpenId || senderOpenId !== expectedOpenId) {
+      return;
+    }
+
+    const msg = (evt.message ?? {}) as Record<string, unknown>;
+    const messageId = String(msg.message_id ?? "").trim();
+    const chatId = String(msg.chat_id ?? "").trim();
+    if (!messageId || !chatId) return;
+
+    const msgType = String(msg.message_type ?? "text");
+    const rawContent = String(msg.content ?? "");
+    const rawMentions = Array.isArray(msg.mentions) ? msg.mentions : [];
+    const mentions: FeishuMessageMention[] = rawMentions
+      .filter((m): m is Record<string, unknown> => Boolean(m && typeof m === "object"))
+      .map((m) => {
+        const idObj = (m.id && typeof m.id === "object" ? m.id : {}) as Record<string, unknown>;
+        return {
+          key: String(m.key ?? ""),
+          id: String(idObj.open_id ?? m.id ?? ""),
+          idType: idObj.open_id ? "open_id" : "",
+          name: String(m.name ?? ""),
+        };
+      });
+
+    const text = parseFeishuMessageContent(msgType, rawContent, mentions);
+    const parsed = parseAiCommandText(text, this.configManager.config.aiCommand.prefix);
+    if (!parsed.matched) return;
+
+    const chatType: CopilotChatType = String(msg.chat_type ?? "") === "group" ? "group" : "p2p";
+    const isBotDm = chatType === "p2p";
+    const recentSameChatDraft = !isBotDm
+      ? this.storage.listCopilotDrafts({ chatId, limit: 1 })[0]
+      : undefined;
+
+    await this.aiCommands.enqueueCommand({
+      feishuMessageId: messageId,
+      sourceChannel: "ws_event",
+      chatId,
+      chatName: isBotDm ? "CyberStar 机器人" : recentSameChatDraft?.chatName || chatId,
+      chatType,
+      isBotDm,
+      parentMessageId: String(msg.parent_id ?? ""),
+      rootMessageId: String(msg.root_id ?? ""),
+      rawText: text,
+      sendCard: true,
+    });
+  }
+
   // ---- Card 2.0 interactive callback handler (over WSClient) ----
 
   async handleCardAction(raw: unknown): Promise<Record<string, unknown>> {
@@ -290,7 +394,147 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const actionKind =
       String(actionValue.action ?? "") ||
-      (actionName.startsWith("btn_send_") || "reply_text" in formValue ? "send_reply" : "");
+      (actionName.startsWith("btn_aicmd_commit_") || "commit_message" in formValue
+        ? "ai_cmd_commit"
+        : actionName.startsWith("btn_aicmd_reply_") || "chat_reply_text" in formValue
+          ? "ai_cmd_notify_chat"
+          : actionName.startsWith("btn_send_") || "reply_text" in formValue
+            ? "send_reply"
+            : "");
+
+    // Handle /ai command card actions
+    if (actionKind.startsWith("ai_cmd_")) {
+      if (!this.aiCommands) {
+        return { toast: { type: "error", content: "/ai 代码执行模块未启用" } };
+      }
+
+      let commandId = Number(actionValue.commandId ?? 0);
+      if (!Number.isFinite(commandId) || commandId <= 0) {
+        const m = actionName.match(/^btn_aicmd_(?:commit|reply)_(\d+)$/);
+        if (m) commandId = Number(m[1]);
+      }
+      let cmd = commandId > 0 ? this.storage.getAiCommand(commandId) : null;
+      if (!cmd && cardMessageId) {
+        cmd = this.storage.getAiCommandByCardMessageId(cardMessageId);
+      }
+      if (!cmd) {
+        return { toast: { type: "error", content: "未找到对应的 /ai 任务记录" } };
+      }
+
+      if (actionKind === "ai_cmd_cancel") {
+        const updated = await this.aiCommands.cancelCommand(cmd.id, { skipPatchCard: true });
+        return {
+          toast: { type: "info", content: `已取消 /ai 任务 #${cmd.id}` },
+          card: {
+            type: "raw",
+            data: FeishuClient.buildAiCommandCard(updated, feishuCfg.domain),
+          },
+        };
+      }
+
+      if (actionKind === "ai_cmd_retry") {
+        const reset = await this.aiCommands.retryCommand(cmd.id);
+        return {
+          toast: { type: "info", content: `已重新启动 /ai 任务 #${cmd.id}...` },
+          card: {
+            type: "raw",
+            data: FeishuClient.buildAiCommandCard(reset, feishuCfg.domain),
+          },
+        };
+      }
+
+      if (actionKind === "ai_cmd_revert") {
+        try {
+          const updated = await this.aiCommands.revertCommand(cmd.id, { skipPatchCard: true });
+          return {
+            toast: { type: "info", content: `已撤销任务 #${cmd.id} 的代码改动` },
+            card: {
+              type: "raw",
+              data: FeishuClient.buildAiCommandCard(updated, feishuCfg.domain),
+            },
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { toast: { type: "error", content: `撤销失败：${msg.slice(0, 60)}` } };
+        }
+      }
+
+      if (actionKind === "ai_cmd_commit" || actionKind === "ai_cmd_commit_local") {
+        const submittedMsg =
+          typeof formValue.commit_message === "string" ? formValue.commit_message.trim() : "";
+        const finalMsg = submittedMsg || cmd.commitMessage;
+        const push = actionKind === "ai_cmd_commit";
+
+        const committing = this.storage.updateAiCommand(cmd.id, {
+          status: "committing",
+          commitMessage: finalMsg,
+          errorMessage: "",
+        })!;
+        this.bus.emit({ type: "ai_command", data: { event: "updated", command: committing } });
+        // Run git/svn commit asynchronously to stay well under Feishu's 3-second callback SLA
+        void this.aiCommands
+          .commitCommand(cmd.id, { commitMessage: finalMsg, push })
+          .catch(() => {});
+        return {
+          toast: {
+            type: "info",
+            content:
+              cmd.vcsType === "svn"
+                ? "正在执行 SVN Commit..."
+                : push
+                  ? "正在执行 Commit 并 Push..."
+                  : "正在执行本地 Commit...",
+          },
+          card: {
+            type: "raw",
+            data: FeishuClient.buildAiCommandCard(committing, feishuCfg.domain),
+          },
+        };
+      }
+
+      if (actionKind === "ai_cmd_push") {
+        void this.aiCommands.pushCommand(cmd.id).catch(() => {});
+        return {
+          toast: { type: "info", content: "正在推送本地提交到远端 (git push)..." },
+        };
+      }
+
+      if (actionKind === "ai_cmd_notify_chat") {
+        const submittedReply =
+          typeof formValue.chat_reply_text === "string" ? formValue.chat_reply_text.trim() : "";
+        const finalReply = submittedReply || cmd.suggestedChatReply;
+        if (!finalReply.trim()) {
+          return { toast: { type: "warning", content: "回复内容不能为空" } };
+        }
+        if (this.resolveDeliveryChannel() === "web_browser") {
+          void this.aiCommands.notifyLinkedChat(cmd.id, finalReply).catch(() => {});
+          return {
+            toast: {
+              type: "info",
+              content: `正在通过飞书网页版发送修复结果到「${cmd.linkedChatName || "原会话"}」...`,
+            },
+          };
+        }
+        try {
+          const updated = await this.aiCommands.notifyLinkedChat(cmd.id, finalReply, {
+            skipPatchCard: true,
+          });
+          return {
+            toast: {
+              type: "success",
+              content: `已同步修复结果到「${cmd.linkedChatName || "原会话"}」`,
+            },
+            card: {
+              type: "raw",
+              data: FeishuClient.buildAiCommandCard(updated, feishuCfg.domain),
+            },
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          return { toast: { type: "error", content: `同步失败：${msg.slice(0, 60)}` } };
+        }
+      }
+    }
 
     if (actionKind === "dismiss_digest") {
       const rawIds = String(actionValue.draftIds ?? "")
@@ -379,6 +623,32 @@ export class FeishuCopilotPlugin extends BasePlugin {
           data: FeishuClient.buildCopilotDraftCard(updated, feishuCfg.domain),
         },
       };
+    }
+
+    if (actionKind === "react") {
+      const rawEmoji = String(actionValue.emojiType ?? "THUMBSUP").trim();
+      const normEmoji = normalizeFeishuEmojiType(rawEmoji) || rawEmoji;
+      const preset = getFeishuReactionPreset(normEmoji);
+      const isSim = draft.feishuMessageId.startsWith("sim_");
+      try {
+        const updated = await this.reactToDraft(draft.id, normEmoji, { skipPatchCard: true });
+        const display = preset ? `${preset.emoji} ${preset.label}` : normEmoji;
+        return {
+          toast: {
+            type: "success",
+            content: isSim ? `演练成功：已模拟表情回复 ${display}` : `已表情回复 ${display}`,
+          },
+          card: {
+            type: "raw",
+            data: FeishuClient.buildCopilotDraftCard(updated, feishuCfg.domain),
+          },
+        };
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        return {
+          toast: { type: "error", content: `表情回复失败：${errMsg.slice(0, 60)}` },
+        };
+      }
     }
 
     if (actionKind === "dismiss") {
@@ -562,6 +832,55 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
   }
 
+  async reactToDraft(
+    draftId: number,
+    emojiType: string,
+    opts: { skipPatchCard?: boolean } = {},
+  ): Promise<CopilotDraftRecord> {
+    const draft = this.storage.getCopilotDraft(draftId);
+    if (!draft) {
+      throw new Error(`草稿 #${draftId} 不存在`);
+    }
+    const normalized = normalizeFeishuEmojiType(emojiType) || emojiType.trim();
+    if (!normalized) {
+      throw new Error("请选择有效的表情类型");
+    }
+
+    const isSimulated = draft.feishuMessageId.startsWith("sim_");
+    let replyMessageId = "";
+
+    if (isSimulated) {
+      replyMessageId = `sim_reaction_${normalized}_${crypto.randomBytes(4).toString("hex")}`;
+    } else {
+      const res = await this.feishuUser.addMessageReactionAsUser(
+        draft.feishuMessageId,
+        normalized,
+      );
+      replyMessageId = `reaction_${res.emojiType}_${res.reactionId || Date.now()}`;
+    }
+
+    const updated = this.storage.updateCopilotDraft(draft.id, {
+      reactionSent: normalized,
+      replyMessageId,
+      status: "sent",
+      errorMessage: "",
+    })!;
+
+    if (!opts.skipPatchCard && updated.cardMessageId && this.feishu.isConfigured()) {
+      try {
+        await this.feishu.patchCard(
+          updated.cardMessageId,
+          FeishuClient.buildCopilotDraftCard(updated, this.configManager.config.feishu.domain),
+        );
+      } catch {
+        // Non-fatal: reaction already added cleanly
+      }
+    }
+
+    this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
+    return updated;
+  }
+
   async dismissDraft(
     draftId: number,
     opts: { skipPatchCard?: boolean } = {},
@@ -619,6 +938,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       extraInstruction,
       rewriteStyle,
       memoryContext: memCtx?.promptBlock,
+      enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
     });
 
     const updated = this.storage.updateCopilotDraft(draft.id, {
@@ -626,6 +946,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       aiSummary: aiRes.summary,
       aiReason: aiRes.reason,
       suggestedReply: aiRes.suggestedReply,
+      suggestedReaction: aiRes.suggestedReaction ?? "",
       editedReply: "",
       status: draft.status === "sent" ? "sent" : "pending",
       errorMessage: "",
@@ -816,8 +1137,17 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const botOpenId = await this.resolveBotOpenId();
     const ignoredSet = new Set(cfg.ignoredChatIds.map((s) => s.trim()).filter(Boolean));
+    const aiCmdEnabled = Boolean(this.aiCommands && this.configManager.config.aiCommand.enabled);
+    const reactionRecallEnabled = Boolean(cfg.reactionRecallEnabled && auth.openId);
+    const recallEmoji =
+      normalizeFeishuEmojiType(cfg.reactionRecallEmoji) ||
+      cfg.reactionRecallEmoji.trim() ||
+      "Typing";
+    const recallPreset = getFeishuReactionPreset(recallEmoji);
+    const recallLabel = recallPreset ? `${recallPreset.emoji} ${recallPreset.label}` : recallEmoji;
+
     const keepMutedLimit =
-      cfg.excludeMuted && cfg.scanMutedForMentions && cfg.includeGroups
+      cfg.excludeMuted && (cfg.scanMutedForMentions || aiCmdEnabled || reactionRecallEnabled) && cfg.includeGroups
         ? Math.min(20, Math.max(cfg.maxChatsPerScan, 10))
         : 0;
 
@@ -831,8 +1161,78 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const eligibleChats = chats.filter(
       (c) => !ignoredSet.has(c.chatId) && (!botOpenId || c.p2pTargetId !== botOpenId),
     );
+    const botDmChats = chats.filter(
+      (c) => !ignoredSet.has(c.chatId) && Boolean(botOpenId && c.p2pTargetId === botOpenId),
+    );
 
     const lookbackStartMs = Date.now() - cfg.lookbackMinutes * 60_000;
+    const aiCmdCfg = this.configManager.config.aiCommand;
+    let commandCutoffMs = Date.now();
+    if (this.aiCommands && aiCmdCfg.enabled) {
+      let baselineMs = this.storage.getKv<number>(AI_COMMAND_BASELINE_KV, null);
+      if (!baselineMs || !Number.isFinite(baselineMs)) {
+        // 2-minute grace window on first activation: catches just-sent /ai messages & tests, skips ancient history
+        baselineMs = Date.now() - 2 * 60_000;
+        this.storage.setKv(AI_COMMAND_BASELINE_KV, baselineMs);
+      }
+      commandCutoffMs = Math.max(baselineMs, Date.now() - aiCmdCfg.lookbackMinutes * 60_000);
+    }
+
+    let recallBaselineMs = Date.now();
+    if (reactionRecallEnabled) {
+      let storedRecallBaseline = this.storage.getKv<number>(REACTION_RECALL_BASELINE_KV, null);
+      if (!storedRecallBaseline || !Number.isFinite(storedRecallBaseline)) {
+        // 2-minute grace window on first activation: skips old historical reactions, catches just-clicked reactions & tests
+        storedRecallBaseline = Date.now() - 2 * 60_000;
+        this.storage.setKv(REACTION_RECALL_BASELINE_KV, storedRecallBaseline);
+      }
+      recallBaselineMs = storedRecallBaseline;
+    }
+
+    let aiCommandsTriggered = 0;
+    const detectSelfAiCommands = async (
+      chat: (typeof chats)[number],
+      asc: FeishuUserMessageItem[],
+      isBotDm: boolean,
+    ) => {
+      if (!this.aiCommands || !aiCmdCfg.enabled || !auth.openId) return;
+      for (let i = 0; i < asc.length; i++) {
+        const m = asc[i];
+        if (m.deleted || m.msgType === "system" || !m.text.trim()) continue;
+        if (m.senderId !== auth.openId) continue;
+        if (m.createdAtMs < commandCutoffMs) continue;
+        if (this.storage.hasAiCommandByMessageId(m.messageId)) continue;
+        if (!parseAiCommandText(m.text, aiCmdCfg.prefix).matched) continue;
+
+        const recentMessages = asc
+          .slice(Math.max(0, i - 8), i)
+          .filter((prev) => !prev.deleted && prev.msgType !== "system" && prev.text.trim())
+          .map((prev) => ({
+            senderName: prev.senderName || (prev.senderId === auth.openId ? "我" : "对方"),
+            text: prev.text,
+            isSelf: prev.senderId === auth.openId,
+          }));
+
+        const created = await this.aiCommands.enqueueCommand({
+          feishuMessageId: m.messageId,
+          sourceChannel: "polling",
+          chatId: chat.chatId,
+          chatName: isBotDm ? "CyberStar 机器人" : chat.name,
+          chatType: chat.chatType,
+          isBotDm,
+          parentMessageId: m.parentId,
+          rootMessageId: m.rootId,
+          rawText: m.text,
+          recentMessages,
+          sendCard: !opts.dryRun,
+          dryRun: opts.dryRun,
+        });
+        if (created) {
+          aiCommandsTriggered += 1;
+        }
+      }
+    };
+
     const isMentionHit = (m: FeishuUserMessageItem): boolean =>
       Boolean(m.mentionedMe || (cfg.includeMentionAll && m.mentionedAll));
 
@@ -845,72 +1245,129 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const chatCandidates: ChatCandidate[] = [];
     const allCandidateIds: string[] = [];
+    const reactionProbeChats: Array<{
+      chat: (typeof eligibleChats)[number];
+      asc: FeishuUserMessageItem[];
+      probeMessages: FeishuUserMessageItem[];
+    }> = [];
+    const allReactionProbeIds: string[] = [];
 
-    for (const chat of eligibleChats) {
-      try {
-        // Fetch latest N messages without start_time so recent thread roots created earlier
-        // still expose their thread_id for reply expansion; filter candidates by lookbackStartMs below.
-        const rootMsgs = await this.feishuUser.listChatMessages(chat.chatId, {
-          pageSize: cfg.messagesPerChat,
-          onlyThreadRoots: !cfg.includeThreadReplies,
-        });
-
-        const msgById = new Map<string, FeishuUserMessageItem>();
-        for (const m of rootMsgs) {
-          msgById.set(m.messageId, m);
-        }
-
-        // Expand replies inside recent threads so @me mentions inside threads are never missed
-        if (cfg.includeThreadReplies) {
-          const threadIds = Array.from(
-            new Set(rootMsgs.map((m) => m.threadId).filter(Boolean)),
-          ).slice(0, 4);
-          for (const tid of threadIds) {
-            try {
-              const threadMsgs = await this.feishuUser.listThreadMessages(tid, chat.chatId, {
-                pageSize: 10,
-              });
-              for (const tm of threadMsgs) {
-                if (!msgById.has(tm.messageId)) {
-                  msgById.set(tm.messageId, tm);
+    // Fetch recent messages across eligible chats in bounded parallel waves (5 at a time)
+    // so scanning separated P2P + unmuted/muted groups completes in ~2s instead of ~10s.
+    const fetchedChats: Array<{
+      chat: (typeof eligibleChats)[number];
+      asc: FeishuUserMessageItem[];
+    }> = [];
+    let fatalScopeErr: unknown = null;
+    const chatWaveSize = 5;
+    for (let i = 0; i < eligibleChats.length && !fatalScopeErr; i += chatWaveSize) {
+      const wave = eligibleChats.slice(i, i + chatWaveSize);
+      const waveResults = await Promise.all(
+        wave.map(async (chat) => {
+          try {
+            const rootMsgs = await this.feishuUser.listChatMessages(chat.chatId, {
+              pageSize: cfg.messagesPerChat,
+              onlyThreadRoots: !cfg.includeThreadReplies,
+            });
+            const msgById = new Map<string, FeishuUserMessageItem>();
+            for (const m of rootMsgs) {
+              msgById.set(m.messageId, m);
+            }
+            if (cfg.includeThreadReplies) {
+              const threadIds = Array.from(
+                new Set(rootMsgs.map((m) => m.threadId).filter(Boolean)),
+              ).slice(0, 4);
+              for (const tid of threadIds) {
+                try {
+                  const threadMsgs = await this.feishuUser.listThreadMessages(tid, chat.chatId, {
+                    pageSize: 10,
+                  });
+                  for (const tm of threadMsgs) {
+                    if (!msgById.has(tm.messageId)) {
+                      msgById.set(tm.messageId, tm);
+                    }
+                  }
+                } catch {
+                  // Ignore per-thread fetch errors so other messages remain unaffected
                 }
               }
-            } catch {
-              // Ignore per-thread fetch errors so other messages remain unaffected
             }
+            const asc = Array.from(msgById.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
+            return { chat, asc };
+          } catch (err) {
+            if (err instanceof FeishuAPIError && (err.code === 99991679 || err.code === 99991672)) {
+              fatalScopeErr = err;
+            }
+            return null;
           }
-        }
+        }),
+      );
+      for (const r of waveResults) {
+        if (r) fetchedChats.push(r);
+      }
+    }
+    if (fatalScopeErr) {
+      throw fatalScopeErr;
+    }
 
-        // Sort ascending by time for clean context building
-        const asc = Array.from(msgById.values()).sort((a, b) => a.createdAtMs - b.createdAtMs);
-        const candidates = asc.filter((m) => {
-          if (m.deleted) return false;
-          if (m.msgType === "system") return false;
-          if (!m.text.trim()) return false;
-          if (m.createdAtMs < lookbackStartMs) return false;
-          if (auth.openId && m.senderId === auth.openId) return false;
+    for (const { chat, asc } of fetchedChats) {
+      await detectSelfAiCommands(chat, asc, false);
+
+      if (reactionRecallEnabled) {
+        const probeMessages = asc.filter((m) => {
+          if (m.deleted || m.msgType === "system" || !m.text.trim()) return false;
           if (botOpenId && m.senderId === botOpenId) return false;
-          if (this.storage.hasCopilotDraftByMessageId(m.messageId)) return false;
-
-          const mentionHit = isMentionHit(m);
-          if (m.senderType && m.senderType !== "user") {
-            if (!(cfg.includeBotMentions && mentionHit)) return false;
-          }
-          if (chat.isMuted) {
-            if (!(cfg.scanMutedForMentions && mentionHit)) return false;
+          // Skip messages that already have an active pushed pending draft
+          const existing = this.storage.getCopilotDraftByMessageId(m.messageId);
+          if (existing && existing.status === "pending" && existing.digestState !== "queued") {
+            return false;
           }
           return true;
         });
-
-        if (candidates.length > 0) {
-          const hasMentionCandidate = candidates.some((m) => isMentionHit(m));
-          chatCandidates.push({ chat, allRecent: asc, candidates, hasMentionCandidate });
-          for (const c of candidates) allCandidateIds.push(c.messageId);
+        if (probeMessages.length > 0) {
+          reactionProbeChats.push({ chat, asc, probeMessages });
+          for (const pm of probeMessages) allReactionProbeIds.push(pm.messageId);
         }
-      } catch (err) {
-        // If user lacks message-read scope altogether, surface immediately
-        if (err instanceof FeishuAPIError && (err.code === 99991679 || err.code === 99991672)) {
-          throw err;
+      }
+
+      const candidates = asc.filter((m) => {
+        if (m.deleted) return false;
+        if (m.msgType === "system") return false;
+        if (!m.text.trim()) return false;
+        if (m.createdAtMs < lookbackStartMs) return false;
+        if (auth.openId && m.senderId === auth.openId) return false;
+        if (botOpenId && m.senderId === botOpenId) return false;
+        if (this.storage.hasCopilotDraftByMessageId(m.messageId)) return false;
+
+        const mentionHit = isMentionHit(m);
+        if (m.senderType && m.senderType !== "user") {
+          if (!(cfg.includeBotMentions && mentionHit)) return false;
+        }
+        if (chat.isMuted) {
+          if (!(cfg.scanMutedForMentions && mentionHit)) return false;
+        }
+        return true;
+      });
+
+      if (candidates.length > 0) {
+        const hasMentionCandidate = candidates.some((m) => isMentionHit(m));
+        chatCandidates.push({ chat, allRecent: asc, candidates, hasMentionCandidate });
+        for (const c of candidates) allCandidateIds.push(c.messageId);
+      }
+    }
+
+    // Also scan P2P chat with CyberStar bot itself for user-sent /ai commands (e.g. follow-up on Draft cards)
+    if (this.aiCommands && aiCmdCfg.enabled && auth.openId && botDmChats.length > 0) {
+      for (const botChat of botDmChats) {
+        try {
+          const botMsgs = await this.feishuUser.listChatMessages(botChat.chatId, {
+            pageSize: Math.min(cfg.messagesPerChat, 12),
+            onlyThreadRoots: false,
+          });
+          const ascBot = [...botMsgs].sort((a, b) => a.createdAtMs - b.createdAtMs);
+          await detectSelfAiCommands(botChat, ascBot, true);
+        } catch {
+          // Non-fatal: keep main copilot scan healthy
         }
       }
     }
@@ -918,8 +1375,221 @@ export class FeishuCopilotPlugin extends BasePlugin {
     let unreadFound = 0;
     let draftsCreated = 0;
     let skippedByAi = 0;
+    let reactionRecalled = 0;
     const createdDrafts: CopilotDraftRecord[] = [];
+    const recalledMessageIds = new Set<string>();
 
+    // Phase A: Recall read (or previously skipped) messages tagged by the user with the trigger emoji (default: Typing 敲键盘)
+    if (reactionRecallEnabled && allReactionProbeIds.length > 0) {
+      const reactionsMap = await this.feishuUser.batchQueryMessageReactions(
+        allReactionProbeIds,
+        recallEmoji,
+      );
+
+      for (const entry of reactionProbeChats) {
+        if (draftsCreated >= cfg.maxNewDraftsPerScan) break;
+
+        for (let idx = 0; idx < entry.probeMessages.length; idx++) {
+          if (draftsCreated >= cfg.maxNewDraftsPerScan) break;
+          const msg = entry.probeMessages[idx];
+          const reactions = reactionsMap.get(msg.messageId);
+          if (!reactions || reactions.length === 0) continue;
+
+          const myReaction = reactions.find((r) => {
+            if (r.operatorId !== auth.openId) return false;
+            if (r.operatorType && r.operatorType !== "user") return false;
+            if (r.emojiType && r.emojiType.toLowerCase() !== recallEmoji.toLowerCase()) return false;
+            if (this.storage.hasRecalledReaction(r.reactionId)) return false;
+            const effectiveTimeMs = r.actionTimeMs > 0 ? r.actionTimeMs : msg.createdAtMs;
+            if (effectiveTimeMs < recallBaselineMs) return false;
+            // Don't re-recall a draft that was already recalled and handled AFTER this reaction timestamp
+            const prevDraft = this.storage.getCopilotDraftByMessageId(msg.messageId);
+            if (
+              prevDraft &&
+              prevDraft.status === "sent" &&
+              prevDraft.aiReason.includes("表情捞回]")
+            ) {
+              const prevHandledMs = Date.parse(prevDraft.updatedAt);
+              if (Number.isFinite(prevHandledMs) && effectiveTimeMs <= prevHandledMs) {
+                return false;
+              }
+            }
+            return true;
+          });
+          if (!myReaction) continue;
+
+          recalledMessageIds.add(msg.messageId);
+
+          const ascIdx = entry.asc.findIndex((x) => x.messageId === msg.messageId);
+          const contextSlice =
+            ascIdx >= 0 ? entry.asc.slice(Math.max(0, ascIdx - 5), ascIdx + 1) : entry.asc.slice(-6);
+          const recentContext = contextSlice.map((m) => ({
+            senderName: m.senderName || (m.senderId === auth.openId ? "我" : "对方"),
+            text: m.text,
+            isSelf: Boolean(auth.openId && m.senderId === auth.openId),
+          }));
+
+          const memCtx = this.memory?.buildDraftMemoryContext({
+            chatId: entry.chat.chatId,
+            chatName: entry.chat.name,
+            chatType: entry.chat.chatType,
+            senderName: msg.senderName || entry.chat.name,
+            messageText: msg.text,
+          });
+
+          const memCfg = this.configManager.config.memory;
+          const canAutoInvestigate = Boolean(
+            this.investigator &&
+              memCfg.enabled &&
+              memCfg.injectProjectsIntoDrafts &&
+              memCfg.autoInvestigateOnDraft &&
+              (memCtx?.matchedProjects.length ?? 0) > 0 &&
+              this.ai.isReady() &&
+              shouldAutoInvestigateQuestion(msg.text),
+          );
+
+          let aiRes: {
+            shouldNotify: boolean;
+            urgency: "high" | "normal" | "low";
+            summary: string;
+            suggestedReply: string;
+            suggestedReaction?: string;
+            reason: string;
+          };
+          let autoInvTag = "";
+
+          if (canAutoInvestigate && this.investigator && memCtx) {
+            const inv = await this.investigator.investigate({
+              question: msg.text,
+              chatName: entry.chat.name,
+              senderName: msg.senderName || entry.chat.name,
+              projectIds: memCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
+              maxSteps: 5,
+            });
+            if (inv.ok && inv.suggestedReply) {
+              const locStr =
+                inv.locations.length > 0
+                  ? `（${inv.locations
+                      .slice(0, 2)
+                      .map((l) => `${l.relPath}:${l.line}`)
+                      .join("、")}）`
+                  : "";
+              autoInvTag = `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`;
+              aiRes = {
+                shouldNotify: true,
+                urgency: "normal",
+                summary: inv.summary || msg.text.slice(0, 50),
+                suggestedReply: inv.suggestedReply,
+                reason: autoInvTag,
+              };
+            } else {
+              aiRes = await this.ai.draftFeishuReply({
+                chatName: entry.chat.name,
+                chatType: entry.chat.chatType,
+                senderName: msg.senderName || entry.chat.name,
+                messageText: msg.text,
+                recentContext,
+                urgentKeywords: this.configManager.config.filters.urgentKeywords,
+                customSystemPrompt: cfg.systemPrompt,
+                mentionHint: `用户主动给这条消息贴了「${recallLabel}」表情要求 CyberStar 捞回处理，请认真分析并起草回复`,
+                memoryContext: memCtx.promptBlock,
+                enableEmojiReactions: cfg.enableEmojiReactions,
+              });
+            }
+          } else {
+            aiRes = await this.ai.draftFeishuReply({
+              chatName: entry.chat.name,
+              chatType: entry.chat.chatType,
+              senderName: msg.senderName || entry.chat.name,
+              messageText: msg.text,
+              recentContext,
+              urgentKeywords: this.configManager.config.filters.urgentKeywords,
+              customSystemPrompt: cfg.systemPrompt,
+              mentionHint: `用户主动给这条消息贴了「${recallLabel}」表情要求 CyberStar 捞回处理，请认真分析并起草回复`,
+              memoryContext: memCtx?.promptBlock,
+              enableEmojiReactions: cfg.enableEmojiReactions,
+            });
+          }
+
+          const recallPrefix = `[${recallLabel}·表情捞回] `;
+          const projectSuffix = !autoInvTag && memCtx?.projectHint ? ` · ${memCtx.projectHint}` : "";
+          const finalReason = `${recallPrefix}${aiRes.reason}${projectSuffix}`;
+          const nowIso = new Date().toISOString();
+
+          const existing = this.storage.getCopilotDraftByMessageId(msg.messageId);
+          let draft: CopilotDraftRecord;
+          if (existing) {
+            draft = this.storage.updateCopilotDraft(existing.id, {
+              urgency: aiRes.urgency,
+              aiSummary: aiRes.summary,
+              aiReason: finalReason,
+              suggestedReply: aiRes.suggestedReply,
+              suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
+              editedReply: "",
+              reactionSent: "",
+              status: "pending",
+              digestState: "none",
+              errorMessage: "",
+            })!;
+          } else {
+            draft = this.storage.insertCopilotDraft({
+              feishuMessageId: msg.messageId,
+              chatId: entry.chat.chatId,
+              chatName: entry.chat.name,
+              chatType: entry.chat.chatType,
+              senderId: msg.senderId,
+              senderName: msg.senderName || entry.chat.name,
+              originalText: msg.text,
+              messageCreatedAt: msg.createdAtIso,
+              urgency: aiRes.urgency,
+              aiSummary: aiRes.summary,
+              aiReason: finalReason,
+              suggestedReply: aiRes.suggestedReply,
+              suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
+              editedReply: "",
+              cardMessageId: "",
+              replyMessageId: "",
+              reactionSent: "",
+              status: "pending",
+              digestState: "none",
+              errorMessage: "",
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            });
+          }
+
+          this.storage.markCopilotMessagesSeen([msg.messageId], draft.id);
+          this.storage.markReactionRecalled(myReaction.reactionId, msg.messageId, draft.id);
+
+          if (!opts.dryRun && this.feishu.canSend()) {
+            try {
+              const card = FeishuClient.buildCopilotDraftCard(
+                draft,
+                this.configManager.config.feishu.domain,
+              );
+              const cardMessageId = await this.feishu.sendCard(card);
+              draft = this.storage.updateCopilotDraft(draft.id, { cardMessageId }) ?? draft;
+            } catch (err) {
+              const errMsg = err instanceof Error ? err.message : String(err);
+              draft =
+                this.storage.updateCopilotDraft(draft.id, {
+                  errorMessage: `表情捞回卡片推送失败：${errMsg}`,
+                }) ?? draft;
+            }
+          }
+
+          reactionRecalled += 1;
+          draftsCreated += 1;
+          createdDrafts.push(draft);
+          this.bus.emit({
+            type: "copilot",
+            data: { event: existing ? "draft_updated" : "draft_created", draft },
+          });
+        }
+      }
+    }
+
+    // Phase B: Standard unread message scan
     if (allCandidateIds.length > 0) {
       const readMap = await this.feishuUser.batchGetReadStatus(allCandidateIds);
 
@@ -929,7 +1599,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
       for (const entry of chatCandidates) {
         if (draftsCreated >= cfg.maxNewDraftsPerScan) break;
 
-        const unreadInChat = entry.candidates.filter((m) => readMap.get(m.messageId) === false);
+        const unreadInChat = entry.candidates.filter(
+          (m) => !recalledMessageIds.has(m.messageId) && readMap.get(m.messageId) === false,
+        );
         if (unreadInChat.length === 0) continue;
 
         unreadFound += unreadInChat.length;
@@ -991,6 +1663,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           urgency: "high" | "normal" | "low";
           summary: string;
           suggestedReply: string;
+          suggestedReaction?: string;
           reason: string;
         };
         let autoInvTag = "";
@@ -1033,6 +1706,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
               customSystemPrompt: cfg.systemPrompt,
               mentionHint,
               memoryContext: memCtx.promptBlock,
+              enableEmojiReactions: cfg.enableEmojiReactions,
             });
           }
         } else {
@@ -1046,6 +1720,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             customSystemPrompt: cfg.systemPrompt,
             mentionHint,
             memoryContext: memCtx?.promptBlock,
+            enableEmojiReactions: cfg.enableEmojiReactions,
           });
         }
 
@@ -1086,9 +1761,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
               : `${mentionPrefix}${aiRes.reason}${projectSuffix}`
             : `AI 判定低噪跳过：${aiRes.reason}`,
           suggestedReply: aiRes.suggestedReply,
+          suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
           editedReply: "",
           cardMessageId: "",
           replyMessageId: "",
+          reactionSent: "",
           status: shouldNotify ? "pending" : "dismissed",
           digestState: deferToDigest ? "queued" : "none",
           errorMessage: "",
@@ -1131,11 +1808,15 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     this.lastScanAt = new Date().toISOString();
-    this.lastScanSummary = `已扫描 ${eligibleChats.length} 个会话，发现 ${unreadFound} 条未读，新增 ${draftsCreated} 份草稿`;
+    const recallSuffix = reactionRecalled > 0 ? `，表情捞回 ${reactionRecalled} 条` : "";
+    const cmdSuffix = aiCommandsTriggered > 0 ? `，触发 ${aiCommandsTriggered} 条 /ai 指令` : "";
+    this.lastScanSummary = `已扫描 ${eligibleChats.length} 个会话，发现 ${unreadFound} 条未读，新增 ${draftsCreated} 份草稿${recallSuffix}${cmdSuffix}`;
     this.stats = {
       scannedChats: eligibleChats.length,
       unreadFound,
       lastCreatedDrafts: draftsCreated,
+      reactionRecalled,
+      aiCommandsTriggered,
       wsState: this.getWsState().wsState,
     };
 
@@ -1145,6 +1826,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
       unreadFound,
       draftsCreated,
       skippedByAi,
+      reactionRecalled,
+      aiCommandsTriggered,
       drafts: createdDrafts,
       message: this.lastScanSummary,
     };
@@ -1191,6 +1874,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       urgency: "high" | "normal" | "low";
       summary: string;
       suggestedReply: string;
+      suggestedReaction?: string;
       reason: string;
     };
     let autoInvUsed = false;
@@ -1231,6 +1915,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           urgentKeywords: this.configManager.config.filters.urgentKeywords,
           customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
           memoryContext: memCtx.promptBlock,
+          enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
         });
       }
     } else {
@@ -1242,6 +1927,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         urgentKeywords: this.configManager.config.filters.urgentKeywords,
         customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
         memoryContext: memCtx?.promptBlock,
+        enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
       });
     }
 
@@ -1267,9 +1953,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
         ? `${aiRes.reason}（低优已收入定时汇总队列）${simProjectSuffix}`
         : `${aiRes.reason}${simProjectSuffix}`,
       suggestedReply: aiRes.suggestedReply,
+      suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
       editedReply: "",
       cardMessageId: "",
       replyMessageId: "",
+      reactionSent: "",
       status: "pending",
       digestState: deferToDigest ? "queued" : "none",
       errorMessage: "",

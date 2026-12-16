@@ -34,6 +34,30 @@ export const MemorySourceTypeSchema = z.enum([
   "copilot_incoming",
   "manual",
 ]);
+export const AiCommandEngineSchema = z.enum(["codex_cli", "agy_cli", "openai_tools"]);
+export const AiCommandCommitModeSchema = z.enum([
+  "confirm_before_commit",
+  "auto_local_commit",
+  "auto_commit_and_push",
+]);
+export const AiCommandStatusSchema = z.enum([
+  "queued",
+  "running",
+  "awaiting_confirm",
+  "committing",
+  "committed",
+  "completed",
+  "reverted",
+  "failed",
+  "cancelled",
+]);
+export const AiCommandVcsTypeSchema = z.enum(["git", "svn", "none"]);
+export const AiCommandSourceChannelSchema = z.enum([
+  "polling",
+  "ws_event",
+  "console",
+  "draft_card",
+]);
 
 /**
  * Core user-identity scopes required for reading all P2P & group unread messages.
@@ -49,7 +73,107 @@ export const COPILOT_REQUIRED_USER_SCOPES = [
   "im:message.group_msg:get_as_user",
 ] as const;
 
-export const COPILOT_OPTIONAL_SEND_SCOPES = ["im:message.send_as_user"] as const;
+export const COPILOT_OPTIONAL_SEND_SCOPES = [
+  "im:message.send_as_user",
+  "im:message.reactions:write_only",
+] as const;
+
+export interface FeishuReactionPreset {
+  emojiType: string;
+  emoji: string;
+  label: string;
+  usage: string;
+}
+
+/**
+ * Curated official Feishu IM reaction emoji_type codes (exact case-sensitive enum names).
+ */
+export const FEISHU_REACTION_PRESETS: readonly FeishuReactionPreset[] = [
+  { emojiType: "Get", emoji: "☑️", label: "收到", usage: "已阅/收到通知/同步确认" },
+  { emojiType: "THUMBSUP", emoji: "👍", label: "赞", usage: "赞同/点赞/做得好/收到" },
+  { emojiType: "OK", emoji: "👌", label: "OK", usage: "好的/没问题/同意" },
+  { emojiType: "OnIt", emoji: "👀", label: "在看", usage: "正在看/马上跟进处理" },
+  { emojiType: "DONE", emoji: "✅", label: "搞定", usage: "已完成/已处理完毕" },
+  { emojiType: "THANKS", emoji: "🙏", label: "感谢", usage: "谢谢/辛苦了/麻烦了" },
+  { emojiType: "LGTM", emoji: "🚀", label: "LGTM", usage: "代码/方案/评审通过" },
+  { emojiType: "JIAYI", emoji: "➕", label: "+1", usage: "附议/同意大家意见" },
+  { emojiType: "APPLAUSE", emoji: "👏", label: "鼓掌", usage: "恭喜/好消息/干得漂亮" },
+  { emojiType: "HEART", emoji: "❤️", label: "比心", usage: "暖心/感谢关心/鼓励" },
+  { emojiType: "OneSecond", emoji: "⏳", label: "稍等", usage: "稍等片刻/马上来看" },
+  { emojiType: "SALUTE", emoji: "🫡", label: "敬礼", usage: "收到安排/马上执行" },
+  { emojiType: "PARTY", emoji: "🎉", label: "庆祝", usage: "上线成功/喜讯庆祝" },
+  { emojiType: "SMILE", emoji: "😊", label: "微笑", usage: "友好寒暄/打招呼" },
+  { emojiType: "Typing", emoji: "⌨️", label: "敲键盘", usage: "正在处理/触发副驾捞回已读消息" },
+  { emojiType: "Pin", emoji: "📌", label: "标记", usage: "标记待处理/重点关注" },
+] as const;
+
+const REACTION_ALIAS_MAP: Record<string, string> = {
+  get: "Get",
+  收到: "Get",
+  thumbsup: "THUMBSUP",
+  thumbs_up: "THUMBSUP",
+  "👍": "THUMBSUP",
+  赞: "THUMBSUP",
+  点赞: "THUMBSUP",
+  ok: "OK",
+  "👌": "OK",
+  好的: "OK",
+  onit: "OnIt",
+  on_it: "OnIt",
+  "👀": "OnIt",
+  在看: "OnIt",
+  done: "DONE",
+  checkmark: "DONE",
+  "✅": "DONE",
+  搞定: "DONE",
+  完成: "DONE",
+  thanks: "THANKS",
+  thanksface: "THANKS",
+  "🙏": "THANKS",
+  感谢: "THANKS",
+  谢谢: "THANKS",
+  lgtm: "LGTM",
+  jiayi: "JIAYI",
+  "+1": "JIAYI",
+  applause: "APPLAUSE",
+  clap: "APPLAUSE",
+  "👏": "APPLAUSE",
+  heart: "HEART",
+  "❤️": "HEART",
+  onesecond: "OneSecond",
+  "⏳": "OneSecond",
+  salute: "SALUTE",
+  saluteface: "SALUTE",
+  "🫡": "SALUTE",
+  party: "PARTY",
+  "🎉": "PARTY",
+  smile: "SMILE",
+  "😊": "SMILE",
+  typing: "Typing",
+  "⌨️": "Typing",
+  敲键盘: "Typing",
+  打字: "Typing",
+  pin: "Pin",
+  "📌": "Pin",
+  标记: "Pin",
+};
+
+export function normalizeFeishuEmojiType(raw: unknown): string {
+  const s = String(raw ?? "").trim();
+  if (!s) return "";
+  const exact = FEISHU_REACTION_PRESETS.find((p) => p.emojiType === s);
+  if (exact) return exact.emojiType;
+  const ci = FEISHU_REACTION_PRESETS.find((p) => p.emojiType.toLowerCase() === s.toLowerCase());
+  if (ci) return ci.emojiType;
+  const alias = REACTION_ALIAS_MAP[s.toLowerCase()] ?? REACTION_ALIAS_MAP[s];
+  return alias ?? "";
+}
+
+export function getFeishuReactionPreset(emojiType: string): FeishuReactionPreset | null {
+  const norm = normalizeFeishuEmojiType(emojiType);
+  if (!norm) return null;
+  return FEISHU_REACTION_PRESETS.find((p) => p.emojiType === norm) ?? null;
+}
 
 export const DEFAULT_AI_SYSTEM_PROMPT =
   "你是用户的个人消息过滤副驾。用户希望在工作时不错过重要的微信消息，同时避免被无意义的闲聊、广告或群水消息打扰。\n" +
@@ -58,8 +182,9 @@ export const DEFAULT_AI_SYSTEM_PROMPT =
 
 export const DEFAULT_COPILOT_SYSTEM_PROMPT =
   "你是用户的飞书消息 AI 副驾。用户希望在不打断专注工作的前提下，快速掌握未读飞书单聊/群聊消息的重点，并获得可以直接以本人身份发出的自然、得体、简短的中文回复草稿。\n" +
+  "如果对方消息属于简单同步、结果通知、致谢、已办告知、寒暄或只需简短表态（如“收到/好的/赞/在看/感谢/恭喜”），无需长篇文字回复，请在 suggested_reaction 中推荐一个最贴切的飞书官方表情代码（仅限：Get、THUMBSUP、OK、OnIt、DONE、THANKS、LGTM、JIAYI、APPLAUSE、HEART、OneSecond、SALUTE、PARTY、SMILE）；如果需要具体文字答复则将 suggested_reaction 设为空字符串 \"\"。\n" +
   "请结合会话类型（单聊/群聊）、发送人、最近上下文和最新消息判断重要度，并严格返回 JSON 对象（不要包含 Markdown 代码块）：\n" +
-  '{"should_notify": true/false, "urgency": "high"|"normal"|"low", "summary": "不超过50字的中文要点摘要", "suggested_reply": "可直接以本人身份发出的自然简短中文回复草稿（若不需要回复可为空字符串）", "reason": "一句话说明判断依据"}';
+  '{"should_notify": true/false, "urgency": "high"|"normal"|"low", "summary": "不超过50字的中文要点摘要", "suggested_reply": "可直接以本人身份发出的自然简短中文回复草稿（若用表情即可也可保留一句简短备选文字）", "suggested_reaction": "官方表情代码或空字符串", "reason": "一句话说明判断依据"}';
 
 export const ServerConfigSchema = z.object({
   host: z.string().default("127.0.0.1"),
@@ -122,6 +247,9 @@ export const FeishuCopilotConfigSchema = z.object({
   maxNewDraftsPerScan: z.number().int().min(1).max(20).default(5),
   wsCallbacksEnabled: z.boolean().default(true),
   draftConfirmationRequired: z.boolean().default(true),
+  enableEmojiReactions: z.boolean().default(true),
+  reactionRecallEnabled: z.boolean().default(true),
+  reactionRecallEmoji: z.string().default("Typing"),
   lowUrgencyDigestEnabled: z.boolean().default(true),
   digestIntervalMinutes: z.number().int().min(5).max(720).default(60),
   draftRetentionHours: z.number().int().min(0).max(720).default(24),
@@ -151,6 +279,19 @@ export const MemoryConfigSchema = z.object({
   dailyRecapTime: z.string().default("18:30"),
 });
 
+export const AiCommandConfigSchema = z.object({
+  enabled: z.boolean().default(true),
+  prefix: z.string().default("/ai"),
+  engine: AiCommandEngineSchema.default("codex_cli"),
+  commitMode: AiCommandCommitModeSchema.default("confirm_before_commit"),
+  allowDirectCommitKeyword: z.boolean().default(false),
+  timeoutSeconds: z.number().int().min(30).max(1800).default(300),
+  lookbackMinutes: z.number().int().min(1).max(120).default(15),
+  codexModel: z.string().default(""),
+  agyModel: z.string().default(""),
+  extraSystemPrompt: z.string().default(""),
+});
+
 export const AppConfigSchema = z.object({
   server: ServerConfigSchema.default({}),
   feishu: FeishuConfigSchema.default({}),
@@ -159,6 +300,7 @@ export const AppConfigSchema = z.object({
   macWechat: MacWeChatConfigSchema.default({}),
   feishuCopilot: FeishuCopilotConfigSchema.default({}),
   memory: MemoryConfigSchema.default({}),
+  aiCommand: AiCommandConfigSchema.default({}),
 });
 
 export type ReceiveIdType = z.infer<typeof ReceiveIdTypeSchema>;
@@ -179,6 +321,11 @@ export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
 export type MemoryStatus = z.infer<typeof MemoryStatusSchema>;
 export type MemorySourceType = z.infer<typeof MemorySourceTypeSchema>;
 export type PreferredEditor = z.infer<typeof PreferredEditorSchema>;
+export type AiCommandEngine = z.infer<typeof AiCommandEngineSchema>;
+export type AiCommandCommitMode = z.infer<typeof AiCommandCommitModeSchema>;
+export type AiCommandStatus = z.infer<typeof AiCommandStatusSchema>;
+export type AiCommandVcsType = z.infer<typeof AiCommandVcsTypeSchema>;
+export type AiCommandSourceChannel = z.infer<typeof AiCommandSourceChannelSchema>;
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 export type FeishuConfig = z.infer<typeof FeishuConfigSchema>;
@@ -187,6 +334,7 @@ export type FilterConfig = z.infer<typeof FilterConfigSchema>;
 export type MacWeChatConfig = z.infer<typeof MacWeChatConfigSchema>;
 export type FeishuCopilotConfig = z.infer<typeof FeishuCopilotConfigSchema>;
 export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
+export type AiCommandConfig = z.infer<typeof AiCommandConfigSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 export interface SafeAppConfig extends Omit<AppConfig, "feishu" | "ai"> {
@@ -298,6 +446,7 @@ export interface CopilotDraftResult {
   urgency: Urgency;
   summary: string;
   suggestedReply: string;
+  suggestedReaction?: string;
   reason: string;
 }
 
@@ -315,9 +464,11 @@ export interface CopilotDraftRecord {
   aiSummary: string;
   aiReason: string;
   suggestedReply: string;
+  suggestedReaction: string;
   editedReply: string;
   cardMessageId: string;
   replyMessageId: string;
+  reactionSent: string;
   status: CopilotDraftStatus;
   digestState: CopilotDigestState;
   errorMessage: string;
@@ -343,6 +494,8 @@ export interface SafeFeishuUserAuthStatus {
   missingScopes: string[];
   requiredScopes: string[];
   canSendViaOpenApi: boolean;
+  canReactViaOpenApi?: boolean;
+  canReadReactionsViaOpenApi?: boolean;
   expiresAt: string | null;
   refreshExpiresAt: string | null;
   hasRefreshToken: boolean;
@@ -547,4 +700,61 @@ export interface MemoryRecapPayload {
   todaySamplesLearned: number;
   openCommitments: MemoryRecord[];
   recentContacts: ContactProfileRecord[];
+}
+
+export interface AiCommandChangedFile {
+  status: string;
+  relPath: string;
+  wasPreExistingDirty?: boolean;
+}
+
+export interface AiCommandRecord {
+  id: number;
+  feishuMessageId: string;
+  sourceChannel: AiCommandSourceChannel;
+  chatId: string;
+  chatName: string;
+  chatType: CopilotChatType;
+  isBotDm: boolean;
+  parentMessageId: string;
+  linkedDraftId: number;
+  linkedChatId: string;
+  linkedChatName: string;
+  linkedChatType: CopilotChatType;
+  linkedSenderName: string;
+  rawText: string;
+  instruction: string;
+  engine: AiCommandEngine;
+  commitMode: AiCommandCommitMode;
+  directCommitRequested: boolean;
+  projectId: number;
+  projectName: string;
+  projectRootPath: string;
+  vcsType: AiCommandVcsType;
+  vcsBranch: string;
+  status: AiCommandStatus;
+  summary: string;
+  analysis: string;
+  verification: string;
+  commitMessage: string;
+  suggestedChatReply: string;
+  changedFiles: AiCommandChangedFile[];
+  diffPreview: string;
+  commitHash: string;
+  pushed: boolean;
+  replySent: boolean;
+  cardMessageId: string;
+  errorMessage: string;
+  durationMs: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AiCommandCounts {
+  total: number;
+  running: number;
+  awaitingConfirm: number;
+  committed: number;
+  completed: number;
+  failed: number;
 }

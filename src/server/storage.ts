@@ -2,6 +2,14 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AiCommandChangedFile,
+  AiCommandCommitMode,
+  AiCommandCounts,
+  AiCommandEngine,
+  AiCommandRecord,
+  AiCommandSourceChannel,
+  AiCommandStatus,
+  AiCommandVcsType,
   ContactProfileRecord,
   CopilotChatType,
   CopilotDigestState,
@@ -75,9 +83,11 @@ export class Storage {
         ai_summary TEXT DEFAULT '',
         ai_reason TEXT DEFAULT '',
         suggested_reply TEXT DEFAULT '',
+        suggested_reaction TEXT DEFAULT '',
         edited_reply TEXT DEFAULT '',
         card_message_id TEXT DEFAULT '',
         reply_message_id TEXT DEFAULT '',
+        reaction_sent TEXT DEFAULT '',
         status TEXT NOT NULL DEFAULT 'pending',
         digest_state TEXT NOT NULL DEFAULT 'none',
         error_message TEXT DEFAULT '',
@@ -93,6 +103,14 @@ export class Storage {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_copilot_seen_draft ON copilot_seen_messages(draft_id);
+
+      CREATE TABLE IF NOT EXISTS copilot_recalled_reactions (
+        reaction_id TEXT PRIMARY KEY,
+        feishu_message_id TEXT NOT NULL,
+        draft_id INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_copilot_recalled_msg ON copilot_recalled_reactions(feishu_message_id);
 
       CREATE TABLE IF NOT EXISTS memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -174,15 +192,70 @@ export class Storage {
         UNIQUE(project_id, rel_path)
       );
       CREATE INDEX IF NOT EXISTS idx_project_files_proj ON project_files(project_id);
+
+      CREATE TABLE IF NOT EXISTS ai_commands (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        feishu_message_id TEXT NOT NULL UNIQUE,
+        source_channel TEXT NOT NULL DEFAULT 'polling',
+        chat_id TEXT NOT NULL DEFAULT '',
+        chat_name TEXT NOT NULL DEFAULT '',
+        chat_type TEXT NOT NULL DEFAULT 'p2p',
+        is_bot_dm INTEGER NOT NULL DEFAULT 0,
+        parent_message_id TEXT NOT NULL DEFAULT '',
+        linked_draft_id INTEGER NOT NULL DEFAULT 0,
+        linked_chat_id TEXT NOT NULL DEFAULT '',
+        linked_chat_name TEXT NOT NULL DEFAULT '',
+        linked_chat_type TEXT NOT NULL DEFAULT 'p2p',
+        linked_sender_name TEXT NOT NULL DEFAULT '',
+        raw_text TEXT NOT NULL,
+        instruction TEXT NOT NULL,
+        engine TEXT NOT NULL DEFAULT 'codex_cli',
+        commit_mode TEXT NOT NULL DEFAULT 'confirm_before_commit',
+        direct_commit_requested INTEGER NOT NULL DEFAULT 0,
+        project_id INTEGER NOT NULL DEFAULT 0,
+        project_name TEXT NOT NULL DEFAULT '',
+        project_root_path TEXT NOT NULL DEFAULT '',
+        vcs_type TEXT NOT NULL DEFAULT 'none',
+        vcs_branch TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'queued',
+        summary TEXT NOT NULL DEFAULT '',
+        analysis TEXT NOT NULL DEFAULT '',
+        verification TEXT NOT NULL DEFAULT '',
+        commit_message TEXT NOT NULL DEFAULT '',
+        suggested_chat_reply TEXT NOT NULL DEFAULT '',
+        changed_files TEXT NOT NULL DEFAULT '[]',
+        diff_preview TEXT NOT NULL DEFAULT '',
+        commit_hash TEXT NOT NULL DEFAULT '',
+        pushed INTEGER NOT NULL DEFAULT 0,
+        reply_sent INTEGER NOT NULL DEFAULT 0,
+        card_message_id TEXT NOT NULL DEFAULT '',
+        error_message TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_ai_commands_status ON ai_commands(status, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_ai_commands_card_msg ON ai_commands(card_message_id);
+      CREATE INDEX IF NOT EXISTS idx_ai_commands_created ON ai_commands(id DESC);
     `);
 
-    // Idempotent schema migration for existing DBs created before digest_state existed
+    // Idempotent schema migrations for existing DBs
     const cols = this.db.prepare("PRAGMA table_info(copilot_drafts)").all() as Array<{
       name?: string;
     }>;
     if (!cols.some((c) => c.name === "digest_state")) {
       this.db.exec(
         "ALTER TABLE copilot_drafts ADD COLUMN digest_state TEXT NOT NULL DEFAULT 'none';",
+      );
+    }
+    if (!cols.some((c) => c.name === "suggested_reaction")) {
+      this.db.exec(
+        "ALTER TABLE copilot_drafts ADD COLUMN suggested_reaction TEXT NOT NULL DEFAULT '';",
+      );
+    }
+    if (!cols.some((c) => c.name === "reaction_sent")) {
+      this.db.exec(
+        "ALTER TABLE copilot_drafts ADD COLUMN reaction_sent TEXT NOT NULL DEFAULT '';",
       );
     }
   }
@@ -383,9 +456,11 @@ export class Storage {
       aiSummary: String(r.ai_summary ?? ""),
       aiReason: String(r.ai_reason ?? ""),
       suggestedReply: String(r.suggested_reply ?? ""),
+      suggestedReaction: String(r.suggested_reaction ?? ""),
       editedReply: String(r.edited_reply ?? ""),
       cardMessageId: String(r.card_message_id ?? ""),
       replyMessageId: String(r.reply_message_id ?? ""),
+      reactionSent: String(r.reaction_sent ?? ""),
       status: String(r.status ?? "pending") as CopilotDraftStatus,
       digestState: (String(r.digest_state ?? "none") as CopilotDigestState),
       errorMessage: String(r.error_message ?? ""),
@@ -420,18 +495,27 @@ export class Storage {
   }
 
   insertCopilotDraft(
-    draft: Omit<CopilotDraftRecord, "id" | "digestState"> & { digestState?: CopilotDigestState },
+    draft: Omit<
+      CopilotDraftRecord,
+      "id" | "digestState" | "suggestedReaction" | "reactionSent"
+    > & {
+      digestState?: CopilotDigestState;
+      suggestedReaction?: string;
+      reactionSent?: string;
+    },
   ): CopilotDraftRecord {
     const digestState: CopilotDigestState = draft.digestState ?? "none";
+    const suggestedReaction = draft.suggestedReaction ?? "";
+    const reactionSent = draft.reactionSent ?? "";
     const res = this.db
       .prepare(
         `
         INSERT INTO copilot_drafts (
           feishu_message_id, chat_id, chat_name, chat_type, sender_id, sender_name,
           original_text, message_created_at, urgency, ai_summary, ai_reason,
-          suggested_reply, edited_reply, card_message_id, reply_message_id,
+          suggested_reply, suggested_reaction, edited_reply, card_message_id, reply_message_id, reaction_sent,
           status, digest_state, error_message, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
@@ -447,9 +531,11 @@ export class Storage {
         draft.aiSummary,
         draft.aiReason,
         draft.suggestedReply,
+        suggestedReaction,
         draft.editedReply,
         draft.cardMessageId,
         draft.replyMessageId,
+        reactionSent,
         draft.status,
         digestState,
         draft.errorMessage,
@@ -459,6 +545,8 @@ export class Storage {
     return {
       ...draft,
       digestState,
+      suggestedReaction,
+      reactionSent,
       id: Number(res.lastInsertRowid ?? 0),
     };
   }
@@ -478,6 +566,34 @@ export class Storage {
     return row ? this.mapCopilotDraftRow(row) : null;
   }
 
+  getCopilotDraftByMessageId(feishuMessageId: string): CopilotDraftRecord | null {
+    if (!feishuMessageId) return null;
+    const row = this.db
+      .prepare("SELECT * FROM copilot_drafts WHERE feishu_message_id = ? LIMIT 1")
+      .get(feishuMessageId) as Record<string, unknown> | undefined;
+    return row ? this.mapCopilotDraftRow(row) : null;
+  }
+
+  hasRecalledReaction(reactionId: string): boolean {
+    if (!reactionId) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM copilot_recalled_reactions WHERE reaction_id = ? LIMIT 1")
+      .get(reactionId);
+    return Boolean(row);
+  }
+
+  markReactionRecalled(reactionId: string, feishuMessageId: string, draftId: number): void {
+    if (!reactionId) return;
+    this.db
+      .prepare(
+        `
+        INSERT OR IGNORE INTO copilot_recalled_reactions (reaction_id, feishu_message_id, draft_id, created_at)
+        VALUES (?, ?, ?, ?)
+        `,
+      )
+      .run(reactionId, feishuMessageId, draftId, new Date().toISOString());
+  }
+
   updateCopilotDraft(
     id: number,
     patch: Partial<
@@ -487,9 +603,11 @@ export class Storage {
         | "aiSummary"
         | "aiReason"
         | "suggestedReply"
+        | "suggestedReaction"
         | "editedReply"
         | "cardMessageId"
         | "replyMessageId"
+        | "reactionSent"
         | "status"
         | "digestState"
         | "errorMessage"
@@ -514,9 +632,11 @@ export class Storage {
           ai_summary = ?,
           ai_reason = ?,
           suggested_reply = ?,
+          suggested_reaction = ?,
           edited_reply = ?,
           card_message_id = ?,
           reply_message_id = ?,
+          reaction_sent = ?,
           status = ?,
           digest_state = ?,
           error_message = ?,
@@ -529,9 +649,11 @@ export class Storage {
         next.aiSummary,
         next.aiReason,
         next.suggestedReply,
+        next.suggestedReaction,
         next.editedReply,
         next.cardMessageId,
         next.replyMessageId,
+        next.reactionSent,
         next.status,
         next.digestState,
         next.errorMessage,
@@ -557,7 +679,7 @@ export class Storage {
   }
 
   listCopilotDrafts(
-    opts: { limit?: number; status?: string; search?: string } = {},
+    opts: { limit?: number; status?: string; search?: string; chatId?: string } = {},
   ): CopilotDraftRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -565,6 +687,10 @@ export class Storage {
     if (opts.status && opts.status !== "all") {
       clauses.push("status = ?");
       params.push(opts.status);
+    }
+    if (opts.chatId && opts.chatId.trim()) {
+      clauses.push("chat_id = ?");
+      params.push(opts.chatId.trim());
     }
     if (opts.search && opts.search.trim()) {
       clauses.push(
@@ -611,6 +737,7 @@ export class Storage {
 
   clearCopilotDrafts(): number {
     this.db.prepare("DELETE FROM copilot_seen_messages").run();
+    this.db.prepare("DELETE FROM copilot_recalled_reactions").run();
     const res = this.db.prepare("DELETE FROM copilot_drafts").run();
     return Number(res.changes ?? 0);
   }
@@ -1641,5 +1768,317 @@ export class Storage {
       draftsToday: Number(draftsToday),
       pendingTotal: Number(pendingTotal),
     };
+  }
+
+  // ---- /ai Chat Commands ----
+
+  private mapAiCommandRow(r: Record<string, unknown>): AiCommandRecord {
+    let changedFiles: AiCommandChangedFile[] = [];
+    try {
+      const parsed = JSON.parse(String(r.changed_files ?? "[]"));
+      if (Array.isArray(parsed)) {
+        changedFiles = parsed
+          .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === "object"))
+          .map((item) => ({
+            status: String(item.status ?? "M"),
+            relPath: String(item.relPath ?? ""),
+            ...(item.wasPreExistingDirty ? { wasPreExistingDirty: true } : {}),
+          }))
+          .filter((item) => Boolean(item.relPath));
+      }
+    } catch {
+      changedFiles = [];
+    }
+
+    return {
+      id: Number(r.id),
+      feishuMessageId: String(r.feishu_message_id ?? ""),
+      sourceChannel: String(r.source_channel ?? "polling") as AiCommandSourceChannel,
+      chatId: String(r.chat_id ?? ""),
+      chatName: String(r.chat_name ?? ""),
+      chatType: String(r.chat_type ?? "p2p") === "group" ? "group" : "p2p",
+      isBotDm: Boolean(Number(r.is_bot_dm ?? 0)),
+      parentMessageId: String(r.parent_message_id ?? ""),
+      linkedDraftId: Number(r.linked_draft_id ?? 0),
+      linkedChatId: String(r.linked_chat_id ?? ""),
+      linkedChatName: String(r.linked_chat_name ?? ""),
+      linkedChatType: String(r.linked_chat_type ?? "p2p") === "group" ? "group" : "p2p",
+      linkedSenderName: String(r.linked_sender_name ?? ""),
+      rawText: String(r.raw_text ?? ""),
+      instruction: String(r.instruction ?? ""),
+      engine: String(r.engine ?? "codex_cli") as AiCommandEngine,
+      commitMode: String(r.commit_mode ?? "confirm_before_commit") as AiCommandCommitMode,
+      directCommitRequested: Boolean(Number(r.direct_commit_requested ?? 0)),
+      projectId: Number(r.project_id ?? 0),
+      projectName: String(r.project_name ?? ""),
+      projectRootPath: String(r.project_root_path ?? ""),
+      vcsType: String(r.vcs_type ?? "none") as AiCommandVcsType,
+      vcsBranch: String(r.vcs_branch ?? ""),
+      status: String(r.status ?? "queued") as AiCommandStatus,
+      summary: String(r.summary ?? ""),
+      analysis: String(r.analysis ?? ""),
+      verification: String(r.verification ?? ""),
+      commitMessage: String(r.commit_message ?? ""),
+      suggestedChatReply: String(r.suggested_chat_reply ?? ""),
+      changedFiles,
+      diffPreview: String(r.diff_preview ?? ""),
+      commitHash: String(r.commit_hash ?? ""),
+      pushed: Boolean(Number(r.pushed ?? 0)),
+      replySent: Boolean(Number(r.reply_sent ?? 0)),
+      cardMessageId: String(r.card_message_id ?? ""),
+      errorMessage: String(r.error_message ?? ""),
+      durationMs: Number(r.duration_ms ?? 0),
+      createdAt: String(r.created_at ?? ""),
+      updatedAt: String(r.updated_at ?? ""),
+    };
+  }
+
+  hasAiCommandByMessageId(feishuMessageId: string): boolean {
+    if (!feishuMessageId) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM ai_commands WHERE feishu_message_id = ? LIMIT 1")
+      .get(feishuMessageId);
+    return Boolean(row);
+  }
+
+  insertAiCommand(
+    input: Omit<AiCommandRecord, "id" | "createdAt" | "updatedAt"> & {
+      createdAt?: string;
+      updatedAt?: string;
+    },
+  ): AiCommandRecord {
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt || now;
+    const updatedAt = input.updatedAt || now;
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO ai_commands (
+          feishu_message_id, source_channel, chat_id, chat_name, chat_type, is_bot_dm,
+          parent_message_id, linked_draft_id, linked_chat_id, linked_chat_name, linked_chat_type, linked_sender_name,
+          raw_text, instruction, engine, commit_mode, direct_commit_requested,
+          project_id, project_name, project_root_path, vcs_type, vcs_branch,
+          status, summary, analysis, verification, commit_message, suggested_chat_reply,
+          changed_files, diff_preview, commit_hash, pushed, reply_sent, card_message_id,
+          error_message, duration_ms, created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
+          ?, ?, ?, ?
+        )
+        `,
+      )
+      .run(
+        input.feishuMessageId,
+        input.sourceChannel,
+        input.chatId,
+        input.chatName,
+        input.chatType,
+        input.isBotDm ? 1 : 0,
+        input.parentMessageId,
+        input.linkedDraftId,
+        input.linkedChatId,
+        input.linkedChatName,
+        input.linkedChatType,
+        input.linkedSenderName,
+        input.rawText,
+        input.instruction,
+        input.engine,
+        input.commitMode,
+        input.directCommitRequested ? 1 : 0,
+        input.projectId,
+        input.projectName,
+        input.projectRootPath,
+        input.vcsType,
+        input.vcsBranch,
+        input.status,
+        input.summary,
+        input.analysis,
+        input.verification,
+        input.commitMessage,
+        input.suggestedChatReply,
+        JSON.stringify(input.changedFiles ?? []),
+        input.diffPreview,
+        input.commitHash,
+        input.pushed ? 1 : 0,
+        input.replySent ? 1 : 0,
+        input.cardMessageId,
+        input.errorMessage,
+        input.durationMs,
+        createdAt,
+        updatedAt,
+      );
+    return {
+      ...input,
+      id: Number(res.lastInsertRowid ?? 0),
+      createdAt,
+      updatedAt,
+    };
+  }
+
+  getAiCommand(id: number): AiCommandRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM ai_commands WHERE id = ? LIMIT 1")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapAiCommandRow(row) : null;
+  }
+
+  getAiCommandByCardMessageId(cardMessageId: string): AiCommandRecord | null {
+    if (!cardMessageId) return null;
+    const row = this.db
+      .prepare("SELECT * FROM ai_commands WHERE card_message_id = ? LIMIT 1")
+      .get(cardMessageId) as Record<string, unknown> | undefined;
+    return row ? this.mapAiCommandRow(row) : null;
+  }
+
+  updateAiCommand(
+    id: number,
+    patch: Partial<
+      Pick<
+        AiCommandRecord,
+        | "engine"
+        | "commitMode"
+        | "projectId"
+        | "projectName"
+        | "projectRootPath"
+        | "vcsType"
+        | "vcsBranch"
+        | "status"
+        | "summary"
+        | "analysis"
+        | "verification"
+        | "commitMessage"
+        | "suggestedChatReply"
+        | "changedFiles"
+        | "diffPreview"
+        | "commitHash"
+        | "pushed"
+        | "replySent"
+        | "cardMessageId"
+        | "errorMessage"
+        | "durationMs"
+      >
+    >,
+  ): AiCommandRecord | null {
+    const cur = this.getAiCommand(id);
+    if (!cur) return null;
+    const updatedAt = new Date().toISOString();
+    const next: AiCommandRecord = {
+      ...cur,
+      ...patch,
+      updatedAt,
+    };
+    this.db
+      .prepare(
+        `
+        UPDATE ai_commands SET
+          engine = ?,
+          commit_mode = ?,
+          project_id = ?,
+          project_name = ?,
+          project_root_path = ?,
+          vcs_type = ?,
+          vcs_branch = ?,
+          status = ?,
+          summary = ?,
+          analysis = ?,
+          verification = ?,
+          commit_message = ?,
+          suggested_chat_reply = ?,
+          changed_files = ?,
+          diff_preview = ?,
+          commit_hash = ?,
+          pushed = ?,
+          reply_sent = ?,
+          card_message_id = ?,
+          error_message = ?,
+          duration_ms = ?,
+          updated_at = ?
+        WHERE id = ?
+        `,
+      )
+      .run(
+        next.engine,
+        next.commitMode,
+        next.projectId,
+        next.projectName,
+        next.projectRootPath,
+        next.vcsType,
+        next.vcsBranch,
+        next.status,
+        next.summary,
+        next.analysis,
+        next.verification,
+        next.commitMessage,
+        next.suggestedChatReply,
+        JSON.stringify(next.changedFiles ?? []),
+        next.diffPreview,
+        next.commitHash,
+        next.pushed ? 1 : 0,
+        next.replySent ? 1 : 0,
+        next.cardMessageId,
+        next.errorMessage,
+        next.durationMs,
+        updatedAt,
+        id,
+      );
+    return next;
+  }
+
+  listAiCommands(
+    opts: { limit?: number; status?: string; search?: string } = {},
+  ): AiCommandRecord[] {
+    const clauses: string[] = [];
+    const params: (string | number)[] = [];
+
+    if (opts.status && opts.status !== "all") {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    if (opts.search && opts.search.trim()) {
+      clauses.push(
+        "(instruction LIKE ? OR project_name LIKE ? OR summary LIKE ? OR analysis LIKE ? OR commit_message LIKE ? OR linked_chat_name LIKE ?)",
+      );
+      const like = `%${opts.search.trim()}%`;
+      params.push(like, like, like, like, like, like);
+    }
+
+    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    params.push(limit);
+
+    const rows = this.db
+      .prepare(`SELECT * FROM ai_commands ${where} ORDER BY id DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapAiCommandRow(r));
+  }
+
+  getAiCommandCounts(): AiCommandCounts {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) AS cnt FROM ai_commands GROUP BY status")
+      .all() as Array<{ status: string; cnt: number }>;
+    const map = Object.fromEntries(rows.map((r) => [r.status, Number(r.cnt)]));
+    const running = (map.queued ?? 0) + (map.running ?? 0) + (map.committing ?? 0);
+    const awaitingConfirm = map.awaiting_confirm ?? 0;
+    const committed = map.committed ?? 0;
+    const completed = (map.completed ?? 0) + (map.reverted ?? 0);
+    const failed = (map.failed ?? 0) + (map.cancelled ?? 0);
+    return {
+      total: running + awaitingConfirm + committed + completed + failed,
+      running,
+      awaitingConfirm,
+      committed,
+      completed,
+      failed,
+    };
+  }
+
+  clearAiCommands(): number {
+    const res = this.db.prepare("DELETE FROM ai_commands").run();
+    return Number(res.changes ?? 0);
   }
 }

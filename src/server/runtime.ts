@@ -9,6 +9,7 @@ import { MemoryCore } from "./core/memory.js";
 import { PluginManager } from "./core/plugin.js";
 import { LocalProjectIndex } from "./core/projectIndex.js";
 import { ProjectInvestigator } from "./core/projectInvestigator.js";
+import { AiCommandRunner } from "./core/aiCommandRunner.js";
 import { FeishuCopilotPlugin } from "./plugins/feishuCopilot.js";
 import { MacWeChatWatcherPlugin } from "./plugins/macWechat.js";
 import { Storage } from "./storage.js";
@@ -26,6 +27,7 @@ export class CyberStarRuntime {
   readonly bus: EventBus;
   readonly projects: LocalProjectIndex;
   readonly investigator: ProjectInvestigator;
+  readonly aiCommands: AiCommandRunner;
   readonly memory: MemoryCore;
   readonly plugins: PluginManager;
   readonly copilot: FeishuCopilotPlugin;
@@ -46,6 +48,13 @@ export class CyberStarRuntime {
     this.bus = new EventBus(this.configManager, this.storage, this.feishu, this.ai);
     this.projects = new LocalProjectIndex(this.storage, this.bus);
     this.investigator = new ProjectInvestigator(this.configManager, this.storage, this.projects);
+    this.aiCommands = new AiCommandRunner(
+      this.configManager,
+      this.storage,
+      this.bus,
+      this.feishu,
+      this.projects,
+    );
     this.memory = new MemoryCore(
       this.configManager,
       this.storage,
@@ -66,6 +75,7 @@ export class CyberStarRuntime {
       this.ai,
       this.memory,
       this.investigator,
+      this.aiCommands,
     );
 
     this.plugins.register(
@@ -80,6 +90,7 @@ export class CyberStarRuntime {
 
   async stop(): Promise<void> {
     await this.plugins.stopAll();
+    this.aiCommands.shutdown();
     this.copilot.shutdown();
     this.storage.close();
   }

@@ -676,9 +676,54 @@ function extractMessageTokens(text: string): { codeTokens: string[]; generalToke
   }
 
   // Identifiers / API paths / camelCase / snake_case (3+ chars)
+  const GENERIC_EN_STOP = new Set([
+    "the",
+    "and",
+    "for",
+    "with",
+    "http",
+    "https",
+    "true",
+    "false",
+    "null",
+    "api",
+    "app",
+    "web",
+    "url",
+    "doc",
+    "docs",
+    "log",
+    "key",
+    "err",
+    "msg",
+    "run",
+    "get",
+    "set",
+    "new",
+    "add",
+    "use",
+    "try",
+    "test",
+    "code",
+    "data",
+    "type",
+    "info",
+    "list",
+    "item",
+    "user",
+    "chat",
+    "file",
+    "path",
+    "time",
+    "name",
+    "main",
+    "index",
+    "util",
+    "utils",
+  ]);
   for (const m of text.match(/[A-Za-z][A-Za-z0-9_-]{2,}/g) ?? []) {
     const lower = m.toLowerCase();
-    if (["the", "and", "for", "with", "http", "https", "true", "false", "null"].includes(lower)) {
+    if (GENERIC_EN_STOP.has(lower)) {
       continue;
     }
     codeTokens.add(lower);

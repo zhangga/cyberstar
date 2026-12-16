@@ -8,6 +8,7 @@ import {
   Settings,
   ShieldCheck,
   Sun,
+  Terminal,
 } from "lucide-react";
 import { Badge } from "./Badge";
 import { BrandIcon } from "./BrandIcon";
@@ -15,6 +16,7 @@ import { BrandIcon } from "./BrandIcon";
 export type NavTab =
   | "overview"
   | "copilot"
+  | "ai-commands"
   | "memory"
   | "plugins"
   | "rules"
@@ -24,6 +26,7 @@ export type NavTab =
 const NAV_ITEMS: Array<{ id: NavTab; label: string; icon: typeof Activity }> = [
   { id: "overview", label: "总览与联调", icon: Activity },
   { id: "copilot", label: "飞书 AI 副驾", icon: Bot },
+  { id: "ai-commands", label: "/ai 代码助手", icon: Terminal },
   { id: "memory", label: "数字记忆", icon: Brain },
   { id: "plugins", label: "插件中心", icon: LayoutGrid },
   { id: "rules", label: "过滤与隐私规则", icon: ShieldCheck },

@@ -2,7 +2,11 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { CopilotDraftRecord } from "../src/shared/schemas.js";
+import {
+  normalizeFeishuEmojiType,
+  type CopilotDraftRecord,
+} from "../src/shared/schemas.js";
+import { inferHeuristicReaction } from "../src/server/core/ai.js";
 import { FeishuClient } from "../src/server/core/feishu.js";
 import { parseFeishuMessageContent } from "../src/server/core/feishuUser.js";
 import {
@@ -33,6 +37,9 @@ describe("Feishu Copilot (Phase 2)", () => {
     expect(parseFeishuMessageContent("text", JSON.stringify({ text: "下午三点开会" }))).toBe(
       "下午三点开会",
     );
+    expect(
+      parseFeishuMessageContent("text", JSON.stringify({ text: "<p>编辑后的消息内容</p>" })),
+    ).toBe("编辑后的消息内容");
     expect(
       parseFeishuMessageContent(
         "post",
@@ -69,9 +76,11 @@ describe("Feishu Copilot (Phase 2)", () => {
       aiSummary: "需确认今晚发布单",
       aiReason: "命中紧急关键词",
       suggestedReply: "收到，我马上核对发布单。",
+      suggestedReaction: "",
       editedReply: "",
       cardMessageId: "om_card_1",
       replyMessageId: "",
+      reactionSent: "",
       status: "pending",
       digestState: "none",
       errorMessage: "",
@@ -825,6 +834,340 @@ describe("Feishu Copilot (Phase 2)", () => {
       expect(rt.storage.getCopilotDraft(freshDraft.id)).not.toBeNull();
       // Expired draft's message ID must remain in seen table so scan will not recreate it
       expect(rt.storage.hasCopilotDraftByMessageId("om_expired_1")).toBe(true);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("recommends Feishu emoji reactions for simple messages and sends reactions via card callback and REST API", async () => {
+    expect(normalizeFeishuEmojiType("thumbsup")).toBe("THUMBSUP");
+    expect(normalizeFeishuEmojiType("收到")).toBe("Get");
+    expect(normalizeFeishuEmojiType("onit")).toBe("OnIt");
+    expect(inferHeuristicReaction("导表已经修好并合入主干了")).toBe("THUMBSUP");
+    expect(inferHeuristicReaction("谢谢大佬帮忙排查！")).toBe("THANKS");
+    expect(inferHeuristicReaction("下午茶到了，大家自取")).toBe("Get");
+    expect(inferHeuristicReaction("这里为什么会编译报错？")).toBe("");
+
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    await rt.start();
+    const app = createApp(rt);
+
+    try {
+      await app.request("/api/config", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          feishu: {
+            appId: "cli_test_app",
+            appSecret: "sec_test_123456",
+            receiveId: "ou_owner_1",
+            receiveIdType: "open_id",
+          },
+        }),
+      });
+
+      // 1) Simulated simple sync message auto-suggests THUMBSUP reaction & renders primary reaction button on Card 2.0
+      const sim = await rt.copilot.simulateIncomingMessage({
+        chatType: "group",
+        chatName: "示例研发二群",
+        senderName: "示例同事甲",
+        messageText: "导表好了，刚测过没问题了",
+        sendCard: false,
+      });
+      expect(sim.suggestedReaction).toBe("THUMBSUP");
+
+      const pendingCard = FeishuClient.buildCopilotDraftCard(sim, "feishu") as {
+        body: { elements: Array<{ tag: string; text?: { content?: string } }> };
+      };
+      expect(
+        pendingCard.body.elements.some(
+          (el) => el.tag === "button" && Boolean(el.text?.content?.includes("推荐直接表情回复")),
+        ),
+      ).toBe(true);
+
+      // Click react via WSClient Card 2.0 callback
+      const reactResp = (await rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner_1" },
+        action: {
+          value: { action: "react", emojiType: "THUMBSUP", draftId: String(sim.id) },
+        },
+      })) as {
+        toast?: { type: string; content: string };
+        card?: { data: { header: { template: string; title: { content: string } } } };
+      };
+      expect(reactResp.toast?.type).toBe("success");
+      expect(reactResp.card?.data.header.template).toBe("green");
+      expect(reactResp.card?.data.header.title.content).toContain("已表情回复");
+      expect(rt.storage.getCopilotDraft(sim.id)?.reactionSent).toBe("THUMBSUP");
+      expect(rt.storage.getCopilotDraft(sim.id)?.status).toBe("sent");
+
+      // 2) Real Feishu message triggers FeishuUserClient.addMessageReactionAsUser via REST API
+      const nowIso = new Date().toISOString();
+      const realDraft = rt.storage.insertCopilotDraft({
+        feishuMessageId: "om_real_msg_react_1",
+        chatId: "oc_group_react",
+        chatName: "发布群",
+        chatType: "group",
+        senderId: "ou_colleague",
+        senderName: "同事甲",
+        originalText: "版本已顺利发布上线！",
+        messageCreatedAt: nowIso,
+        urgency: "normal",
+        aiSummary: "版本已上线",
+        aiReason: "同步通知",
+        suggestedReply: "收到，辛苦！",
+        suggestedReaction: "APPLAUSE",
+        editedReply: "",
+        cardMessageId: "",
+        replyMessageId: "",
+        status: "pending",
+        errorMessage: "",
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      });
+
+      const reactionSpy = vi
+        .spyOn(rt.feishuUser, "addMessageReactionAsUser")
+        .mockResolvedValue({ reactionId: "react_999", emojiType: "APPLAUSE" });
+
+      const apiRes = await app.request(`/api/copilot/drafts/${realDraft.id}/react`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ emojiType: "APPLAUSE" }),
+      });
+      expect(apiRes.status).toBe(200);
+      expect(reactionSpy).toHaveBeenCalledWith("om_real_msg_react_1", "APPLAUSE");
+      const updatedReal = rt.storage.getCopilotDraft(realDraft.id)!;
+      expect(updatedReal.status).toBe("sent");
+      expect(updatedReal.reactionSent).toBe("APPLAUSE");
+      expect(updatedReal.replyMessageId).toBe("reaction_APPLAUSE_react_999");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("recalls already-read and previously dismissed messages when the user adds the Typing (敲键盘) reaction", async () => {
+    expect(normalizeFeishuEmojiType("敲键盘")).toBe("Typing");
+    expect(normalizeFeishuEmojiType("typing")).toBe("Typing");
+
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    await rt.start();
+
+    try {
+      const now = Date.now();
+      const nowIso = new Date(now).toISOString();
+
+      vi.spyOn(rt.feishuUser, "getSafeStatus").mockReturnValue({
+        authorized: true,
+        userName: "测试用户甲",
+        openId: "ou_me",
+        email: "me@example.com",
+        scopes: [
+          "offline_access",
+          "im:chat:read",
+          "im:message:readonly",
+          "im:message.reactions:read",
+        ],
+        missingScopes: [],
+        requiredScopes: [],
+        canSendViaOpenApi: false,
+        canReactViaOpenApi: true,
+        canReadReactionsViaOpenApi: true,
+        expiresAt: new Date(now + 3600_000).toISOString(),
+        refreshExpiresAt: null,
+        hasRefreshToken: true,
+        tokenValid: true,
+        updatedAt: nowIso,
+      });
+
+      // Seed a previously AI-skipped/dismissed draft that the user now wants to recall with Typing
+      const dismissedDraft = rt.storage.insertCopilotDraft({
+        feishuMessageId: "om_old_dismissed",
+        chatId: "oc_muted_dev",
+        chatName: "示例研发二群",
+        chatType: "group",
+        senderId: "ou_colleague",
+        senderName: "示例同事甲",
+        originalText: "这个配置表字段有点异常，帮看下",
+        messageCreatedAt: new Date(now - 3 * 3600_000).toISOString(),
+        urgency: "low",
+        aiSummary: "配置表字段异常",
+        aiReason: "AI 判定低噪跳过",
+        suggestedReply: "收到",
+        editedReply: "",
+        cardMessageId: "",
+        replyMessageId: "",
+        status: "dismissed",
+        errorMessage: "",
+        createdAt: new Date(now - 3 * 3600_000).toISOString(),
+        updatedAt: new Date(now - 3 * 3600_000).toISOString(),
+      });
+
+      vi.spyOn(rt.feishuUser, "listUserChats").mockResolvedValue([
+        {
+          chatId: "oc_muted_dev",
+          name: "示例研发二群",
+          chatType: "group",
+          p2pTargetId: "",
+          external: false,
+          isMuted: true,
+        },
+      ]);
+
+      vi.spyOn(rt.feishuUser, "listChatMessages").mockResolvedValue([
+        {
+          // Already read message from 2 hours ago (outside 60m lookback!), user JUST added Typing
+          messageId: "om_read_2h_ago",
+          chatId: "oc_muted_dev",
+          msgType: "text",
+          text: "导表报错了，帮忙查一下 DemoConfig 签名",
+          senderId: "ou_engineer",
+          senderType: "user",
+          senderName: "示例同事甲",
+          createdAtMs: now - 2 * 3600_000,
+          createdAtIso: new Date(now - 2 * 3600_000).toISOString(),
+          deleted: false,
+          threadId: "",
+        },
+        {
+          // Colleague (NOT me) added Typing -> must be ignored!
+          messageId: "om_colleague_reacted",
+          chatId: "oc_muted_dev",
+          msgType: "text",
+          text: "别人点了敲键盘的消息",
+          senderId: "ou_other",
+          senderType: "user",
+          senderName: "同事乙",
+          createdAtMs: now - 10_000,
+          createdAtIso: new Date(now - 10_000).toISOString(),
+          deleted: false,
+          threadId: "",
+        },
+        {
+          // Ancient Typing reaction from yesterday -> must be ignored!
+          messageId: "om_ancient_typing",
+          chatId: "oc_muted_dev",
+          msgType: "text",
+          text: "昨天贴过敲键盘的旧消息",
+          senderId: "ou_other",
+          senderType: "user",
+          senderName: "同事丙",
+          createdAtMs: now - 24 * 3600_000,
+          createdAtIso: new Date(now - 24 * 3600_000).toISOString(),
+          deleted: false,
+          threadId: "",
+        },
+        {
+          // Previously dismissed message that user now tags with Typing -> should revive!
+          messageId: "om_old_dismissed",
+          chatId: "oc_muted_dev",
+          msgType: "text",
+          text: "这个配置表字段有点异常，帮看下",
+          senderId: "ou_colleague",
+          senderType: "user",
+          senderName: "示例同事甲",
+          createdAtMs: now - 3 * 3600_000,
+          createdAtIso: new Date(now - 3 * 3600_000).toISOString(),
+          deleted: false,
+          threadId: "",
+        },
+      ]);
+
+      // All messages are ALREADY READ
+      vi.spyOn(rt.feishuUser, "batchGetReadStatus").mockResolvedValue(
+        new Map([
+          ["om_read_2h_ago", true],
+          ["om_colleague_reacted", true],
+          ["om_ancient_typing", true],
+          ["om_old_dismissed", true],
+        ]),
+      );
+
+      vi.spyOn(rt.feishuUser, "batchQueryMessageReactions").mockResolvedValue(
+        new Map([
+          [
+            "om_read_2h_ago",
+            [
+              {
+                reactionId: "react_my_typing_1",
+                emojiType: "Typing",
+                operatorId: "ou_me",
+                operatorType: "user",
+                actionTimeMs: now - 3_000,
+              },
+            ],
+          ],
+          [
+            "om_colleague_reacted",
+            [
+              {
+                reactionId: "react_other_typing",
+                emojiType: "Typing",
+                operatorId: "ou_stranger",
+                operatorType: "user",
+                actionTimeMs: now - 3_000,
+              },
+            ],
+          ],
+          [
+            "om_ancient_typing",
+            [
+              {
+                reactionId: "react_ancient_typing",
+                emojiType: "Typing",
+                operatorId: "ou_me",
+                operatorType: "user",
+                actionTimeMs: now - 24 * 3600_000,
+              },
+            ],
+          ],
+          [
+            "om_old_dismissed",
+            [
+              {
+                reactionId: "react_my_typing_revive",
+                emojiType: "Typing",
+                operatorId: "ou_me",
+                operatorType: "user",
+                actionTimeMs: now - 2_000,
+              },
+            ],
+          ],
+        ]),
+      );
+
+      const scan1 = await rt.copilot.scanUnreadMessages({ dryRun: true });
+      expect(scan1.ok).toBe(true);
+      expect(scan1.reactionRecalled).toBe(2);
+      expect(scan1.draftsCreated).toBe(2);
+
+      // 1) Read message from 2h ago in muted group was recalled cleanly
+      const recalledNew = scan1.drafts.find((d) => d.feishuMessageId === "om_read_2h_ago");
+      expect(recalledNew).toBeDefined();
+      expect(recalledNew?.status).toBe("pending");
+      expect(recalledNew?.digestState).toBe("none");
+      expect(recalledNew?.aiReason).toContain("[⌨️ 敲键盘·表情捞回]");
+
+      // Card 2.0 renders dedicated indigo recall header
+      const card = FeishuClient.buildCopilotDraftCard(recalledNew!, "feishu") as {
+        header: { template: string; title: { content: string } };
+      };
+      expect(card.header.template).toBe("indigo");
+      expect(card.header.title.content).toContain("⌨️ 表情捞回");
+
+      // 2) Previously dismissed draft was revived back to pending
+      const revived = rt.storage.getCopilotDraft(dismissedDraft.id)!;
+      expect(revived.status).toBe("pending");
+      expect(revived.aiReason).toContain("表情捞回]");
+
+      // 3) Colleague's Typing and ancient Typing were NOT recalled
+      expect(rt.storage.getCopilotDraftByMessageId("om_colleague_reacted")).toBeNull();
+      expect(rt.storage.getCopilotDraftByMessageId("om_ancient_typing")).toBeNull();
+
+      // 4) Second scan must NOT duplicate already recalled reactions
+      const scan2 = await rt.copilot.scanUnreadMessages({ dryRun: true });
+      expect(scan2.reactionRecalled).toBe(0);
+      expect(scan2.draftsCreated).toBe(0);
     } finally {
       await rt.stop();
     }

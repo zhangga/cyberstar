@@ -17,21 +17,24 @@ import {
   Send,
   ShieldPlus,
   Sparkles,
+  Terminal,
   Trash2,
   XCircle,
 } from "lucide-react";
-import type {
-  AppUpgradeSessionView,
-  CopilotChatType,
-  CopilotDraftRecord,
-  CopilotRewriteStyle,
-  CopilotStatusResponse,
-  DaemonServiceStatus,
-  DeviceAuthSessionView,
-  ProjectInvestigationResult,
-  ReplyDeliveryMode,
-  SafeAppConfig,
-  WebBrowserChannel,
+import {
+  FEISHU_REACTION_PRESETS,
+  getFeishuReactionPreset,
+  type AppUpgradeSessionView,
+  type CopilotChatType,
+  type CopilotDraftRecord,
+  type CopilotRewriteStyle,
+  type CopilotStatusResponse,
+  type DaemonServiceStatus,
+  type DeviceAuthSessionView,
+  type ProjectInvestigationResult,
+  type ReplyDeliveryMode,
+  type SafeAppConfig,
+  type WebBrowserChannel,
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Badge, Switch } from "../components/Badge";
@@ -109,6 +112,9 @@ export function CopilotPage({
   const [lookbackMinutes, setLookbackMinutes] = useState(60);
   const [maxNewDraftsPerScan, setMaxNewDraftsPerScan] = useState(5);
   const [wsCallbacksEnabled, setWsCallbacksEnabled] = useState(true);
+  const [enableEmojiReactions, setEnableEmojiReactions] = useState(true);
+  const [reactionRecallEnabled, setReactionRecallEnabled] = useState(true);
+  const [reactionRecallEmoji, setReactionRecallEmoji] = useState("Typing");
   const [lowUrgencyDigestEnabled, setLowUrgencyDigestEnabled] = useState(true);
   const [digestIntervalMinutes, setDigestIntervalMinutes] = useState(60);
   const [draftRetentionHours, setDraftRetentionHours] = useState(24);
@@ -168,6 +174,9 @@ export function CopilotPage({
     setLookbackMinutes(c.lookbackMinutes);
     setMaxNewDraftsPerScan(c.maxNewDraftsPerScan);
     setWsCallbacksEnabled(c.wsCallbacksEnabled);
+    setEnableEmojiReactions(c.enableEmojiReactions ?? true);
+    setReactionRecallEnabled(c.reactionRecallEnabled ?? true);
+    setReactionRecallEmoji(c.reactionRecallEmoji || "Typing");
     setLowUrgencyDigestEnabled(c.lowUrgencyDigestEnabled);
     setDigestIntervalMinutes(c.digestIntervalMinutes);
     setDraftRetentionHours(c.draftRetentionHours ?? 24);
@@ -485,6 +494,26 @@ export function CopilotPage({
     }
   }
 
+  async function handleReactDraft(d: CopilotDraftRecord, emojiType: string) {
+    setBusy(`react-${d.id}-${emojiType}`);
+    try {
+      const preset = getFeishuReactionPreset(emojiType);
+      const res = await api.reactCopilotDraft(d.id, emojiType);
+      const label = preset ? `${preset.emoji} ${preset.label}` : emojiType;
+      onToast(
+        res.draft.feishuMessageId.startsWith("sim_")
+          ? `模拟草稿 #${d.id} 已演练表情回复 ${label}`
+          : `已为草稿 #${d.id} 原消息添加表情回复 ${label}`,
+        "ok",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function dismissDraft(id: number) {
     setBusy(`dismiss-${id}`);
     try {
@@ -515,6 +544,23 @@ export function CopilotPage({
       } else {
         onToast(res.error || "排查失败", "err");
       }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDispatchDraftToAi(d: CopilotDraftRecord) {
+    setBusy(`aicmd-${d.id}`);
+    try {
+      const prefix = config?.aiCommand?.prefix || "/ai";
+      const res = await api.runAiCommand({
+        rawText: `${prefix} #${d.id} 请结合草稿 #${d.id} 的定位结果，直接修复对应代码并运行编译/测试验证`,
+        linkedDraftId: d.id,
+        sendCard: true,
+      });
+      onToast(`已派发 /ai 代码修复任务 #${res.item.id}，可在飞书或「/ai 代码助手」查看进度与 Diff`, "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -591,6 +637,9 @@ export function CopilotPage({
           lookbackMinutes: Number(lookbackMinutes) || 60,
           maxNewDraftsPerScan: Number(maxNewDraftsPerScan) || 5,
           wsCallbacksEnabled,
+          enableEmojiReactions,
+          reactionRecallEnabled,
+          reactionRecallEmoji: reactionRecallEmoji.trim() || "Typing",
           lowUrgencyDigestEnabled,
           digestIntervalMinutes: Number(digestIntervalMinutes) || 60,
           draftRetentionHours: Math.max(0, Math.min(720, Math.round(Number(draftRetentionHours) || 0))),
@@ -1284,6 +1333,38 @@ export function CopilotPage({
               <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
                 <input
                   type="checkbox"
+                  checked={enableEmojiReactions}
+                  onChange={(e) => setEnableEmojiReactions(e.target.checked)}
+                />
+                智能推荐表情回复：简单通知/同步/致谢消息自动推荐一键表情（👍 / 👌 / ☑️ 收到 / 👀 在看）
+              </label>
+              <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200/80 bg-indigo-50/50 px-3 py-2 dark:border-indigo-500/30 dark:bg-indigo-500/10">
+                <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={reactionRecallEnabled}
+                    onChange={(e) => setReactionRecallEnabled(e.target.checked)}
+                  />
+                  <span>
+                    <strong>贴表情捞回已读：</strong>给任意已读消息贴指定表情，自动捞回副驾排查并推卡片
+                  </span>
+                </label>
+                <select
+                  value={reactionRecallEmoji}
+                  onChange={(e) => setReactionRecallEmoji(e.target.value)}
+                  disabled={!reactionRecallEnabled}
+                  className="rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-50 dark:border-indigo-500/40 dark:bg-zinc-900"
+                >
+                  <option value="Typing">⌨️ 敲键盘（Typing，默认）</option>
+                  <option value="OnIt">👀 在看（OnIt）</option>
+                  <option value="Pin">📌 标记（Pin）</option>
+                  <option value="Get">☑️ 收到（Get）</option>
+                  <option value="OneSecond">⏳ 稍等（OneSecond）</option>
+                </select>
+              </div>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
                   checked={lowUrgencyDigestEnabled}
                   onChange={(e) => setLowUrgencyDigestEnabled(e.target.checked)}
                 />
@@ -1497,6 +1578,22 @@ export function CopilotPage({
                           </Badge>
                           {isSim && <Badge tone="dry_run">模拟演练</Badge>}
                           {d.digestState === "queued" && <Badge tone="standby">待低优汇总</Badge>}
+                          {d.reactionSent && (() => {
+                            const rp = getFeishuReactionPreset(d.reactionSent);
+                            return (
+                              <Badge tone="live">
+                                已表情回复 {rp ? `${rp.emoji} ${rp.label}` : d.reactionSent}
+                              </Badge>
+                            );
+                          })()}
+                          {editable && d.suggestedReaction && (() => {
+                            const sp = getFeishuReactionPreset(d.suggestedReaction);
+                            return sp ? (
+                              <Badge tone="standby">
+                                推荐表情：{sp.emoji} {sp.label}
+                              </Badge>
+                            ) : null;
+                          })()}
                         </div>
                         <span className="text-[11px] text-zinc-400">
                           #{d.id} ·{" "}
@@ -1540,6 +1637,46 @@ export function CopilotPage({
                           className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
                         />
                       </div>
+
+                      {editable && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
+                          <span className="text-[11px] text-zinc-500">快捷表情回复：</span>
+                          {(() => {
+                            const rec = d.suggestedReaction
+                              ? getFeishuReactionPreset(d.suggestedReaction)
+                              : null;
+                            const quickList = [
+                              ...(rec ? [rec] : []),
+                              ...FEISHU_REACTION_PRESETS.filter(
+                                (p) =>
+                                  ["THUMBSUP", "Get", "OK", "OnIt", "THANKS", "APPLAUSE"].includes(
+                                    p.emojiType,
+                                  ) && p.emojiType !== rec?.emojiType,
+                              ).slice(0, rec ? 5 : 6),
+                            ];
+                            return quickList.map((p) => {
+                              const isRec = p.emojiType === rec?.emojiType;
+                              return (
+                                <button
+                                  key={p.emojiType}
+                                  type="button"
+                                  disabled={busy !== null}
+                                  onClick={() => void handleReactDraft(d, p.emojiType)}
+                                  title={`${p.label}（${p.emojiType}）：${p.usage}`}
+                                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
+                                    isRec
+                                      ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300"
+                                      : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                                  }`}
+                                >
+                                  <span>{p.emoji}</span>
+                                  <span>{isRec ? `推荐 · ${p.label}` : p.label}</span>
+                                </button>
+                              );
+                            });
+                          })()}
+                        </div>
+                      )}
 
                       <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
                         <div className="flex flex-wrap gap-2">
@@ -1586,6 +1723,15 @@ export function CopilotPage({
                               >
                                 <Code2 className="h-3.5 w-3.5" />
                                 {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleDispatchDraftToAi(d)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300"
+                              >
+                                <Terminal className="h-3.5 w-3.5" />
+                                {busy === `aicmd-${d.id}` ? "派发中..." : "/ai 直接修复"}
                               </button>
                               <button
                                 type="button"

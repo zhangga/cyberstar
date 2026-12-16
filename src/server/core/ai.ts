@@ -13,7 +13,42 @@ import type {
   NotificationEvent,
   Urgency,
 } from "../../shared/schemas.js";
-import { DEFAULT_COPILOT_SYSTEM_PROMPT } from "../../shared/schemas.js";
+import {
+  DEFAULT_COPILOT_SYSTEM_PROMPT,
+  normalizeFeishuEmojiType,
+} from "../../shared/schemas.js";
+
+const REACTION_PROMPT_EXTENSION =
+  "\n\n【表情回复建议】如果对方消息只需要简短表态（如收到、好的、点赞、在看、感谢、恭喜、+1、LGTM），请额外在返回 JSON 中填写 `suggested_reaction`（官方飞书表情代码，仅限：Get、THUMBSUP、OK、OnIt、DONE、THANKS、LGTM、JIAYI、APPLAUSE、HEART、OneSecond、SALUTE、PARTY、SMILE）；如果对方在提具体问题、报错排查或需要文字说明，则 `suggested_reaction` 设为 `\"\"`。";
+
+export function inferHeuristicReaction(messageText: string): string {
+  const clean = messageText.replace(/\s+/g, " ").trim();
+  if (!clean) return "";
+  // Messages asking questions or reporting errors/bugs usually need a text reply rather than pure emoji
+  if (/[?？]|怎么|为什么|为啥|能否|可以吗|报错|异常|失败|崩|帮忙看|确认一下|需要你确认/.test(clean)) {
+    return "";
+  }
+  if (/谢谢|感谢|辛苦了|多谢|麻烦你了|thanks|thx/i.test(clean)) {
+    return "THANKS";
+  }
+  if (/恭喜|太棒|牛|厉害|上线成功|发版成功|好消息|赞|nice|awesome/i.test(clean)) {
+    return "APPLAUSE";
+  }
+  if (
+    /已修复|修好了?|已解决|解决了|已合并|合入|已上线|上线了|已完成|完成了|搞定了|导表好了|好了|ok了|没问题了/i.test(
+      clean,
+    )
+  ) {
+    return "THUMBSUP";
+  }
+  if (/收到|好的|了解|明白|同步一下|通知|提醒|下午茶|自取|已发|发你了|改到/.test(clean)) {
+    return "Get";
+  }
+  if (/^\+1$|附议|同意/i.test(clean)) {
+    return "JIAYI";
+  }
+  return "";
+}
 
 const REWRITE_STYLE_PROMPTS: Record<
   CopilotRewriteStyle,
@@ -576,8 +611,11 @@ export class AITriageClient {
     rewriteStyle?: CopilotRewriteStyle;
     mentionHint?: string;
     memoryContext?: string;
+    enableEmojiReactions?: boolean;
   }): Promise<CopilotDraftResult> {
     const cfg = this.getConfig();
+    const allowReactions = input.enableEmojiReactions !== false;
+    const heuristicReaction = allowReactions ? inferHeuristicReaction(input.messageText) : "";
     const preview = input.messageText.replace(/\s+/g, " ").trim();
     const fallbackUrgency: Urgency = (input.urgentKeywords ?? []).some(
       (kw) => kw.trim() && preview.includes(kw.trim()),
@@ -604,6 +642,7 @@ export class AITriageClient {
         urgency: fallbackUrgency,
         summary: fallbackSummary,
         suggestedReply: fallbackReply,
+        suggestedReaction: heuristicReaction,
         reason: styleMeta
           ? `已按「${styleMeta.label}」风格切换模板草稿（开启 AI 后将由大模型动态改写）`
           : "AI 未启用，已生成默认模板草稿（可编辑后确认发送）",
@@ -630,8 +669,14 @@ export class AITriageClient {
       (combinedInstruction ? `\n用户改写要求: ${combinedInstruction}\n` : "");
 
     try {
+      const baseSystemPrompt = input.customSystemPrompt?.trim() || DEFAULT_COPILOT_SYSTEM_PROMPT;
+      const effectiveSystemPrompt =
+        allowReactions && !baseSystemPrompt.includes("suggested_reaction")
+          ? `${baseSystemPrompt}${REACTION_PROMPT_EXTENSION}`
+          : baseSystemPrompt;
+
       const content = await this.completeText({
-        systemPrompt: input.customSystemPrompt?.trim() || DEFAULT_COPILOT_SYSTEM_PROMPT,
+        systemPrompt: effectiveSystemPrompt,
         userPrompt,
         temperature: 0.3,
       });
@@ -643,12 +688,17 @@ export class AITriageClient {
           ? rawUrgency
           : fallbackUrgency;
 
+      const aiReaction = allowReactions
+        ? normalizeFeishuEmojiType(parsed.suggested_reaction ?? parsed.suggestedReaction)
+        : "";
+
       return {
         shouldNotify:
           typeof parsed.should_notify === "boolean" ? parsed.should_notify : true,
         urgency,
         summary: String(parsed.summary ?? "").trim() || fallbackSummary,
         suggestedReply: String(parsed.suggested_reply ?? "").trim() || fallbackReply,
+        suggestedReaction: aiReaction,
         reason: String(parsed.reason ?? "AI 副驾研判完成").trim(),
       };
     } catch (err) {
@@ -658,6 +708,7 @@ export class AITriageClient {
         urgency: fallbackUrgency,
         summary: fallbackSummary,
         suggestedReply: fallbackReply,
+        suggestedReaction: heuristicReaction,
         reason: `AI 草稿生成异常已降级为默认模板（${label}）`,
       };
     }

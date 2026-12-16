@@ -1,11 +1,13 @@
 import * as lark from "@larksuiteoapi/node-sdk";
-import type {
-  CopilotDraftRecord,
-  FeishuConfig,
-  FeishuDomain,
-  MemoryRecapPayload,
-  NotificationEvent,
-  Urgency,
+import {
+  getFeishuReactionPreset,
+  type AiCommandRecord,
+  type CopilotDraftRecord,
+  type FeishuConfig,
+  type FeishuDomain,
+  type MemoryRecapPayload,
+  type NotificationEvent,
+  type Urgency,
 } from "../../shared/schemas.js";
 
 export class FeishuAPIError extends Error {
@@ -256,9 +258,12 @@ export class FeishuClient {
     let statusTag = { text: "待确认", color: "blue" };
 
     if (draft.status === "sent") {
+      const sentPreset = draft.reactionSent ? getFeishuReactionPreset(draft.reactionSent) : null;
       headerTemplate = "green";
-      headerTitle = `${prefix}✅ 已以本人身份回复 · ${draft.senderName || "消息"}`;
-      statusTag = { text: "已发送", color: "green" };
+      headerTitle = sentPreset
+        ? `${prefix}✅ 已表情回复 ${sentPreset.emoji} · ${draft.senderName || "消息"}`
+        : `${prefix}✅ 已以本人身份回复 · ${draft.senderName || "消息"}`;
+      statusTag = { text: sentPreset ? "已表情回复" : "已发送", color: "green" };
     } else if (draft.status === "sending") {
       headerTemplate = "wathet";
       headerTitle = `${prefix}⏳ 正在通过飞书网页版发送 · ${draft.senderName || "消息"}`;
@@ -271,6 +276,10 @@ export class FeishuClient {
       headerTemplate = "red";
       headerTitle = `${prefix}❌ 回复发送失败 · ${draft.senderName || "消息"}`;
       statusTag = { text: "发送失败", color: "red" };
+    } else if (draft.aiReason.includes("表情捞回]")) {
+      headerTemplate = "indigo";
+      headerTitle = `${prefix}⌨️ 表情捞回 · ${draft.senderName || "已读消息"}`;
+      statusTag = { text: "表情捞回", color: "indigo" };
     } else if (draft.urgency === "high") {
       const isDirectMention = draft.aiReason.includes("[@我");
       const isMentionAll = draft.aiReason.includes("[@所有人");
@@ -308,6 +317,31 @@ export class FeishuClient {
         bodyElements.push({
           tag: "markdown",
           content: `<font color='red'>上次失败原因：${draft.errorMessage}</font>`,
+        });
+      }
+
+      const suggestedReactionPreset = draft.suggestedReaction
+        ? getFeishuReactionPreset(draft.suggestedReaction)
+        : null;
+      if (suggestedReactionPreset) {
+        bodyElements.push({
+          tag: "button",
+          type: "primary",
+          width: "fill",
+          text: {
+            tag: "plain_text",
+            content: `${suggestedReactionPreset.emoji} 推荐直接表情回复：${suggestedReactionPreset.label}（${suggestedReactionPreset.emojiType}）`,
+          },
+          behaviors: [
+            {
+              type: "callback",
+              value: {
+                action: "react",
+                emojiType: suggestedReactionPreset.emojiType,
+                draftId: String(draft.id),
+              },
+            },
+          ],
         });
       }
 
@@ -411,6 +445,46 @@ export class FeishuClient {
         ],
       });
 
+      // Quick one-click emoji reaction row (3 high-frequency Feishu reactions, deduplicated against recommended)
+      const quickPool = ["THUMBSUP", "Get", "OK", "OnIt", "THANKS"];
+      const quickReactions = quickPool
+        .filter((code) => code !== suggestedReactionPreset?.emojiType)
+        .slice(0, 3)
+        .map((code) => getFeishuReactionPreset(code))
+        .filter((p): p is NonNullable<typeof p> => Boolean(p));
+
+      if (quickReactions.length > 0) {
+        bodyElements.push({
+          tag: "column_set",
+          flex_mode: "trisect",
+          horizontal_spacing: "6px",
+          columns: quickReactions.map((p) => ({
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                size: "small",
+                width: "fill",
+                text: { tag: "plain_text", content: `${p.emoji} ${p.label}` },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: {
+                      action: "react",
+                      emojiType: p.emojiType,
+                      draftId: String(draft.id),
+                    },
+                  },
+                ],
+              },
+            ],
+          })),
+        });
+      }
+
       const actionColumns: Array<Record<string, unknown>> = [
         {
           tag: "column",
@@ -492,21 +566,36 @@ export class FeishuClient {
           "<font color='grey'>正在通过本机飞书网页版以本人身份发送，完成后卡片会自动变为绿色……</font>",
       });
     } else if (draft.status === "sent") {
-      const sentText = draft.editedReply || draft.suggestedReply;
-      const isWebReply = draft.replyMessageId.startsWith("web_");
-      const isWebFilled = draft.replyMessageId.startsWith("web_fill_");
-      bodyElements.push({
-        tag: "markdown",
-        content:
-          `**${isWebFilled ? "已填入网页版输入框" : "已发送内容"}：**\n> ${sentText.replace(/\n/g, "\n> ")}\n` +
-          (isSimulated
-            ? "<font color='grey'>（模拟演练：已验证飞书卡片回调闭环，未向外部真实会话发送）</font>"
-            : isWebFilled
-              ? "<font color='grey'>（已通过飞书网页版填入原对话输入框，请切换窗口核对后回车发出）</font>"
-              : isWebReply
-                ? "<font color='grey'>（已通过本机飞书网页版以本人身份发出）</font>"
-                : `<font color='grey'>回复消息 ID：${draft.replyMessageId || "-"}</font>`),
-      });
+      const sentPreset = draft.reactionSent ? getFeishuReactionPreset(draft.reactionSent) : null;
+      if (sentPreset || draft.reactionSent) {
+        const label = sentPreset
+          ? `${sentPreset.emoji} ${sentPreset.label}（\`${sentPreset.emojiType}\`）`
+          : `\`${draft.reactionSent}\``;
+        bodyElements.push({
+          tag: "markdown",
+          content:
+            `**已添加表情回复：** ${label}\n` +
+            (isSimulated
+              ? "<font color='grey'>（模拟演练：已验证飞书表情回复回调闭环，未向外部真实消息添加表情）</font>"
+              : "<font color='grey'>（已通过飞书用户态 OpenAPI 直接在原消息下添加本人表情回复）</font>"),
+        });
+      } else {
+        const sentText = draft.editedReply || draft.suggestedReply;
+        const isWebReply = draft.replyMessageId.startsWith("web_");
+        const isWebFilled = draft.replyMessageId.startsWith("web_fill_");
+        bodyElements.push({
+          tag: "markdown",
+          content:
+            `**${isWebFilled ? "已填入网页版输入框" : "已发送内容"}：**\n> ${sentText.replace(/\n/g, "\n> ")}\n` +
+            (isSimulated
+              ? "<font color='grey'>（模拟演练：已验证飞书卡片回调闭环，未向外部真实会话发送）</font>"
+              : isWebFilled
+                ? "<font color='grey'>（已通过飞书网页版填入原对话输入框，请切换窗口核对后回车发出）</font>"
+                : isWebReply
+                  ? "<font color='grey'>（已通过本机飞书网页版以本人身份发出）</font>"
+                  : `<font color='grey'>回复消息 ID：${draft.replyMessageId || "-"}</font>`),
+        });
+      }
       if (draft.chatId.startsWith("oc_")) {
         bodyElements.push({
           tag: "button",
@@ -829,6 +918,436 @@ export class FeishuClient {
         ],
       },
       body: { elements },
+    };
+  }
+
+  /**
+   * Build Feishu Card JSON 2.0 interactive card for /ai coding & engineering commands.
+   * Supports progress status, diff review, editable commit confirmation, local commit, push, revert,
+   * cancellation, retry, and optional one-click reply back to the original Feishu chat.
+   */
+  static buildAiCommandCard(
+    cmd: AiCommandRecord,
+    domain: FeishuDomain = "feishu",
+  ): Record<string, unknown> {
+    const applinkHost = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+    const engineLabel: Record<string, string> = {
+      codex_cli: "Codex CLI",
+      agy_cli: "Antigravity CLI",
+      openai_tools: "OpenAI Tools",
+    };
+
+    let headerTemplate = "blue";
+    let headerTitle = `🛠️ CyberStar /ai · 任务 #${cmd.id}`;
+    let statusTag = { text: "执行中", color: "blue" };
+
+    if (cmd.status === "queued") {
+      headerTemplate = "wathet";
+      headerTitle = `⏳ CyberStar /ai 排队中 · #${cmd.id}`;
+      statusTag = { text: "排队中", color: "blue" };
+    } else if (cmd.status === "running") {
+      headerTemplate = "blue";
+      headerTitle = `🛠️ CyberStar /ai 处理中 · #${cmd.id}`;
+      statusTag = { text: "执行中", color: "blue" };
+    } else if (cmd.status === "awaiting_confirm") {
+      headerTemplate = "orange";
+      headerTitle = `📝 代码已修改 · 待确认提交 #${cmd.id}`;
+      statusTag = { text: "待确认提交", color: "orange" };
+    } else if (cmd.status === "committing") {
+      headerTemplate = "wathet";
+      headerTitle = `⏳ 正在提交代码 · #${cmd.id}`;
+      statusTag = { text: "提交中", color: "blue" };
+    } else if (cmd.status === "committed") {
+      headerTemplate = "green";
+      headerTitle = cmd.pushed
+        ? `✅ 已提交并推送 · #${cmd.id}`
+        : `✅ 已本地提交 · #${cmd.id}`;
+      statusTag = { text: cmd.pushed ? "已推送" : "已本地提交", color: "green" };
+    } else if (cmd.status === "completed") {
+      headerTemplate = "green";
+      headerTitle = `✨ CyberStar /ai 已完成 · #${cmd.id}`;
+      statusTag = { text: "已完成", color: "green" };
+    } else if (cmd.status === "reverted") {
+      headerTemplate = "grey";
+      headerTitle = `↩️ 已撤销改动 · #${cmd.id}`;
+      statusTag = { text: "已撤销", color: "neutral" };
+    } else if (cmd.status === "cancelled") {
+      headerTemplate = "grey";
+      headerTitle = `⏹️ 已取消任务 · #${cmd.id}`;
+      statusTag = { text: "已取消", color: "neutral" };
+    } else if (cmd.status === "failed") {
+      headerTemplate = "red";
+      headerTitle = `❌ /ai 执行失败 · #${cmd.id}`;
+      statusTag = { text: "失败", color: "red" };
+    }
+
+    const subtitleParts = [
+      cmd.projectName
+        ? `${cmd.projectName}${cmd.vcsBranch ? ` (${cmd.vcsBranch})` : ""}`
+        : "自动匹配本地工程",
+      engineLabel[cmd.engine] ?? cmd.engine,
+      cmd.linkedDraftId ? `关联草稿 #${cmd.linkedDraftId}` : "",
+    ].filter(Boolean);
+
+    const elements: Array<Record<string, unknown>> = [];
+
+    const sourceLabel = cmd.isBotDm
+      ? "机器人私聊"
+      : cmd.chatType === "group"
+        ? `群聊 · ${cmd.chatName || "未命名群"}`
+        : `单聊 · ${cmd.chatName || "会话"}`;
+
+    const metaLines = [
+      `**指令：** ${cmd.instruction.slice(0, 360)}`,
+      `**来源：** ${sourceLabel}` +
+        (cmd.linkedDraftId ? `　**关联：** 草稿 #${cmd.linkedDraftId}（${cmd.linkedChatName || cmd.linkedSenderName || "上下文"}）` : ""),
+    ];
+    if (cmd.projectName) {
+      const vcsTag =
+        cmd.vcsType === "git"
+          ? `Git · ${cmd.vcsBranch || "HEAD"}`
+          : cmd.vcsType === "svn"
+            ? "SVN"
+            : "普通目录";
+      metaLines.push(`**工程：** \`${cmd.projectName}\`（${vcsTag}）`);
+    }
+    elements.push({
+      tag: "markdown",
+      content: metaLines.join("\n"),
+    });
+
+    if (cmd.status === "queued" || cmd.status === "running") {
+      elements.push({
+        tag: "markdown",
+        content:
+          cmd.status === "queued"
+            ? "<font color='grey'>⏳ 正在等待前一个 /ai 任务完成后自动执行……</font>"
+            : `<font color='grey'>⚙️ 正在调用 **${engineLabel[cmd.engine] ?? cmd.engine}** 排查问题、修改代码并验证，完成后将自动更新此卡片……</font>`,
+      });
+      elements.push({
+        tag: "button",
+        type: "default",
+        size: "small",
+        text: { tag: "plain_text", content: "🛑 取消任务" },
+        behaviors: [
+          {
+            type: "callback",
+            value: { action: "ai_cmd_cancel", commandId: String(cmd.id) },
+          },
+        ],
+      });
+    } else if (cmd.status === "committing") {
+      elements.push({
+        tag: "markdown",
+        content:
+          `**提交信息：** ${cmd.commitMessage}\n` +
+          "<font color='grey'>⏳ 正在执行版本控制提交，完成后将自动更新此卡片……</font>",
+      });
+    } else {
+      const detailLines: string[] = [];
+      if (cmd.summary) detailLines.push(`**结论：** ${cmd.summary}`);
+      if (cmd.analysis) detailLines.push(`**说明：**\n${cmd.analysis.slice(0, 1200)}`);
+      if (cmd.verification) detailLines.push(`**验证：** ${cmd.verification.slice(0, 400)}`);
+      if (cmd.commitHash) {
+        detailLines.push(
+          `**提交版本：** \`${cmd.commitHash}\`（${cmd.pushed ? "已推送远端" : "仅本地提交"}）`,
+        );
+      }
+      if (cmd.commitMessage && cmd.status === "committed") {
+        detailLines.push(`**提交信息：** ${cmd.commitMessage}`);
+      }
+      if (cmd.errorMessage) {
+        detailLines.push(`<font color='red'>**异常：** ${cmd.errorMessage.slice(0, 400)}</font>`);
+      }
+      if (detailLines.length > 0) {
+        elements.push({
+          tag: "markdown",
+          content: detailLines.join("\n"),
+        });
+      }
+
+      if (cmd.changedFiles.length > 0) {
+        const fileList = cmd.changedFiles
+          .slice(0, 12)
+          .map(
+            (f) =>
+              `- \`${f.status}\` ${f.relPath}${f.wasPreExistingDirty ? " *(原已有改动)*" : ""}`,
+          )
+          .join("\n");
+        const more =
+          cmd.changedFiles.length > 12 ? `\n… 另有 ${cmd.changedFiles.length - 12} 个文件` : "";
+        elements.push({
+          tag: "markdown",
+          content: `**本次改动文件（${cmd.changedFiles.length} 个）：**\n${fileList}${more}`,
+        });
+      }
+
+      if (cmd.diffPreview && (cmd.status === "awaiting_confirm" || cmd.status === "failed")) {
+        const safeDiff = cmd.diffPreview.replace(/```/g, "'''").slice(0, 1400);
+        const truncated = cmd.diffPreview.length > 1400 ? "\n…（Diff 较长，完整内容可在 CyberStar 后台查看）" : "";
+        elements.push({
+          tag: "markdown",
+          content: `**Diff 预览：**\n\`\`\`diff\n${safeDiff}\n\`\`\`${truncated}`,
+        });
+      }
+
+      const formRev = cmd.updatedAt.replace(/\D/g, "").slice(-6) || "0";
+
+      // Interactive actions for awaiting_confirm
+      if (cmd.status === "awaiting_confirm" && cmd.changedFiles.length > 0) {
+        if (cmd.vcsType !== "none") {
+          elements.push({
+            tag: "form",
+            name: `aicmd_commit_form_${cmd.id}_${formRev}`,
+            vertical_spacing: "8px",
+            elements: [
+              {
+                tag: "input",
+                name: "commit_message",
+                required: true,
+                input_type: "multiline_text",
+                rows: 2,
+                width: "fill",
+                label: { tag: "plain_text", content: "Commit Message（可编辑后确认提交）" },
+                placeholder: { tag: "plain_text", content: "输入提交说明..." },
+                default_value: cmd.commitMessage || `fix: ${cmd.summary.slice(0, 60)}`,
+              },
+              {
+                tag: "button",
+                name: `btn_aicmd_commit_${cmd.id}`,
+                form_action_type: "submit",
+                type: "primary_filled",
+                width: "fill",
+                text: {
+                  tag: "plain_text",
+                  content:
+                    cmd.vcsType === "svn"
+                      ? "✅ 确认 SVN Commit"
+                      : "✅ 确认 Commit 并 Push",
+                },
+              },
+            ],
+          });
+        }
+
+        const secondaryCols: Array<Record<string, unknown>> = [];
+        if (cmd.vcsType === "git") {
+          secondaryCols.push({
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                width: "fill",
+                text: { tag: "plain_text", content: "📦 仅本地 Commit" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "ai_cmd_commit_local", commandId: String(cmd.id) },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        secondaryCols.push({
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: "danger",
+              width: "fill",
+              text: { tag: "plain_text", content: "↩️ 撤销本次改动" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "ai_cmd_revert", commandId: String(cmd.id) },
+                },
+              ],
+            },
+          ],
+        });
+        elements.push({
+          tag: "column_set",
+          flex_mode: "bisect",
+          horizontal_spacing: "8px",
+          columns: secondaryCols,
+        });
+      }
+
+      // Push button if committed locally in Git and not yet pushed
+      if (cmd.status === "committed" && cmd.vcsType === "git" && !cmd.pushed) {
+        elements.push({
+          tag: "button",
+          type: "primary",
+          width: "fill",
+          text: { tag: "plain_text", content: "🚀 推送到远端 (git push)" },
+          behaviors: [
+            {
+              type: "callback",
+              value: { action: "ai_cmd_push", commandId: String(cmd.id) },
+            },
+          ],
+        });
+      }
+
+      // Optional one-click reply back to linked external chat (e.g. 示例研发二群)
+      if (
+        (cmd.status === "committed" || cmd.status === "completed") &&
+        cmd.linkedChatId &&
+        !cmd.replySent
+      ) {
+        const defaultReply =
+          cmd.suggestedChatReply ||
+          (cmd.commitHash
+            ? `${cmd.summary || "问题已修复"}（已提交 ${cmd.commitHash}）。`
+            : cmd.summary || "");
+        if (defaultReply) {
+          elements.push({
+            tag: "form",
+            name: `aicmd_reply_form_${cmd.id}_${formRev}`,
+            vertical_spacing: "8px",
+            elements: [
+              {
+                tag: "input",
+                name: "chat_reply_text",
+                required: true,
+                input_type: "multiline_text",
+                rows: 2,
+                width: "fill",
+                label: {
+                  tag: "plain_text",
+                  content: `可选：以本人身份同步结果到「${cmd.linkedChatName || "原会话"}」`,
+                },
+                placeholder: { tag: "plain_text", content: "输入要回复原会话的内容..." },
+                default_value: defaultReply,
+              },
+              {
+                tag: "button",
+                name: `btn_aicmd_reply_${cmd.id}`,
+                form_action_type: "submit",
+                type: "default",
+                width: "fill",
+                text: {
+                  tag: "plain_text",
+                  content: `💬 发送结果到「${(cmd.linkedChatName || "原会话").slice(0, 18)}」`,
+                },
+              },
+            ],
+          });
+        }
+      } else if (cmd.replySent && cmd.linkedChatName) {
+        elements.push({
+          tag: "markdown",
+          content: `<font color='green'>✅ 已同步修复结果到「${cmd.linkedChatName}」</font>`,
+        });
+      }
+
+      // Failure / cancelled recovery buttons
+      if (cmd.status === "failed" || cmd.status === "cancelled") {
+        const recoverCols: Array<Record<string, unknown>> = [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "primary",
+                width: "fill",
+                text: { tag: "plain_text", content: "🔄 重新执行" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "ai_cmd_retry", commandId: String(cmd.id) },
+                  },
+                ],
+              },
+            ],
+          },
+        ];
+        if (cmd.changedFiles.length > 0) {
+          recoverCols.push({
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "danger",
+                width: "fill",
+                text: { tag: "plain_text", content: "↩️ 清理残留改动" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "ai_cmd_revert", commandId: String(cmd.id) },
+                  },
+                ],
+              },
+            ],
+          });
+        }
+        elements.push({
+          tag: "column_set",
+          flex_mode: "bisect",
+          horizontal_spacing: "8px",
+          columns: recoverCols,
+        });
+      }
+
+      if (cmd.linkedChatId.startsWith("oc_")) {
+        elements.push({
+          tag: "button",
+          type: "default",
+          size: "small",
+          text: { tag: "plain_text", content: `打开原会话 · ${cmd.linkedChatName || "飞书"}` },
+          behaviors: [
+            {
+              type: "open_url",
+              default_url: `https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(cmd.linkedChatId)}`,
+              pc_url: "",
+              ios_url: "",
+              android_url: "",
+            },
+          ],
+        });
+      }
+    }
+
+    const durationStr = cmd.durationMs > 0 ? ` · 耗时 ${(cmd.durationMs / 1000).toFixed(1)}s` : "";
+    elements.push({
+      tag: "markdown",
+      content: `<font color='grey'>CyberStar /ai 代码助手 · 任务 #${cmd.id}${durationStr} · ${formatLocalTime(cmd.updatedAt || cmd.createdAt)}</font>`,
+    });
+
+    return {
+      schema: "2.0",
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
+      header: {
+        template: headerTemplate,
+        title: { tag: "plain_text", content: headerTitle },
+        subtitle: { tag: "plain_text", content: subtitleParts.join(" · ") || "CyberStar /ai" },
+        text_tag_list: [
+          {
+            tag: "text_tag",
+            text: { tag: "plain_text", content: statusTag.text },
+            color: statusTag.color,
+          },
+        ],
+      },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements,
+      },
     };
   }
 

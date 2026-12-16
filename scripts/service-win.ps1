@@ -11,6 +11,8 @@ $LogFile = Join-Path $DataDir "cyberstar.log"
 $CmdFile = Join-Path $DataDir "run-daemon.cmd"
 $VbsFile = Join-Path $DataDir "run-hidden.vbs"
 $TaskName = "CyberStarDaemon"
+$RunRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
+$WscriptExe = Join-Path ([Environment]::GetFolderPath("System")) "wscript.exe"
 $NodeExe = (Get-Command node).Source
 
 function Ensure-Built {
@@ -25,15 +27,52 @@ function Ensure-Built {
 function Write-HiddenRunner {
   New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
   $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-  $cmdBody = "@echo off`r`ncd /d `"$RepoRoot`"`r`n`"$NodeExe`" --no-warnings=ExperimentalWarning `"$CliJs`" serve >> `"$LogFile`" 2>&1`r`n"
+  $utf16LeBom = New-Object System.Text.UnicodeEncoding($false, $true)
+  $cmdBody = "@echo off`r`nchcp 65001 >nul`r`ncd /d `"$RepoRoot`"`r`n`"$NodeExe`" --no-warnings=ExperimentalWarning `"$CliJs`" serve >> `"$LogFile`" 2>&1`r`n"
   [System.IO.File]::WriteAllText($CmdFile, $cmdBody, $utf8NoBom)
   $vbsBody = "Set WshShell = CreateObject(`"WScript.Shell`")`r`nWshShell.Run `"`"`"$CmdFile`"`"`", 0, False`r`n"
-  [System.IO.File]::WriteAllText($VbsFile, $vbsBody, $utf8NoBom)
+  [System.IO.File]::WriteAllText($VbsFile, $vbsBody, $utf16LeBom)
+}
+
+function Test-LegacyScheduledTask {
+  $prevPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    schtasks /Query /TN $TaskName 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    $ErrorActionPreference = $prevPref
+  }
+}
+
+function Remove-LegacyScheduledTask {
+  if (-not (Test-LegacyScheduledTask)) { return $true }
+  $prevPref = $ErrorActionPreference
+  $ErrorActionPreference = "Continue"
+  try {
+    schtasks /Delete /TN $TaskName /F 2>$null | Out-Null
+    return ($LASTEXITCODE -eq 0)
+  } catch {
+    return $false
+  } finally {
+    $ErrorActionPreference = $prevPref
+  }
+}
+
+function Test-RegistryAutostart {
+  if (-not (Test-Path $RunRegPath)) { return $false }
+  $prop = Get-ItemProperty -Path $RunRegPath -Name $TaskName -ErrorAction SilentlyContinue
+  return ($null -ne $prop)
 }
 
 function Get-CyberStarProcesses {
   Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -eq "node.exe" -and $_.CommandLine -like "*cyberstar*dist*cli.js*serve*"
+    $_.Name -eq "node.exe" -and (
+      $_.CommandLine -like "*cyberstar*dist*cli.js*serve*" -or
+      $_.CommandLine -like "*dist*server*cli.js*serve*"
+    )
   }
 }
 
@@ -76,19 +115,30 @@ switch ($Action) {
   "install" {
     Ensure-Built
     Write-HiddenRunner
-    schtasks /Create /TN $TaskName /SC ONLOGON /TR "wscript.exe `"$VbsFile`"" /F | Out-Null
-    Write-Host "[CyberStar] 已注册 Windows 登录开机自启任务 ($TaskName，无窗口后台运行)" -ForegroundColor Green
+    if (-not (Test-Path $RunRegPath)) {
+      New-Item -Path $RunRegPath -Force | Out-Null
+    }
+    Set-ItemProperty -Path $RunRegPath -Name $TaskName -Value "`"$WscriptExe`" `"$VbsFile`""
+    Remove-LegacyScheduledTask | Out-Null
+    Write-Host "[CyberStar] 已注册 Windows 当前用户登录自启 ($TaskName，免管理员·无窗口后台运行)" -ForegroundColor Green
   }
   "uninstall" {
-    schtasks /Delete /TN $TaskName /F 2>$null | Out-Null
-    Write-Host "[CyberStar] 已移除 Windows 开机自启任务 ($TaskName)" -ForegroundColor Green
+    if (Test-RegistryAutostart) {
+      Remove-ItemProperty -Path $RunRegPath -Name $TaskName -ErrorAction Stop
+    }
+    $legacyOk = Remove-LegacyScheduledTask
+    if ($legacyOk) {
+      Write-Host "[CyberStar] 已移除 Windows 开机自启 ($TaskName)" -ForegroundColor Green
+    } else {
+      Write-Warning "[CyberStar] 已移除当前用户注册表自启，但旧版计划任务 $TaskName 移除失败，请以管理员身份重新运行 uninstall"
+    }
   }
   "status" {
     $procs = Get-CyberStarProcesses
-    $hasTask = $false
-    try { schtasks /Query /TN $TaskName 2>$null | Out-Null; if ($LASTEXITCODE -eq 0) { $hasTask = $true } } catch {}
+    $hasReg = Test-RegistryAutostart
+    $hasTask = Test-LegacyScheduledTask
     Write-Host "Running: $([bool]$procs) $(if ($procs) { "(PID: $($procs.ProcessId -join ', '))" })"
-    Write-Host "Autostart ($TaskName): $hasTask"
+    Write-Host "Autostart ($TaskName): $($hasReg -or $hasTask) (HKCU\Run=$hasReg, LegacyTask=$hasTask)"
     Write-Host "Console URL: http://127.0.0.1:8787"
     Write-Host "Log File: $LogFile"
   }

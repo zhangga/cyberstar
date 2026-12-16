@@ -1,4 +1,6 @@
 import type {
+  AiCommandCounts,
+  AiCommandRecord,
   AppUpgradeSessionView,
   ContactProfileRecord,
   CopilotChatType,
@@ -265,6 +267,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ replyText }),
     }),
+  reactCopilotDraft: (id: number, emojiType: string) =>
+    request<{ ok: boolean; draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/react`, {
+      method: "POST",
+      body: JSON.stringify({ emojiType }),
+    }),
   dismissCopilotDraft: (id: number) =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/dismiss`, {
       method: "POST",
@@ -506,4 +513,58 @@ export const api = {
         body: JSON.stringify(payload),
       },
     ),
+
+  // ---- /ai Chat Code Commands ----
+
+  listAiCommands: (params: { limit?: number; status?: string; search?: string } = {}) => {
+    const q = new URLSearchParams();
+    if (params.limit) q.set("limit", String(params.limit));
+    if (params.status && params.status !== "all") q.set("status", params.status);
+    if (params.search?.trim()) q.set("search", params.search.trim());
+    return request<{ items: AiCommandRecord[]; counts: AiCommandCounts }>(
+      `/api/ai-commands?${q.toString()}`,
+    );
+  },
+  getAiCommand: (id: number) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}`),
+  runAiCommand: (payload: {
+    rawText: string;
+    projectId?: number;
+    linkedDraftId?: number;
+    chatName?: string;
+    sendCard?: boolean;
+    dryRun?: boolean;
+  }) =>
+    request<{ ok: boolean; item: AiCommandRecord }>("/api/ai-commands/run", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  commitAiCommand: (id: number, payload: { commitMessage?: string; push?: boolean } = {}) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/commit`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  pushAiCommand: (id: number) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/push`, {
+      method: "POST",
+    }),
+  revertAiCommand: (id: number) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/revert`, {
+      method: "POST",
+    }),
+  cancelAiCommand: (id: number) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/cancel`, {
+      method: "POST",
+    }),
+  retryAiCommand: (id: number) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/retry`, {
+      method: "POST",
+    }),
+  notifyAiCommandChat: (id: number, text?: string) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/notify-chat`, {
+      method: "POST",
+      body: JSON.stringify({ text }),
+    }),
+  clearAiCommands: () =>
+    request<{ deleted: number }>("/api/ai-commands", { method: "DELETE" }),
 };

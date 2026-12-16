@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import * as lark from "@larksuiteoapi/node-sdk";
 import {
   COPILOT_REQUIRED_USER_SCOPES,
+  normalizeFeishuEmojiType,
   type AppUpgradeSessionView,
   type CopilotChatType,
   type DeviceAuthSessionView,
@@ -69,6 +70,14 @@ export interface FeishuMessageMention {
   name: string;
 }
 
+export interface FeishuMessageReactionItem {
+  reactionId: string;
+  emojiType: string;
+  operatorId: string;
+  operatorType: string;
+  actionTimeMs: number;
+}
+
 export interface FeishuUserMessageItem {
   messageId: string;
   chatId: string;
@@ -81,6 +90,8 @@ export interface FeishuUserMessageItem {
   createdAtIso: string;
   deleted: boolean;
   threadId: string;
+  parentId?: string;
+  rootId?: string;
   mentions?: FeishuMessageMention[];
   mentionedMe?: boolean;
   mentionedAll?: boolean;
@@ -198,7 +209,15 @@ export function parseFeishuMessageContent(
   try {
     const parsed = JSON.parse(rawContent) as Record<string, unknown>;
     if (msgType === "text") {
-      return applyMentionReplacements(String(parsed.text ?? "").trim(), mentions);
+      let text = String(parsed.text ?? "").trim();
+      // Feishu edited text messages occasionally wrap lines in simple <p>...</p> tags
+      if (text.startsWith("<p>") && text.endsWith("</p>")) {
+        text = text
+          .replace(/<\/p>\s*<p>/gi, "\n")
+          .replace(/^<p>|<\/p>$/gi, "")
+          .trim();
+      }
+      return applyMentionReplacements(text, mentions);
     }
     if (msgType === "post") {
       const parts: string[] = [];
@@ -329,6 +348,8 @@ export class FeishuUserClient {
         missingScopes: required,
         requiredScopes: required,
         canSendViaOpenApi: false,
+        canReactViaOpenApi: false,
+        canReadReactionsViaOpenApi: false,
         expiresAt: null,
         refreshExpiresAt: null,
         hasRefreshToken: false,
@@ -355,6 +376,12 @@ export class FeishuUserClient {
       missingScopes: missing,
       requiredScopes: required,
       canSendViaOpenApi: grantedSet.has("im:message.send_as_user"),
+      canReactViaOpenApi:
+        grantedSet.has("im:message.reactions:write_only") ||
+        grantedSet.has("im:message:write_only"),
+      canReadReactionsViaOpenApi:
+        grantedSet.has("im:message.reactions:read") ||
+        grantedSet.has("im:message:readonly"),
       expiresAt: new Date(stored.expiresAtMs).toISOString(),
       refreshExpiresAt: stored.refreshExpiresAtMs
         ? new Date(stored.refreshExpiresAtMs).toISOString()
@@ -634,7 +661,16 @@ export class FeishuUserClient {
           addons: {
             scopes: {
               tenant: ["im:message", "im:message:send_as_bot", "im:message:readonly"],
-              user: [...COPILOT_REQUIRED_USER_SCOPES],
+              user: [
+                ...COPILOT_REQUIRED_USER_SCOPES,
+                "im:message.reactions:read",
+                "im:message.reactions:write_only",
+              ],
+            },
+            events: {
+              items: {
+                tenant: ["im.message.receive_v1"],
+              },
             },
             callbacks: {
               items: ["card.action.trigger"],
@@ -879,22 +915,10 @@ export class FeishuUserClient {
 
   // ---- User-identity IM operations ----
 
-  async listUserChats(opts: {
-    types: CopilotChatType[];
-    pageSize?: number;
-    excludeMuted?: boolean;
-    keepMutedLimit?: number;
-  }): Promise<FeishuUserChatItem[]> {
-    const types = opts.types.length ? opts.types : (["p2p", "group"] as CopilotChatType[]);
-    const targetUnmuted = Math.max(1, Math.min(opts.pageSize ?? 20, 100));
-    const keepMutedLimit = Math.max(0, Math.min(opts.keepMutedLimit ?? 0, 50));
-
-    // When filtering muted chats, fetch a wider active window (1 API call up to 100)
-    // so noisy muted groups occupying the top of ByActiveTimeDesc don't starve unmuted chats.
-    const fetchSize = opts.excludeMuted
-      ? Math.min(100, Math.max(targetUnmuted * 3, targetUnmuted + keepMutedLimit, 40))
-      : targetUnmuted;
-
+  private async fetchChatsByTypes(
+    types: CopilotChatType[],
+    pageSize: number,
+  ): Promise<FeishuUserChatItem[]> {
     const data = await this.requestAsUser<{
       items?: Array<{
         chat_id?: string;
@@ -910,11 +934,11 @@ export class FeishuUserClient {
         sort_type: "ByActiveTimeDesc",
         types: types.join(","),
         user_id_type: "open_id",
-        page_size: fetchSize,
+        page_size: Math.max(1, Math.min(pageSize, 100)),
       },
     });
 
-    const items: FeishuUserChatItem[] = (data.items ?? [])
+    return (data.items ?? [])
       .filter((c): c is typeof c & { chat_id: string } => Boolean(c.chat_id))
       .map((c) => ({
         chatId: c.chat_id,
@@ -923,16 +947,60 @@ export class FeishuUserClient {
         p2pTargetId: c.p2p_target_id ?? "",
         external: Boolean(c.external),
       }));
+  }
 
-    if (!opts.excludeMuted || items.length === 0) {
-      return items.slice(0, targetUnmuted).map((c) => ({ ...c, isMuted: false }));
+  async listUserChats(opts: {
+    types: CopilotChatType[];
+    pageSize?: number;
+    excludeMuted?: boolean;
+    keepMutedLimit?: number;
+  }): Promise<FeishuUserChatItem[]> {
+    const types = opts.types.length ? opts.types : (["p2p", "group"] as CopilotChatType[]);
+    const targetUnmuted = Math.max(1, Math.min(opts.pageSize ?? 20, 100));
+    const keepMutedLimit = Math.max(0, Math.min(opts.keepMutedLimit ?? 0, 50));
+    const wantsP2P = types.includes("p2p");
+    const wantsGroup = types.includes("group");
+
+    // Fetch P2P and Group separately when both are requested so high-volume company groups
+    // never crowd out recent P2P chats (e.g. from 2-3 hours ago) out of the active window!
+    let p2pItems: FeishuUserChatItem[] = [];
+    let groupItems: FeishuUserChatItem[] = [];
+
+    if (wantsP2P && wantsGroup) {
+      const p2pLimit = Math.min(50, Math.max(targetUnmuted, 20));
+      const groupFetchSize = opts.excludeMuted
+        ? Math.min(100, Math.max(targetUnmuted * 4, targetUnmuted + keepMutedLimit, 60))
+        : Math.min(100, Math.max(targetUnmuted, 20));
+      [p2pItems, groupItems] = await Promise.all([
+        this.fetchChatsByTypes(["p2p"], p2pLimit),
+        this.fetchChatsByTypes(["group"], groupFetchSize),
+      ]);
+    } else if (wantsP2P) {
+      p2pItems = await this.fetchChatsByTypes(["p2p"], targetUnmuted);
+    } else {
+      const groupFetchSize = opts.excludeMuted
+        ? Math.min(100, Math.max(targetUnmuted * 4, targetUnmuted + keepMutedLimit, 60))
+        : targetUnmuted;
+      groupItems = await this.fetchChatsByTypes(["group"], groupFetchSize);
     }
 
-    // Batch query mute settings (max 10 chat IDs per call). Degrade gracefully if scope missing.
+    const p2pResults = p2pItems.map((c) => ({ ...c, isMuted: false }));
+
+    if (!wantsGroup || groupItems.length === 0) {
+      return p2pResults;
+    }
+
+    if (!opts.excludeMuted) {
+      return [
+        ...p2pResults,
+        ...groupItems.slice(0, targetUnmuted).map((c) => ({ ...c, isMuted: false })),
+      ];
+    }
+
+    // Batch query mute settings on group chats (max 10 chat IDs per call). Degrade gracefully if scope missing.
     const mutedMap = new Map<string, boolean>();
-    const groupChats = items.filter((c) => c.chatType === "group");
-    for (let i = 0; i < groupChats.length; i += 10) {
-      const chunk = groupChats.slice(i, i + 10).map((c) => c.chatId);
+    for (let i = 0; i < groupItems.length; i += 10) {
+      const chunk = groupItems.slice(i, i + 10).map((c) => c.chatId);
       try {
         const muteRes = await this.requestAsUser<{
           items?: Array<{ chat_id?: string; is_muted?: boolean }>;
@@ -947,19 +1015,19 @@ export class FeishuUserClient {
           }
         }
       } catch (err) {
-        if (err instanceof FeishuAPIError && (err.code === 99991679 || err.code === 99991672)) {
+        if (
+          err instanceof FeishuAPIError &&
+          (err.code === 0 || err.code === 99991679 || err.code === 99991672 || err.code === 99991668)
+        ) {
           break;
         }
       }
 
-      // Stop querying remaining chunks once both quotas are already satisfied
       let unmutedSeen = 0;
       let mutedSeen = 0;
       let unresolved = false;
-      for (const c of items) {
-        if (c.chatType === "p2p") {
-          unmutedSeen += 1;
-        } else if (mutedMap.has(c.chatId)) {
+      for (const c of groupItems) {
+        if (mutedMap.has(c.chatId)) {
           if (mutedMap.get(c.chatId)) mutedSeen += 1;
           else unmutedSeen += 1;
         } else {
@@ -972,23 +1040,30 @@ export class FeishuUserClient {
       }
     }
 
-    const unmuted: FeishuUserChatItem[] = [];
-    const muted: FeishuUserChatItem[] = [];
-    for (const c of items) {
-      const isMuted = c.chatType === "group" ? (mutedMap.get(c.chatId) ?? false) : false;
+    const unmutedGroups: FeishuUserChatItem[] = [];
+    const mutedGroups: FeishuUserChatItem[] = [];
+    for (const c of groupItems) {
+      const isMuted = mutedMap.get(c.chatId) ?? false;
       if (isMuted) {
-        if (muted.length < keepMutedLimit) {
-          muted.push({ ...c, isMuted: true });
+        if (mutedGroups.length < keepMutedLimit) {
+          mutedGroups.push({ ...c, isMuted: true });
         }
-      } else if (unmuted.length < targetUnmuted) {
-        unmuted.push({ ...c, isMuted: false });
+      } else if (unmutedGroups.length < targetUnmuted) {
+        unmutedGroups.push({ ...c, isMuted: false });
       }
-      if (unmuted.length >= targetUnmuted && muted.length >= keepMutedLimit) {
+      if (unmutedGroups.length >= targetUnmuted && mutedGroups.length >= keepMutedLimit) {
         break;
       }
     }
 
-    return [...unmuted, ...muted];
+    const seen = new Set<string>();
+    const merged: FeishuUserChatItem[] = [];
+    for (const c of [...p2pResults, ...unmutedGroups, ...mutedGroups]) {
+      if (seen.has(c.chatId)) continue;
+      seen.add(c.chatId);
+      merged.push(c);
+    }
+    return merged;
   }
 
   private mapRawMessages(
@@ -999,6 +1074,8 @@ export class FeishuUserClient {
       create_time?: string;
       deleted?: boolean;
       thread_id?: string;
+      parent_id?: string;
+      root_id?: string;
       body?: { content?: string };
       mentions?: Array<{
         key?: string;
@@ -1070,6 +1147,8 @@ export class FeishuUserClient {
               : new Date().toISOString(),
           deleted: Boolean(m.deleted),
           threadId: m.thread_id ?? "",
+          ...(m.parent_id ? { parentId: m.parent_id } : {}),
+          ...(m.root_id ? { rootId: m.root_id } : {}),
           ...(mergedMentions.length > 0 ? { mentions: mergedMentions } : {}),
           mentionedMe,
           mentionedAll,
@@ -1090,6 +1169,8 @@ export class FeishuUserClient {
         create_time?: string;
         deleted?: boolean;
         thread_id?: string;
+        parent_id?: string;
+        root_id?: string;
         body?: { content?: string };
         mentions?: Array<{
           key?: string;
@@ -1135,6 +1216,8 @@ export class FeishuUserClient {
         create_time?: string;
         deleted?: boolean;
         thread_id?: string;
+        parent_id?: string;
+        root_id?: string;
         body?: { content?: string };
         mentions?: Array<{
           key?: string;
@@ -1226,5 +1309,140 @@ export class FeishuUserClient {
       },
     });
     return data.message_id ?? "";
+  }
+
+  /**
+   * Add an official Feishu emoji reaction to a specific message as the authorized user.
+   * Uses `im:message.reactions:write_only` user_access_token directly (fast, zero browser automation).
+   */
+  async addMessageReactionAsUser(
+    messageId: string,
+    emojiType: string,
+  ): Promise<{ reactionId: string; emojiType: string }> {
+    const cleanMsgId = messageId.trim();
+    if (!cleanMsgId) {
+      throw new FeishuAPIError(0, "缺少目标消息 ID，无法添加表情回复");
+    }
+    const normalized = normalizeFeishuEmojiType(emojiType) || emojiType.trim();
+    if (!normalized) {
+      throw new FeishuAPIError(0, "表情类型不能为空");
+    }
+    const data = await this.requestAsUser<{
+      reaction_id?: string;
+      reaction_type?: { emoji_type?: string };
+    }>({
+      method: "POST",
+      path: `/open-apis/im/v1/messages/${encodeURIComponent(cleanMsgId)}/reactions`,
+      body: {
+        reaction_type: { emoji_type: normalized },
+      },
+    });
+    return {
+      reactionId: data.reaction_id ?? "",
+      emojiType: data.reaction_type?.emoji_type ?? normalized,
+    };
+  }
+
+  /**
+   * Batch query message reactions filtered by an optional `emojiType` (e.g. `"Typing"`).
+   * Splits into server-capped batches of 20 message IDs (`page_size_per_message` <= 10).
+   * Degrades gracefully to empty map if the user lacks `im:message.reactions:read`.
+   */
+  async batchQueryMessageReactions(
+    messageIds: string[],
+    emojiType?: string,
+  ): Promise<Map<string, FeishuMessageReactionItem[]>> {
+    const result = new Map<string, FeishuMessageReactionItem[]>();
+    const unique = Array.from(new Set(messageIds.filter(Boolean)));
+    if (unique.length === 0) return result;
+
+    const filterType = emojiType?.trim() || "";
+    const chunks: string[][] = [];
+    for (let i = 0; i < unique.length; i += 20) {
+      chunks.push(unique.slice(i, i + 20));
+    }
+
+    let abortedOnAuth = false;
+    const concurrency = 4;
+    for (let idx = 0; idx < chunks.length && !abortedOnAuth; idx += concurrency) {
+      const wave = chunks.slice(idx, idx + concurrency);
+      await Promise.all(
+        wave.map(async (chunk) => {
+          if (abortedOnAuth) return;
+          try {
+            const data = await this.requestAsUser<{
+              success_msg_reaction_details?: Array<{
+                message_id?: string;
+                message_reaction_items?: Array<{
+                  reaction_id?: string;
+                  emoji_type?: string;
+                  reaction_type?: { emoji_type?: string };
+                  action_time?: string;
+                  operator?: {
+                    operator_id?: string;
+                    operator_type?: string;
+                    id?: string;
+                  };
+                }>;
+              }>;
+            }>({
+              method: "POST",
+              path: "/open-apis/im/v1/messages/reactions/batch_query",
+              params: { user_id_type: "open_id" },
+              body: {
+                queries: chunk.map((id) => ({ message_id: id })),
+                page_size_per_message: 10,
+                ...(filterType ? { reaction_type: filterType } : {}),
+              },
+            });
+
+            for (const detail of data.success_msg_reaction_details ?? []) {
+              const mid = detail.message_id?.trim();
+              if (!mid) continue;
+              const items: FeishuMessageReactionItem[] = [];
+              for (const raw of detail.message_reaction_items ?? []) {
+                const rawTs = Number(raw.action_time ?? 0);
+                const actionTimeMs =
+                  Number.isFinite(rawTs) && rawTs > 0
+                    ? rawTs > 1e12
+                      ? rawTs
+                      : rawTs * 1000
+                    : 0;
+                const eType = String(
+                  raw.emoji_type ?? raw.reaction_type?.emoji_type ?? filterType,
+                ).trim();
+                const opId = String(raw.operator?.operator_id ?? raw.operator?.id ?? "").trim();
+                const opType = String(raw.operator?.operator_type ?? "user").trim();
+                items.push({
+                  // batch_query omits reaction_id, so include actionTimeMs so removing & re-adding triggers cleanly
+                  reactionId:
+                    String(raw.reaction_id ?? "").trim() ||
+                    `${mid}:${opId}:${eType}:${actionTimeMs}`,
+                  emojiType: eType,
+                  operatorId: opId,
+                  operatorType: opType,
+                  actionTimeMs,
+                });
+              }
+              if (items.length > 0) {
+                result.set(mid, items);
+              }
+            }
+          } catch (err) {
+            if (
+              err instanceof FeishuAPIError &&
+              (err.code === 0 ||
+                err.code === 99991679 ||
+                err.code === 99991672 ||
+                err.code === 99991668)
+            ) {
+              abortedOnAuth = true;
+            }
+          }
+        }),
+      );
+    }
+
+    return result;
   }
 }
