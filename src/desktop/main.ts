@@ -134,10 +134,25 @@ function loadTrayIcon(): NativeImage {
   return icon.resize({ width: 16, height: 16 });
 }
 
+const LOGIN_ITEM_ARGS = ["--hidden"];
+
+function isDesktopAutostartEnabled(): boolean {
+  if (!app.isPackaged) return false;
+  if (process.platform === "win32") {
+    const withHidden = app.getLoginItemSettings({ args: LOGIN_ITEM_ARGS });
+    const withoutArgs = app.getLoginItemSettings();
+    return Boolean(withHidden.openAtLogin || withoutArgs.openAtLogin);
+  }
+  if (process.platform === "darwin") {
+    return Boolean(app.getLoginItemSettings().openAtLogin);
+  }
+  return false;
+}
+
 function getDesktopAutostartStatus(dataDir: string): DaemonServiceStatus {
   const platform = currentPlatformName();
   const supported = process.platform === "win32" || process.platform === "darwin";
-  const installed = supported && app.isPackaged ? Boolean(app.getLoginItemSettings().openAtLogin) : false;
+  const installed = supported ? isDesktopAutostartEnabled() : false;
   return {
     platform,
     pid: process.pid,
@@ -158,10 +173,19 @@ function setDesktopAutostart(dataDir: string, enabled: boolean): DaemonServiceSt
   if (!app.isPackaged) {
     throw new Error("当前处于 Electron 开发模式，请安装打包后的桌面应用后再开启开机自启");
   }
-  app.setLoginItemSettings({
-    openAtLogin: enabled,
-    args: enabled ? ["--hidden"] : [],
-  });
+  if (process.platform === "win32") {
+    if (enabled) {
+      app.setLoginItemSettings({ openAtLogin: true, args: LOGIN_ITEM_ARGS });
+    } else {
+      app.setLoginItemSettings({ openAtLogin: false, args: LOGIN_ITEM_ARGS });
+      app.setLoginItemSettings({ openAtLogin: false, args: [] });
+    }
+  } else {
+    app.setLoginItemSettings({
+      openAtLogin: enabled,
+      args: enabled ? LOGIN_ITEM_ARGS : [],
+    });
+  }
   refreshTrayMenu();
   return getDesktopAutostartStatus(dataDir);
 }
