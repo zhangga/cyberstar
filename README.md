@@ -36,7 +36,30 @@
 
 ---
 
-## 3 分钟快速开始
+## 桌面客户端安装（推荐普通用户，免装 Node.js）
+
+不想安装 Node.js 或操作命令行？直接从 [GitHub Releases](https://github.com/zhangga/cyberstar/releases/latest) 下载对应系统的桌面安装包：
+
+- **Windows**：下载 `CyberStar-Setup-x.y.z.exe` 双击安装（免管理员权限，数据保存在 `%APPDATA%\CyberStar\data`，升级不丢数据）。
+- **macOS**：下载 `CyberStar-x.y.z-arm64.dmg`（Apple Silicon）或 `x64.dmg` 拖入「应用程序」文件夹（数据保存在 `~/Library/Application Support/CyberStar/data`）。
+
+桌面版自带**系统托盘常驻、原生开机自启、单实例防重开、端口冲突自动顺延**以及**客户端自动更新检查**（右键托盘图标即可手动检查更新或立即扫描飞书未读）。
+
+> 首次运行未签名安装包提示说明：Windows 若出现 SmartScreen 提示，点「更多信息 → 仍要运行」；macOS 首次打开若提示无法验证开发者，可右键选择「打开」或在终端执行 `xattr -cr /Applications/CyberStar.app`。
+
+### 开发者本地打包 & 自动发版
+
+```bash
+npm run desktop:dev       # 本地启动 Electron 桌面端开发联调
+npm run desktop:dist:win  # 本机打包 Windows NSIS 安装包到 release/
+npm run desktop:dist:mac  # 本机打包 macOS DMG 安装包到 release/
+```
+
+升级版本号并推送标签（推荐 `npm version patch && git push --follow-tags`）会自动触发 [.github/workflows/release.yml](./.github/workflows/release.yml) 并行构建 Windows `.exe` 与 macOS `.dmg`/`.zip`，发布到 GitHub Releases 并生成自动更新清单 `latest.yml` / `latest-mac.yml`。
+
+---
+
+## 3 分钟源码快速开始（开发者）
 
 ### 1. 克隆仓库
 

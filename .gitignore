@@ -1,6 +1,7 @@
 # Dependencies & build output
 node_modules/
 dist/
+release/
 coverage/
 
 # Local runtime state & secrets (never commit)

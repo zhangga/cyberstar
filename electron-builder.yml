@@ -1,0 +1,59 @@
+appId: com.cyberstar.desktop
+productName: CyberStar
+copyright: Copyright © 2026 CyberStar Contributors
+
+publish:
+  provider: github
+  owner: zhangga
+  repo: cyberstar
+  releaseType: release
+
+directories:
+  output: release
+
+asar: true
+asarUnpack:
+  - node_modules/playwright-core/**
+
+files:
+  - dist/**/*
+  - "!dist/**/*.map"
+  - assets/brand/cyberstar-app.ico
+  - assets/brand/cyberstar-icon-256.png
+  - assets/brand/cyberstar-icon-512.png
+  - assets/brand/cyberstar-icon-squircle.png
+  - package.json
+
+win:
+  icon: assets/brand/cyberstar-app.ico
+  target:
+    - target: nsis
+      arch:
+        - x64
+  artifactName: CyberStar-Setup-${version}.${ext}
+
+nsis:
+  oneClick: false
+  perMachine: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: CyberStar
+  language: "2052"
+  installerLanguages:
+    - zh_CN
+    - en_US
+
+mac:
+  category: public.app-category.productivity
+  icon: assets/brand/cyberstar-icon-squircle.png
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+    - target: zip
+      arch:
+        - arm64
+        - x64
+  artifactName: CyberStar-${version}-${arch}.${ext}

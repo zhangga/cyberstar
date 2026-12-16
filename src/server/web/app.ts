@@ -4,7 +4,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { Hono } from "hono";
 import { streamSSE } from "hono/streaming";
-import type { OverviewResponse } from "../../shared/schemas.js";
+import type { DaemonServiceStatus, OverviewResponse } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
 import { escapeHtml } from "../core/security.js";
 import {
@@ -52,7 +52,14 @@ function extractHostname(hostHeader: string): string {
   return raw.split(":")[0] ?? "";
 }
 
-export function createApp(rt: CyberStarRuntime): Hono {
+export interface CreateAppOptions {
+  desktopService?: {
+    getStatus: () => DaemonServiceStatus;
+    setAutostart: (enabled: boolean) => DaemonServiceStatus;
+  };
+}
+
+export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Hono {
   const app = new Hono();
 
   // Global error handler returning consistent JSON on /api/*
@@ -1368,15 +1375,21 @@ export function createApp(rt: CyberStarRuntime): Hono {
   // ---- Background Daemon & Autostart APIs ----
 
   app.get("/api/system/service", (c) => {
-    return c.json({ ok: true, service: getDaemonServiceStatus(rt.dataDir) });
+    const service = opts.desktopService
+      ? opts.desktopService.getStatus()
+      : getDaemonServiceStatus(rt.dataDir);
+    return c.json({ ok: true, service });
   });
 
   app.post("/api/system/service/autostart", async (c) => {
     try {
       const body = (await c.req.json().catch(() => ({}))) as { enabled?: boolean };
-      const service = body.enabled
-        ? installAutostart(rt.dataDir)
-        : uninstallAutostart(rt.dataDir);
+      const enabled = Boolean(body.enabled);
+      const service = opts.desktopService
+        ? opts.desktopService.setAutostart(enabled)
+        : enabled
+          ? installAutostart(rt.dataDir)
+          : uninstallAutostart(rt.dataDir);
       return c.json({ ok: true, service });
     } catch (err) {
       return c.json(
