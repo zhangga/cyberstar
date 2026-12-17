@@ -1,0 +1,447 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { ConfigManager } from "../src/server/config.js";
+import { AITriageClient } from "../src/server/core/ai.js";
+import { EventBus } from "../src/server/core/bus.js";
+import {
+  extractPreviousInspectedProjectIds,
+  matchProjectsFromInstruction,
+  planDraftRefineAction,
+} from "../src/server/core/draftRefineHelper.js";
+import { FeishuClient } from "../src/server/core/feishu.js";
+import { FeishuUserClient } from "../src/server/core/feishuUser.js";
+import { FeishuWebSender } from "../src/server/core/feishuWebSender.js";
+import { LinkResolverService, normalizeLinkCacheKey } from "../src/server/core/linkResolver.js";
+import { LocalProjectIndex } from "../src/server/core/projectIndex.js";
+import { ProjectInvestigator } from "../src/server/core/projectInvestigator.js";
+import { FeishuCopilotPlugin } from "../src/server/plugins/feishuCopilot.js";
+import { Storage } from "../src/server/storage.js";
+import type { CopilotDraftRecord, LocalProjectRecord } from "../src/shared/schemas.js";
+
+function makeProject(partial: Partial<LocalProjectRecord> & { id: number; name: string }): LocalProjectRecord {
+  const now = new Date().toISOString();
+  return {
+    id: partial.id,
+    name: partial.name,
+    rootPath: partial.rootPath ?? `/work/${partial.name}`,
+    description: partial.description ?? "",
+    techStack: partial.techStack ?? [],
+    gitBranch: partial.gitBranch ?? "main",
+    aliases: partial.aliases ?? [],
+    boundChats: partial.boundChats ?? [],
+    fileCount: partial.fileCount ?? 10,
+    lastIndexedAt: now,
+    enabled: partial.enabled ?? true,
+    createdAt: now,
+    updatedAt: now,
+  };
+}
+
+describe("Draft multi-turn refinement routing (draftRefineHelper)", () => {
+  const projects: LocalProjectRecord[] = [
+    makeProject({ id: 1, name: "demo-worker", aliases: ["ds-agent"] }),
+    makeProject({ id: 2, name: "demo-server", aliases: ["服务端"] }),
+    makeProject({ id: 3, name: "Client_Demo", aliases: ["客户端", "UE客户端"] }),
+  ];
+
+  it("matches explicit target project, negated project, and normalized names", () => {
+    const m1 = matchProjectsFromInstruction(
+      "不是 demo-server，帮我去查 client demo 里的 LayoutOptions",
+      projects,
+    );
+    expect(m1.explicitIds).toEqual([3]);
+    expect(m1.excludedIds).toEqual([2]);
+
+    const prevIds = extractPreviousInspectedProjectIds(
+      "🔍 已自动查本地工程 demo-worker、demo-server（2步）",
+      projects,
+    );
+    expect(prevIds).toEqual([1, 2]);
+
+    const m2 = matchProjectsFromInstruction(
+      "找错工程了，换个工程再查下",
+      projects,
+      "🔍 已自动查本地工程 demo-worker、demo-server",
+    );
+    expect(m2.explicitIds).toEqual([]);
+    expect(m2.excludedIds).toEqual([1, 2]);
+  });
+
+  it("routes follow-up instructions accurately across investigate / resolve_links / net_probe / rewrite", () => {
+    // 1. Explicit project -> investigate
+    const p1 = planDraftRefineAction({
+      instruction: "去查下 Client_Demo 的布局配置表",
+      draftOriginalText: "layoutOptions的分模式处理辛苦看下",
+      draftAiReason: "🔍 已自动查本地工程 demo-server",
+      projects,
+    });
+    expect(p1.action).toBe("investigate");
+    expect(p1.projectIds).toEqual([3]);
+
+    // 2. Wrong project without naming replacement -> investigate with excludedIds
+    const p2 = planDraftRefineAction({
+      instruction: "找错工程了，换别的工程查",
+      draftOriginalText: "layoutOptions的分模式处理辛苦看下",
+      draftAiReason: "🔍 已自动查本地工程 demo-worker、demo-server",
+      projects,
+    });
+    expect(p2.action).toBe("investigate");
+    expect(p2.excludeProjectIds).toEqual([1, 2]);
+
+    // 3. Explicit "don't search repo" -> rewrite
+    const p3 = planDraftRefineAction({
+      instruction: "别去查工程，直接回复他我已经在 Windows 跑完没丢包",
+      draftOriginalText: "[文件] demo-ping.bat\n同学，你运行一下脚本",
+      draftAiReason: "🔍 已自动查本地工程 demo-worker、demo-server",
+      projects,
+    });
+    expect(p3.action).toBe("rewrite");
+
+    // 4. Link resolution request -> resolve_links
+    const p4 = planDraftRefineAction({
+      instruction: "顺便帮我解析链接看下需求详情",
+      draftOriginalText: "https://project.feishu.cn/demo-space/story/detail/1001 辛苦看下",
+      draftAiReason: "群聊同步",
+      projects,
+    });
+    expect(p4.action).toBe("resolve_links");
+
+    // 5. Network probe request -> net_probe
+    const p5 = planDraftRefineAction({
+      instruction: "帮我 ping 一下 192.0.2.42 看下丢包",
+      draftOriginalText: "同学测下连通性",
+      draftAiReason: "单聊",
+      projects,
+    });
+    expect(p5.action).toBe("net_probe");
+
+    // 6. Plain steering -> rewrite
+    const p6 = planDraftRefineAction({
+      instruction: "语气再委婉点，顺便说明明天下午两点前给结论",
+      draftOriginalText: "这个需求能今天给方案吗？",
+      draftAiReason: "单聊",
+      projects,
+    });
+    expect(p6.action).toBe("rewrite");
+  });
+});
+
+describe("Card 2.0 refine form, Bot DM quote-reply, and FeishuCopilotPlugin.refineDraft", () => {
+  const tmpDirs: string[] = [];
+  const storages: Storage[] = [];
+
+  function setupHarness() {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-refine-test-"));
+    tmpDirs.push(dataDir);
+    const storage = new Storage(path.join(dataDir, "cyberstar.db"));
+    storages.push(storage);
+
+    const configManager = new ConfigManager(storage);
+    configManager.updateFromPatch({
+      feishu: {
+        appId: "cli_test",
+        appSecret: "sec_test",
+        domain: "feishu",
+        receiveIdType: "open_id",
+        receiveId: "ou_owner_1",
+      },
+      ai: {
+        provider: "openai",
+        enabled: true,
+        baseUrl: "https://api.example.com/v1",
+        apiKey: "k",
+        model: "m",
+      },
+      aiCommand: { engine: "codex_cli", enabled: true },
+      feishuCopilot: { enableLinkResolution: true, enableQuickNetworkProbe: true },
+    });
+
+    const projA = path.join(dataDir, "demo-server");
+    const projB = path.join(dataDir, "Client_Demo");
+    fs.mkdirSync(projA, { recursive: true });
+    fs.mkdirSync(projB, { recursive: true });
+    const recA = storage.upsertLocalProject({
+      name: "demo-server",
+      rootPath: projA,
+      description: "Server repo",
+      techStack: ["Go"],
+      gitBranch: "main",
+      aliases: ["服务端"],
+      boundChats: [],
+      enabled: true,
+    });
+    const recB = storage.upsertLocalProject({
+      name: "Client_Demo",
+      rootPath: projB,
+      description: "Client repo",
+      techStack: ["C++"],
+      gitBranch: "main",
+      aliases: ["客户端"],
+      boundChats: [],
+      enabled: true,
+    });
+
+    const feishu = new FeishuClient(() => configManager.config.feishu);
+    const patchCardSpy = vi.spyOn(feishu, "patchCard").mockResolvedValue(undefined);
+    const feishuUser = new FeishuUserClient(() => configManager.config.feishu, storage);
+    const webSender = new FeishuWebSender(
+      dataDir,
+      () => configManager.config.feishuCopilot,
+      () => configManager.config.feishu.domain,
+    );
+    const ai = new AITriageClient(() => configManager.config.ai);
+    const bus = new EventBus(configManager, storage, feishu, ai);
+    const projectIndex = new LocalProjectIndex(storage, bus);
+    const investigator = new ProjectInvestigator(configManager, storage, projectIndex);
+    const linkResolver = new LinkResolverService(
+      () => configManager.config.ai,
+      () => configManager.config.aiCommand,
+      storage,
+    );
+    const copilot = new FeishuCopilotPlugin(
+      configManager,
+      storage,
+      bus,
+      feishu,
+      feishuUser,
+      webSender,
+      ai,
+      undefined,
+      investigator,
+      undefined,
+      linkResolver,
+    );
+
+    const nowIso = new Date().toISOString();
+    const draft: CopilotDraftRecord = storage.insertCopilotDraft({
+      feishuMessageId: "om_orig_20",
+      chatId: "oc_it_oncall",
+      chatName: "示例布局方案讨论",
+      chatType: "group",
+      senderId: "ou_sender_2",
+      senderName: "示例同事乙",
+      originalText: "layoutOptions的分模式处理，辛苦看下代码里现在是怎么读表的",
+      messageCreatedAt: nowIso,
+      urgency: "normal",
+      aiSummary: "demo-server 里未找到 layoutOptions 读取逻辑",
+      aiReason: "🔍 已自动查本地工程 demo-server（2步）",
+      suggestedReply: "我在 demo-server 里没找到 layoutOptions，麻烦确认下在哪？",
+      suggestedReaction: "",
+      editedReply: "",
+      cardMessageId: "om_card_20",
+      replyMessageId: "",
+      reactionSent: "",
+      status: "pending",
+      digestState: "none",
+      errorMessage: "",
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    });
+
+    return {
+      storage,
+      copilot,
+      investigator,
+      linkResolver,
+      ai,
+      patchCardSpy,
+      draft,
+      recA,
+      recB,
+    };
+  }
+
+  afterEach(() => {
+    for (const s of storages.splice(0)) {
+      try {
+        s.close();
+      } catch {
+        // ignore
+      }
+    }
+    for (const d of tmpDirs.splice(0)) {
+      fs.rmSync(d, { recursive: true, force: true });
+    }
+  });
+
+  it("supports Card 2.0 open_refine -> close_refine -> submit_refine switching project and patching card", async () => {
+    const { copilot, investigator, patchCardSpy, draft, recB } = setupHarness();
+
+    // Default card is compact (no refine form yet)
+    const compactCard = FeishuClient.buildCopilotDraftCard(draft, "feishu");
+    expect(JSON.stringify(compactCard)).toContain('"action":"open_refine"');
+    expect(JSON.stringify(compactCard)).not.toContain("copilot_refine_form_");
+
+    // Clicking open_refine returns top-level refine form with available projects (no collapsible_panel nesting)
+    const openRes = await copilot.handleCardAction({
+      operator: { open_id: "ou_owner_1" },
+      action: { value: { action: "open_refine", draftId: String(draft.id) } },
+      context: { open_message_id: "om_card_20" },
+    });
+    const expandedCard = (openRes.card as { data?: { body?: { elements?: Array<{ tag?: string; name?: string }> } } })?.data;
+    const expandedJson = JSON.stringify(expandedCard);
+    expect(expandedJson).toContain("copilot_refine_form_");
+    expect(expandedJson).toContain(`project:${recB.id}`);
+    expect(expandedJson).not.toContain('"tag":"collapsible_panel"');
+
+    // Empty submit warns cleanly
+    const emptySubmit = await copilot.handleCardAction({
+      operator: { open_id: "ou_owner_1" },
+      action: {
+        name: `btn_refine_${draft.id}`,
+        form_value: { refine_project: "auto", refine_instruction: "   " },
+      },
+      context: { open_message_id: "om_card_20" },
+    });
+    expect((emptySubmit.toast as { type?: string } | undefined)?.type).toBe("warning");
+
+    // Submit with explicit project Client_Demo + follow-up instruction
+    const invSpy = vi.spyOn(investigator, "investigate").mockResolvedValue({
+      ok: true,
+      engineUsed: "openai_tools",
+      projectsInspected: [{ id: recB.id, name: recB.name, rootPath: recB.rootPath }],
+      summary: "Client_Demo 的 LayoutOptionsManager 按全局表读取，加 layout_type 字段即可兼容",
+      analysis: "定位到 LayoutOptionsManager.cpp:88",
+      locations: [
+        {
+          project: recB.name,
+          relPath: "Source/LayoutOptionsManager.cpp",
+          absPath: path.join(recB.rootPath, "Source/LayoutOptionsManager.cpp"),
+          line: 88,
+          reason: "读取配表",
+        },
+      ],
+      suggestedReply: "查了下 Client_Demo 的 LayoutOptionsManager，加 layout_type 字段不拆表没问题，默认 0 兼容旧数据。",
+      steps: [{ tool: "search_code", argsSummary: "LayoutOptions", resultSummary: "命中 3 处" }],
+      durationMs: 120,
+    });
+
+    const submitRes = await copilot.handleCardAction({
+      operator: { open_id: "ou_owner_1" },
+      action: {
+        name: `btn_refine_${draft.id}`,
+        form_value: {
+          refine_project: `project:${recB.id}`,
+          refine_instruction: "找错工程了，查下 Client_Demo 里怎么读 LayoutOptions 的",
+        },
+      },
+      context: { open_message_id: "om_card_20" },
+    });
+    expect((submitRes.toast as { type?: string } | undefined)?.type).toBe("info");
+    expect(JSON.stringify(submitRes.card)).not.toContain("copilot_refine_form_");
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(invSpy).toHaveBeenCalledTimes(1);
+    expect(invSpy.mock.calls[0][0].projectIds).toEqual([recB.id]);
+    expect(invSpy.mock.calls[0][0].userGuidance).toContain("找错工程了");
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("handles Bot DM direct quote-reply to a draft card with owner guard and deduplication", async () => {
+    const { storage, copilot, investigator, patchCardSpy, draft, recB } = setupHarness();
+    const invSpy = vi.spyOn(investigator, "investigate").mockResolvedValue({
+      ok: true,
+      engineUsed: "openai_tools",
+      projectsInspected: [{ id: recB.id, name: recB.name, rootPath: recB.rootPath }],
+      summary: "已改查 Client_Demo：LayoutOptions 在客户端表管理器读取",
+      analysis: "找到读取逻辑",
+      locations: [],
+      suggestedReply: "刚改查了下客户端代码，LayoutOptions 不拆表加字段的方案可以，我们这边配合改下读取。",
+      steps: [{ tool: "find_files", argsSummary: "LayoutOptions", resultSummary: "命中 1 个文件" }],
+      durationMs: 80,
+    });
+
+    // Non-owner quote-reply must be ignored
+    await copilot.handleWsMessageReceive({
+      sender: { sender_id: { open_id: "ou_stranger" }, sender_type: "user" },
+      message: {
+        message_id: "om_followup_bad",
+        chat_id: "oc_bot_dm",
+        chat_type: "p2p",
+        parent_id: "om_card_20",
+        message_type: "text",
+        content: JSON.stringify({ text: "帮我查 Client_Demo" }),
+      },
+    });
+    expect(invSpy).not.toHaveBeenCalled();
+
+    // Owner quote-reply to the draft card -> refines draft in-place
+    const ownerEvent = {
+      sender: { sender_id: { open_id: "ou_owner_1" }, sender_type: "user" },
+      message: {
+        message_id: "om_followup_ok_1",
+        chat_id: "oc_bot_dm",
+        chat_type: "p2p",
+        parent_id: "om_card_20",
+        message_type: "text",
+        content: JSON.stringify({ text: "找错了，查下 Client_Demo 工程的 LayoutOptions" }),
+      },
+    };
+    await copilot.handleWsMessageReceive(ownerEvent);
+    expect(invSpy).toHaveBeenCalledTimes(1);
+    expect(invSpy.mock.calls[0][0].projectIds).toEqual([recB.id]);
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+
+    const updated = storage.getCopilotDraft(draft.id)!;
+    expect(updated.suggestedReply).toContain("客户端代码");
+    expect(updated.aiReason).toContain("💬 已按指示重查工程 Client_Demo");
+
+    // Duplicate delivery (e.g. polling fallback seeing same message_id) is cleanly deduplicated
+    await copilot.handleWsMessageReceive(ownerEvent);
+    expect(invSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("supports contextual AI rewrite and follow-up link resolution in refineDraft", async () => {
+    const { copilot, ai, linkResolver, draft } = setupHarness();
+    const draftSpy = vi.spyOn(ai, "draftFeishuReply").mockResolvedValue({
+      shouldNotify: true,
+      urgency: "normal",
+      summary: "已按用户指示直接回复测试通过",
+      suggestedReply: "刚在 Windows 跑完脚本了，1000 个包 0 丢包，平均延迟 21ms。",
+      suggestedReaction: "",
+      reason: "改写完成",
+    });
+
+    const rewriteRes = await copilot.refineDraft(draft.id, {
+      instruction: "不用查工程，直接回复他我已经在 Windows 跑完 0 丢包",
+      source: "web",
+    });
+    expect(rewriteRes.action).toBe("rewrite");
+    expect(draftSpy).toHaveBeenCalledTimes(1);
+    expect(draftSpy.mock.calls[0][0].extraInstruction).toContain("上一版草稿回复");
+    expect(rewriteRes.draft.suggestedReply).toContain("0 丢包");
+
+    const linkSpy = vi.spyOn(linkResolver, "resolveLinks").mockResolvedValue({
+      engineUsed: "codex_cli",
+      fromCacheCount: 0,
+      resolvedCount: 1,
+      failedCount: 0,
+      results: [
+        {
+          url: "https://acme.feishu.cn/docx/FollowupDoc1",
+          normalizedUrl: normalizeLinkCacheKey("https://acme.feishu.cn/docx/FollowupDoc1"),
+          title: "列表 LayoutOptions 字段方案",
+          sourceType: "飞书云文档",
+          summary: "明确新增 layout_type=1 表示 列表 模式。",
+          keyPoints: ["layout_type=1 为 列表"],
+          actionItems: [],
+          toolUsed: "lark-cli",
+          engine: "codex_cli",
+          cached: false,
+          ok: true,
+          resolvedAt: new Date().toISOString(),
+        },
+      ],
+    });
+
+    const linkRes = await copilot.refineDraft(draft.id, {
+      instruction: "顺便看下这个文档 https://acme.feishu.cn/docx/FollowupDoc1 再回答",
+      source: "web",
+    });
+    expect(linkRes.action).toBe("resolve_links");
+    expect(linkSpy).toHaveBeenCalledTimes(1);
+    expect(linkRes.draft.aiReason).toContain("列表 LayoutOptions 字段方案");
+  });
+});

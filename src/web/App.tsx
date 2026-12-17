@@ -63,6 +63,7 @@ export function App() {
   const [copilotSignal, setCopilotSignal] = useState(0);
   const [memorySignal, setMemorySignal] = useState(0);
   const [aiCommandSignal, setAiCommandSignal] = useState(0);
+  const [meegoSignal, setMeegoSignal] = useState(0);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [dark, setDark] = useState(() => {
     try {
@@ -160,6 +161,7 @@ export function App() {
         setCopilotSignal((n) => n + 1);
         setMemorySignal((n) => n + 1);
         setAiCommandSignal((n) => n + 1);
+        setMeegoSignal((n) => n + 1);
       }
     });
     es.addEventListener("event", () => {
@@ -175,6 +177,10 @@ export function App() {
     });
     es.addEventListener("ai_command", () => {
       setAiCommandSignal((n) => n + 1);
+    });
+    es.addEventListener("meego", () => {
+      void loadStatus();
+      setMeegoSignal((n) => n + 1);
     });
     es.onerror = () => {
       hadDisconnectRef.current = true;
@@ -253,6 +259,7 @@ export function App() {
               <PluginsPage
                 overview={overview}
                 config={config}
+                meegoSignal={meegoSignal}
                 onReload={reloadApp}
                 onToast={pushToast}
               />

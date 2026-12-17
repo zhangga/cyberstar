@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  Bot,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -20,7 +21,9 @@ import type {
   AiCommandCommitMode,
   AiCommandCounts,
   AiCommandEngine,
+  AiCommandExecutionPolicy,
   AiCommandRecord,
+  AiCommandTaskMode,
   CopilotDraftRecord,
   LocalProjectRecord,
   SafeAppConfig,
@@ -32,8 +35,9 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 const STATUS_META: Record<string, { label: string; tone: string }> = {
   queued: { label: "排队中", tone: "standby" },
   running: { label: "执行中", tone: "standby" },
-  awaiting_confirm: { label: "待确认提交", tone: "high" },
+  awaiting_confirm: { label: "待确认", tone: "high" },
   committing: { label: "提交中", tone: "standby" },
+  executing: { label: "动作执行中", tone: "standby" },
   committed: { label: "已提交", tone: "live" },
   completed: { label: "已完成", tone: "forwarded" },
   reverted: { label: "已撤销", tone: "filtered" },
@@ -65,19 +69,24 @@ export function AiCommandPage({
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [expandedDiff, setExpandedDiff] = useState<Record<number, boolean>>({});
   const [commitMsgMap, setCommitMsgMap] = useState<Record<number, string>>({});
+  const [actionNoteMap, setActionNoteMap] = useState<Record<number, string>>({});
   const [replyTextMap, setReplyTextMap] = useState<Record<number, string>>({});
+  const [followupTextMap, setFollowupTextMap] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<
     | null
     | { type: "clear" }
     | { type: "commit-push"; cmd: AiCommandRecord }
+    | { type: "execute-action"; cmd: AiCommandRecord }
     | { type: "revert"; cmd: AiCommandRecord }
   >(null);
   const dirtyCommitIdsRef = useRef<Set<number>>(new Set());
+  const dirtyActionNoteIdsRef = useRef<Set<number>>(new Set());
   const dirtyReplyIdsRef = useRef<Set<number>>(new Set());
 
   // Manual trigger / test form
   const [cmdText, setCmdText] = useState("");
+  const [selectedTaskMode, setSelectedTaskMode] = useState<"auto" | AiCommandTaskMode>("auto");
   const [selectedProjectId, setSelectedProjectId] = useState<number>(0);
   const [selectedDraftId, setSelectedDraftId] = useState<number>(0);
   const [sendCard, setSendCard] = useState(true);
@@ -87,7 +96,12 @@ export function AiCommandPage({
   const [prefix, setPrefix] = useState("/ai");
   const [engine, setEngine] = useState<AiCommandEngine>("codex_cli");
   const [commitMode, setCommitMode] = useState<AiCommandCommitMode>("confirm_before_commit");
+  const [executionPolicy, setExecutionPolicy] =
+    useState<AiCommandExecutionPolicy>("confirm_before_write");
+  const [enableFullLocalCapabilities, setEnableFullLocalCapabilities] = useState(true);
   const [allowDirectCommitKeyword, setAllowDirectCommitKeyword] = useState(false);
+  const [allowExternalActionExecution, setAllowExternalActionExecution] = useState(true);
+  const [allowBareBotDm, setAllowBareBotDm] = useState(true);
   const [timeoutSeconds, setTimeoutSeconds] = useState(300);
   const [lookbackMinutes, setLookbackMinutes] = useState(15);
   const [codexModel, setCodexModel] = useState("");
@@ -101,7 +115,11 @@ export function AiCommandPage({
     setPrefix(c.prefix || "/ai");
     setEngine(c.engine);
     setCommitMode(c.commitMode);
+    setExecutionPolicy(c.executionPolicy ?? "confirm_before_write");
+    setEnableFullLocalCapabilities(c.enableFullLocalCapabilities ?? true);
     setAllowDirectCommitKeyword(c.allowDirectCommitKeyword);
+    setAllowExternalActionExecution(c.allowExternalActionExecution ?? true);
+    setAllowBareBotDm(c.allowBareBotDm ?? true);
     setTimeoutSeconds(c.timeoutSeconds);
     setLookbackMinutes(c.lookbackMinutes);
     setCodexModel(c.codexModel);
@@ -132,6 +150,20 @@ export function AiCommandPage({
         }
         for (const id of Array.from(dirtyCommitIdsRef.current)) {
           if (!liveIds.has(id)) dirtyCommitIdsRef.current.delete(id);
+        }
+        return next;
+      });
+      setActionNoteMap((prev) => {
+        const next: Record<number, string> = {};
+        for (const item of cmdRes.items) {
+          if (dirtyActionNoteIdsRef.current.has(item.id) && item.id in prev) {
+            next[item.id] = prev[item.id];
+          } else if (item.actionUserNote) {
+            next[item.id] = item.actionUserNote;
+          }
+        }
+        for (const id of Array.from(dirtyActionNoteIdsRef.current)) {
+          if (!liveIds.has(id)) dirtyActionNoteIdsRef.current.delete(id);
         }
         return next;
       });
@@ -187,7 +219,11 @@ export function AiCommandPage({
           prefix: prefix.trim() || "/ai",
           engine,
           commitMode,
+          executionPolicy,
+          enableFullLocalCapabilities,
           allowDirectCommitKeyword,
+          allowExternalActionExecution,
+          allowBareBotDm,
           timeoutSeconds: Math.max(30, Math.min(1800, Number(timeoutSeconds) || 300)),
           lookbackMinutes: Math.max(1, Math.min(120, Number(lookbackMinutes) || 15)),
           codexModel: codexModel.trim(),
@@ -214,12 +250,72 @@ export function AiCommandPage({
     try {
       const res = await api.runAiCommand({
         rawText: cmdText.trim(),
-        projectId: selectedProjectId || undefined,
+        projectId: selectedTaskMode === "action" ? undefined : selectedProjectId || undefined,
         linkedDraftId: selectedDraftId || undefined,
+        taskMode: selectedTaskMode,
         sendCard,
       });
       setCmdText("");
-      onToast(`已派发 /ai 任务 #${res.item.id}（${ENGINE_LABELS[res.item.engine]}）`, "ok");
+      onToast(
+        `已派发${res.item.taskMode === "action" ? "动作规划" : "代码"}任务 #${res.item.id}（${ENGINE_LABELS[res.item.engine]}）`,
+        "ok",
+      );
+      await loadData();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleExecuteAction(cmd: AiCommandRecord) {
+    setBusy(`exec-${cmd.id}`);
+    try {
+      const userNote = (actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? "").trim();
+      const res = await api.executeAiCommandAction(cmd.id, { userNote });
+      dirtyActionNoteIdsRef.current.delete(cmd.id);
+      onToast(
+        res.item.actionExecuted
+          ? `任务 #${cmd.id} 已确认执行并验收：${res.item.summary}`
+          : res.item.errorMessage || `任务 #${cmd.id} 执行未完成`,
+        res.item.actionExecuted ? "ok" : "err",
+      );
+      await loadData();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadData();
+    } finally {
+      setBusy(null);
+      setConfirmState(null);
+    }
+  }
+
+  async function handleReplanAction(cmd: AiCommandRecord) {
+    setBusy(`replan-${cmd.id}`);
+    try {
+      const userNote = (actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? "").trim();
+      await api.replanAiCommandAction(cmd.id, { userNote });
+      dirtyActionNoteIdsRef.current.delete(cmd.id);
+      onToast(`已按补充要求重新调研拟定任务 #${cmd.id}`, "ok");
+      await loadData();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleFollowup(cmd: AiCommandRecord) {
+    const message = (followupTextMap[cmd.id] ?? "").trim();
+    if (!message) return;
+    setBusy(`followup-${cmd.id}`);
+    try {
+      const res = await api.followupAiCommand(cmd.id, message);
+      setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: "" }));
+      onToast(
+        `已向任务 #${cmd.id} 派发第 ${res.item.turnCount} 轮追问${cmd.agentSessionId ? "（自动 Resume 原会话）" : ""}`,
+        "ok",
+      );
       await loadData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -324,8 +420,10 @@ export function AiCommandPage({
     try {
       const res = await api.clearAiCommands();
       dirtyCommitIdsRef.current.clear();
+      dirtyActionNoteIdsRef.current.clear();
       dirtyReplyIdsRef.current.clear();
       setCommitMsgMap({});
+      setActionNoteMap({});
       setReplyTextMap({});
       setExpandedDiff({});
       onToast(`已清空 ${res.deleted} 条 /ai 任务历史`, "ok");
@@ -345,11 +443,12 @@ export function AiCommandPage({
         <div>
           <div className="flex items-center gap-2">
             <Terminal className="h-6 w-6 text-emerald-600" />
-            <h1 className="text-2xl font-bold tracking-tight">/ai 聊天指令与代码自动修复</h1>
+            <h1 className="text-2xl font-bold tracking-tight">/ai 聊天指令 · 代码修复与动作代执行</h1>
           </div>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            你在任意飞书会话（机器人私聊、群聊、单聊）发送以 <code>{prefix || "/ai"}</code>{" "}
-            开头的消息，CyberStar 自动关联副驾定位上下文、调用本地代码引擎改代码并跑验证，结果与 Diff 卡片私发给你确认提交（支持 Git / SVN）。
+            在飞书机器人私聊直接发消息（或在任意会话发 <code>{prefix || "/ai"}</code>），CyberStar
+            自动分流：<strong>表格/办公动作</strong>先只读核验拟定方案 → 卡片确认后再实际写入验收；
+            <strong>本地工程代码任务</strong>改代码验证 → 卡片审查 Diff 后再 Commit/Push。
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
@@ -376,7 +475,7 @@ export function AiCommandPage({
       {/* KPI Strip */}
       <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
         <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">待确认提交</div>
+          <div className="text-xs text-zinc-500">待确认执行 / 提交</div>
           <div className="mt-1 text-2xl font-bold text-amber-600">{counts?.awaitingConfirm ?? 0}</div>
         </div>
         <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
@@ -408,13 +507,28 @@ export function AiCommandPage({
           </p>
 
           <form onSubmit={handleRunCommand} className="mt-4 space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="grid gap-3 sm:grid-cols-3">
               <div>
-                <label className="mb-1 block text-xs font-medium">指定本地工程（可选）</label>
+                <label className="mb-1 block text-xs font-medium">任务模式</label>
+                <select
+                  value={selectedTaskMode}
+                  onChange={(e) =>
+                    setSelectedTaskMode(e.target.value as "auto" | AiCommandTaskMode)
+                  }
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="auto">自动识别（推荐）</option>
+                  <option value="action">表格/办公动作（先方案后确认写入）</option>
+                  <option value="code">本地工程代码修复（Diff 确认提交）</option>
+                </select>
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">指定本地工程（代码模式可选）</label>
                 <select
                   value={selectedProjectId}
+                  disabled={selectedTaskMode === "action"}
                   onChange={(e) => setSelectedProjectId(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950"
                 >
                   <option value={0}>自动匹配关联工程</option>
                   {projects.map((p) => (
@@ -516,12 +630,45 @@ export function AiCommandPage({
                   onChange={(e) => setEngine(e.target.value as AiCommandEngine)}
                   className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
                 >
-                  <option value="codex_cli">Codex CLI（codex exec，推荐）</option>
-                  <option value="agy_cli">Antigravity CLI（agy --mode accept-edits）</option>
-                  <option value="openai_tools">CyberStar 已配 OpenAI 模型 + 本地编辑工具</option>
+                  <option value="codex_cli">Codex CLI（codex exec，全能力推荐）</option>
+                  <option value="agy_cli">Antigravity CLI（agy --mode auto）</option>
+                  <option value="openai_tools">OpenAI API + 本地代码工具</option>
                 </select>
               </div>
             </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-medium">
+                外部动作执行策略（表格 / 文档 / 浏览器 / 桌面）
+              </label>
+              <select
+                value={executionPolicy}
+                onChange={(e) => setExecutionPolicy(e.target.value as AiCommandExecutionPolicy)}
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+              >
+                <option value="confirm_before_write">
+                  写前确认模式（推荐）：先只读调研拟定方案 → 本人点击确认后再写入并回读验收
+                </option>
+                <option value="autonomous">
+                  全自主模式（对齐本地 CLI）：单轮端到端直接调动本机全部工具完成并回读验收
+                </option>
+              </select>
+            </div>
+
+            <label className="flex items-start gap-2 rounded-lg border border-violet-200/80 bg-violet-50/50 p-2.5 text-xs text-zinc-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-zinc-200">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={enableFullLocalCapabilities}
+                onChange={(e) => setEnableFullLocalCapabilities(e.target.checked)}
+              />
+              <span>
+                <strong>对齐本机 CLI 全能力（推荐开启）：</strong>允许 Codex / AGY 完整使用本机已装{" "}
+                <code>Skills</code>、<code>MCP</code>、<code>lark-cli</code> / <code>bytedcli</code> /{" "}
+                <code>gamecli</code>、浏览器自动化（<code>agent-browser</code> / <code>browser_use</code>）与桌面操作（
+                <code>computer_use</code>）；关闭后退回受限 <code>workspace-write</code> 沙箱
+              </span>
+            </label>
 
             <div>
               <label className="mb-1 block text-xs font-medium">修改代码后的提交策略</label>
@@ -550,8 +697,33 @@ export function AiCommandPage({
                 onChange={(e) => setAllowDirectCommitKeyword(e.target.checked)}
               />
               <span>
-                <strong>关键词快捷放行：</strong>当我在 <code>{prefix || "/ai"}</code>{" "}
+                <strong>关键词快捷放行（仅限代码模式）：</strong>当我在 <code>{prefix || "/ai"}</code>{" "}
                 指令里明确写「直接提交 / 自动提交 / 直接push」时，允许跳过卡片确认直接执行提交并推送
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-2.5 text-xs text-zinc-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-zinc-200">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={allowExternalActionExecution}
+                onChange={(e) => setAllowExternalActionExecution(e.target.checked)}
+              />
+              <span>
+                <strong>确认后执行外部动作 / 代写飞书表格：</strong>允许 Agent
+                在只读核验并经你本人点击确认卡片后，调用本机 CLI（如 <code>lark-cli</code>）代为更新飞书多维表格、文档、任务或内部单据（写入前强制人工确认，绝不自动写入）
+              </span>
+            </label>
+
+            <label className="flex items-start gap-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-2.5 text-xs text-zinc-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-zinc-200">
+              <input
+                type="checkbox"
+                className="mt-0.5"
+                checked={allowBareBotDm}
+                onChange={(e) => setAllowBareBotDm(e.target.checked)}
+              />
+              <span>
+                <strong>机器人私聊免前缀直聊：</strong>在 CyberStar 机器人 1 对 1 私聊窗口中，本人直接发送任务或转发带表格链接的消息即可触发（无需手打 <code>{prefix || "/ai"}</code> 前缀；群聊与其他私聊仍严格要求前缀）
               </span>
             </label>
 
@@ -627,13 +799,13 @@ export function AiCommandPage({
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <GitCommitHorizontal className="h-4 w-4 text-emerald-600" />
-            <h2 className="text-base font-semibold">/ai 任务记录与 Diff 审查</h2>
+            <h2 className="text-base font-semibold">/ai 任务记录 · 方案确认与 Diff 审查</h2>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             {(
               [
                 ["all", "全部"],
-                ["awaiting_confirm", "待确认提交"],
+                ["awaiting_confirm", "待确认"],
                 ["running", "执行中"],
                 ["committed", "已提交"],
                 ["completed", "已完成"],
@@ -693,17 +865,32 @@ export function AiCommandPage({
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="font-mono text-xs font-bold text-zinc-500">#{cmd.id}</span>
                       <Badge tone={meta.tone}>{meta.label}</Badge>
-                      {cmd.projectName && (
-                        <Badge tone="neutral">
+                      {cmd.taskMode === "action" ? (
+                        <Badge tone="live">
                           <span className="inline-flex items-center gap-1">
-                            <GitBranch className="h-3 w-3" />
-                            {cmd.projectName}
-                            {cmd.vcsBranch ? ` · ${cmd.vcsBranch}` : ""}
-                            {cmd.vcsType !== "none" ? ` (${cmd.vcsType})` : ""}
+                            <Bot className="h-3 w-3" />
+                            表格/动作执行
+                            {cmd.actionExecuted ? " · 已验收" : ""}
                           </span>
                         </Badge>
+                      ) : (
+                        cmd.projectName && (
+                          <Badge tone="neutral">
+                            <span className="inline-flex items-center gap-1">
+                              <GitBranch className="h-3 w-3" />
+                              {cmd.projectName}
+                              {cmd.vcsBranch ? ` · ${cmd.vcsBranch}` : ""}
+                              {cmd.vcsType !== "none" ? ` (${cmd.vcsType})` : ""}
+                            </span>
+                          </Badge>
+                        )
                       )}
                       <Badge tone="neutral">{ENGINE_LABELS[cmd.engine] ?? cmd.engine}</Badge>
+                      {(cmd.turnCount > 1 || cmd.agentSessionId) && (
+                        <Badge tone="standby">
+                          {cmd.turnCount > 1 ? `多轮会话 · 第 ${cmd.turnCount} 轮` : "可续聊会话"}
+                        </Badge>
+                      )}
                       {cmd.linkedDraftId > 0 && (
                         <Badge tone="standby">关联草稿 #{cmd.linkedDraftId}</Badge>
                       )}
@@ -736,6 +923,12 @@ export function AiCommandPage({
                     {cmd.analysis && (
                       <div className="whitespace-pre-wrap rounded-lg bg-white/80 p-2.5 text-[11px] leading-relaxed text-zinc-700 dark:bg-zinc-900/70 dark:text-zinc-300">
                         {cmd.analysis}
+                      </div>
+                    )}
+                    {cmd.taskMode === "action" && cmd.actionExecutionResult && (
+                      <div className="whitespace-pre-wrap rounded-lg border border-emerald-200/70 bg-emerald-50/50 p-2.5 text-[11px] leading-relaxed text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
+                        <div className="mb-1 font-semibold">✅ 执行与回读结果：</div>
+                        {cmd.actionExecutionResult}
                       </div>
                     )}
                     {cmd.verification && (
@@ -793,8 +986,147 @@ export function AiCommandPage({
                     </div>
                   )}
 
+                  {/* Structured Action Plan & Confirmation Area (action mode) */}
+                  {cmd.taskMode === "action" && cmd.actionPlan && (
+                    <div className="mt-3 space-y-2.5 rounded-lg border border-amber-200/80 bg-amber-50/40 p-3 dark:border-amber-500/30 dark:bg-amber-500/10">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="text-xs font-semibold text-amber-900 dark:text-amber-200">
+                          📋 拟执行方案：{cmd.actionPlan.title}
+                        </div>
+                        <div className="flex items-center gap-1.5">
+                          <Badge
+                            tone={
+                              cmd.actionPlan.riskLevel === "high"
+                                ? "error"
+                                : cmd.actionPlan.riskLevel === "low"
+                                  ? "live"
+                                  : "high"
+                            }
+                          >
+                            {cmd.actionPlan.riskLevel === "high"
+                              ? "高风险"
+                              : cmd.actionPlan.riskLevel === "low"
+                                ? "低风险"
+                                : "中风险"}
+                          </Badge>
+                          {cmd.actionPlan.toolHint && (
+                            <Badge tone="neutral">{cmd.actionPlan.toolHint}</Badge>
+                          )}
+                        </div>
+                      </div>
+
+                      {cmd.actionPlan.targetSummary && (
+                        <div className="text-[11px] text-zinc-700 dark:text-zinc-300">
+                          <span className="font-semibold">目标对象：</span>
+                          {cmd.actionPlan.targetSummary}
+                        </div>
+                      )}
+
+                      {cmd.actionPlan.changes.length > 0 && (
+                        <div className="overflow-x-auto rounded-md border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
+                          <table className="w-full text-left text-[11px]">
+                            <thead className="bg-zinc-50 text-zinc-500 dark:bg-zinc-800/70 dark:text-zinc-400">
+                              <tr>
+                                <th className="px-2.5 py-1.5 font-medium">项目</th>
+                                <th className="px-2.5 py-1.5 font-medium">变更前</th>
+                                <th className="px-2.5 py-1.5 font-medium">拟变更后</th>
+                                <th className="px-2.5 py-1.5 font-medium">核验依据</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                              {cmd.actionPlan.changes.map((ch, idx) => (
+                                <tr key={`${ch.item}-${idx}`}>
+                                  <td className="px-2.5 py-1.5 font-medium text-zinc-800 dark:text-zinc-100">
+                                    {ch.item}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 font-mono text-zinc-500">
+                                    {ch.before || "-"}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                                    {ch.after}
+                                  </td>
+                                  <td className="px-2.5 py-1.5 text-zinc-600 dark:text-zinc-400">
+                                    {ch.reason || "-"}
+                                  </td>
+                                </tr>
+                              ))}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {cmd.actionPlan.executionSteps.length > 0 && (
+                        <div className="text-[11px] text-zinc-700 dark:text-zinc-300">
+                          <div className="font-semibold">执行步骤：</div>
+                          <ol className="mt-0.5 list-decimal space-y-0.5 pl-4">
+                            {cmd.actionPlan.executionSteps.map((st, idx) => (
+                              <li key={idx}>{st}</li>
+                            ))}
+                          </ol>
+                        </div>
+                      )}
+
+                      {cmd.actionPlan.warnings.length > 0 && (
+                        <div className="rounded bg-amber-100/70 px-2.5 py-1.5 text-[11px] text-amber-900 dark:bg-amber-500/20 dark:text-amber-200">
+                          ⚠️ 注意：{cmd.actionPlan.warnings.join("；")}
+                        </div>
+                      )}
+
+                      {cmd.status === "awaiting_confirm" && !cmd.actionExecuted && (
+                        <div className="space-y-2 pt-1">
+                          <div>
+                            <label className="mb-1 block text-[11px] font-semibold text-amber-800 dark:text-amber-300">
+                              可选：补充微调意见（留空则严格按上述方案执行）
+                            </label>
+                            <input
+                              value={actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? ""}
+                              onChange={(e) => {
+                                dirtyActionNoteIdsRef.current.add(cmd.id);
+                                setActionNoteMap((prev) => ({
+                                  ...prev,
+                                  [cmd.id]: e.target.value,
+                                }));
+                              }}
+                              placeholder="例如：DEMO-002 改成计划归还，其余确认继续使用"
+                              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
+                            />
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => setConfirmState({ type: "execute-action", cmd })}
+                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                            >
+                              <CheckCircle2 className="h-3.5 w-3.5" />
+                              确认并执行（实际写入）
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => void handleReplanAction(cmd)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                            >
+                              <RefreshCw className="h-3.5 w-3.5" />
+                              按补充意见重新拟定
+                            </button>
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => void handleCancel(cmd)}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                            >
+                              <Square className="h-3 w-3" />
+                              取消不执行
+                            </button>
+                          </div>
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Commit Confirmation Area */}
-                  {cmd.status === "awaiting_confirm" && cmd.changedFiles.length > 0 && (
+                  {cmd.taskMode !== "action" && cmd.status === "awaiting_confirm" && cmd.changedFiles.length > 0 && (
                     <div className="mt-3 space-y-2 rounded-lg border border-amber-200/80 bg-amber-50/40 p-3 dark:border-amber-500/30 dark:bg-amber-500/10">
                       {cmd.vcsType !== "none" && (
                         <div>
@@ -893,9 +1225,19 @@ export function AiCommandPage({
                     </div>
                   )}
 
-                  {/* Running / Failed Controls */}
-                  {(cmd.status === "queued" || cmd.status === "running") && (
-                    <div className="mt-3">
+                  {/* Running / Executing / Failed Controls */}
+                  {(cmd.status === "queued" || cmd.status === "running" || cmd.status === "executing") && (
+                    <div className="mt-3 space-y-2">
+                      {cmd.progressLog && (
+                        <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
+                          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
+                            实时执行进度
+                          </div>
+                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-emerald-300">
+                            {cmd.progressLog}
+                          </pre>
+                        </div>
+                      )}
                       <button
                         type="button"
                         disabled={busy !== null}
@@ -903,13 +1245,67 @@ export function AiCommandPage({
                         className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
                       >
                         <Square className="h-3 w-3" />
-                        取消任务
+                        {cmd.status === "executing" ? "取消执行" : "取消任务"}
+                      </button>
+                    </div>
+                  )}
+
+                  {/* Inline Multi-Turn Follow-up (Resume Session) */}
+                  {(cmd.status === "awaiting_confirm" ||
+                    cmd.status === "completed" ||
+                    cmd.status === "committed" ||
+                    cmd.status === "failed" ||
+                    cmd.status === "cancelled") && (
+                    <div className="mt-3 flex flex-col gap-2 rounded-lg border border-zinc-200 bg-white p-2.5 sm:flex-row sm:items-center dark:border-zinc-800 dark:bg-zinc-900">
+                      <input
+                        value={followupTextMap[cmd.id] ?? ""}
+                        onChange={(e) =>
+                          setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                        }
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter" && !e.shiftKey) {
+                            e.preventDefault();
+                            if ((followupTextMap[cmd.id] ?? "").trim() && busy === null) {
+                              void handleFollowup(cmd);
+                            }
+                          }
+                        }}
+                        placeholder={
+                          cmd.agentSessionId
+                            ? "在同一会话中继续追问、微调或追加操作（自动 Resume 上下文）..."
+                            : "基于本任务上下文继续追问或追加操作..."
+                        }
+                        className="flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                      <button
+                        type="button"
+                        disabled={busy !== null || !(followupTextMap[cmd.id] ?? "").trim()}
+                        onClick={() => void handleFollowup(cmd)}
+                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
+                      >
+                        <Send className="h-3.5 w-3.5" />
+                        {busy === `followup-${cmd.id}`
+                          ? "派发中..."
+                          : cmd.agentSessionId
+                            ? "继续追问 (Resume)"
+                            : "继续追问"}
                       </button>
                     </div>
                   )}
 
                   {(cmd.status === "failed" || cmd.status === "cancelled") && (
                     <div className="mt-3 flex flex-wrap gap-2">
+                      {cmd.taskMode === "action" && cmd.actionPlan && !cmd.actionExecuted && (
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() => setConfirmState({ type: "execute-action", cmd })}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                        >
+                          <CheckCircle2 className="h-3.5 w-3.5" />
+                          重试执行已确认方案
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={busy !== null}
@@ -917,7 +1313,7 @@ export function AiCommandPage({
                         className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                       >
                         <RefreshCw className="h-3.5 w-3.5" />
-                        重新执行
+                        {cmd.taskMode === "action" ? "重新核验拟定" : "重新执行"}
                       </button>
                       {cmd.changedFiles.length > 0 && (
                         <button
@@ -941,38 +1337,45 @@ export function AiCommandPage({
 
       <ConfirmDialog
         open={confirmState !== null}
-        danger={confirmState?.type !== "commit-push"}
+        danger={confirmState?.type !== "commit-push" && confirmState?.type !== "execute-action"}
         title={
           confirmState?.type === "clear"
             ? "清空全部 /ai 任务历史？"
-            : confirmState?.type === "commit-push"
-              ? confirmState.cmd.vcsType === "svn"
-                ? `确认 SVN Commit 任务 #${confirmState.cmd.id}？`
-                : `确认 Commit 并 Push 任务 #${confirmState.cmd.id}？`
-              : confirmState?.type === "revert"
-                ? `确认撤销任务 #${confirmState.cmd.id} 的本地改动？`
-                : ""
+            : confirmState?.type === "execute-action"
+              ? `确认执行动作任务 #${confirmState.cmd.id}？`
+              : confirmState?.type === "commit-push"
+                ? confirmState.cmd.vcsType === "svn"
+                  ? `确认 SVN Commit 任务 #${confirmState.cmd.id}？`
+                  : `确认 Commit 并 Push 任务 #${confirmState.cmd.id}？`
+                : confirmState?.type === "revert"
+                  ? `确认撤销任务 #${confirmState.cmd.id} 的本地改动？`
+                  : ""
         }
         description={
           confirmState?.type === "clear"
             ? `将删除全部 ${counts?.total ?? commands.length} 条 /ai 任务记录，此操作不可撤销（不影响本地代码仓库）。`
-            : confirmState?.type === "commit-push"
-              ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(commitMsgMap[confirmState.cmd.id] ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n确认后将直接提交并推送到远端仓库。`
-              : confirmState?.type === "revert"
-                ? `将还原或清理任务 #${confirmState.cmd.id} 涉及的 ${confirmState.cmd.changedFiles.length} 个本地改动文件，未提交修改将被丢弃。`
-                : ""
+            : confirmState?.type === "execute-action"
+              ? `方案：${confirmState.cmd.actionPlan?.title || confirmState.cmd.summary}\n目标：${confirmState.cmd.actionPlan?.targetSummary || "目标资源"}\n变更数：${confirmState.cmd.actionPlan?.changes.length ?? 0} 项${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim() ? `\n补充微调：${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim()}` : ""}\n确认后将调用本地 Agent 实际写入并回读核验。`
+              : confirmState?.type === "commit-push"
+                ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(commitMsgMap[confirmState.cmd.id] ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n确认后将直接提交并推送到远端仓库。`
+                : confirmState?.type === "revert"
+                  ? `将还原或清理任务 #${confirmState.cmd.id} 涉及的 ${confirmState.cmd.changedFiles.length} 个本地改动文件，未提交修改将被丢弃。`
+                  : ""
         }
         confirmLabel={
           confirmState?.type === "clear"
             ? "确认清空"
-            : confirmState?.type === "commit-push"
-              ? confirmState.cmd.vcsType === "svn"
-                ? "确认 SVN Commit"
-                : "确认 Commit 并 Push"
-              : "确认撤销改动"
+            : confirmState?.type === "execute-action"
+              ? "确认并执行写入"
+              : confirmState?.type === "commit-push"
+                ? confirmState.cmd.vcsType === "svn"
+                  ? "确认 SVN Commit"
+                  : "确认 Commit 并 Push"
+                : "确认撤销改动"
         }
         busy={
           busy === "clear" ||
+          (confirmState?.type === "execute-action" && busy === `exec-${confirmState.cmd.id}`) ||
           (confirmState?.type === "commit-push" && busy === `commit-${confirmState.cmd.id}-push`) ||
           (confirmState?.type === "revert" && busy === `revert-${confirmState.cmd.id}`)
         }
@@ -980,6 +1383,7 @@ export function AiCommandPage({
         onConfirm={() => {
           if (!confirmState) return;
           if (confirmState.type === "clear") void handleClear();
+          else if (confirmState.type === "execute-action") void handleExecuteAction(confirmState.cmd);
           else if (confirmState.type === "commit-push") void handleCommit(confirmState.cmd, true);
           else if (confirmState.type === "revert") void handleRevert(confirmState.cmd);
         }}

@@ -24,19 +24,23 @@ import {
   XCircle,
 } from "lucide-react";
 import { FEISHU_REACTION_PRESETS, getFeishuReactionPreset } from "../../shared/reactions.js";
-import type {
-  AppUpgradeSessionView,
-  CopilotChatType,
-  CopilotDraftRecord,
-  CopilotRewriteStyle,
-  CopilotStatusResponse,
-  DaemonServiceStatus,
-  DeviceAuthSessionView,
-  FeishuCalendarEventItem,
-  ProjectInvestigationResult,
-  ReplyDeliveryMode,
-  SafeAppConfig,
-  WebBrowserChannel,
+import {
+  DEFAULT_AI_GENERATED_TAG,
+  type AppUpgradeSessionView,
+  type CopilotChatType,
+  type CopilotDraftRecord,
+  type CopilotRewriteStyle,
+  type CopilotStatusResponse,
+  type DaemonServiceStatus,
+  type DeviceAuthSessionView,
+  type DraftRefineMode,
+  type FeishuCalendarEventItem,
+  type LocalProjectRecord,
+  type ProjectInvestigationResult,
+  type ReplyDeliveryMode,
+  type ResolvedLinkSummary,
+  type SafeAppConfig,
+  type WebBrowserChannel,
 } from "../../shared/schemas.js";
 import { api, ApiError } from "../lib/api";
 import { Badge, Switch } from "../components/Badge";
@@ -86,6 +90,12 @@ export function CopilotPage({
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [editMap, setEditMap] = useState<Record<number, string>>({});
   const [investigateMap, setInvestigateMap] = useState<Record<number, ProjectInvestigationResult>>({});
+  const [linkResolveMap, setLinkResolveMap] = useState<
+    Record<number, { results: ResolvedLinkSummary[]; engineUsed: string; error?: string }>
+  >({});
+  const [localProjects, setLocalProjects] = useState<LocalProjectRecord[]>([]);
+  const [refineInputMap, setRefineInputMap] = useState<Record<number, string>>({});
+  const [refineProjectMap, setRefineProjectMap] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<"logout" | "clear-drafts" | null>(null);
   const dirtyEditIdsRef = useRef<Set<number>>(new Set());
@@ -123,6 +133,13 @@ export function CopilotPage({
   const [lookbackMinutes, setLookbackMinutes] = useState(60);
   const [maxNewDraftsPerScan, setMaxNewDraftsPerScan] = useState(5);
   const [wsCallbacksEnabled, setWsCallbacksEnabled] = useState(true);
+  const [enableImageRecognition, setEnableImageRecognition] = useState(true);
+  const [enableFileReading, setEnableFileReading] = useState(true);
+  const [enableHistorySearch, setEnableHistorySearch] = useState(true);
+  const [enableQuickNetworkProbe, setEnableQuickNetworkProbe] = useState(true);
+  const [enableLinkResolution, setEnableLinkResolution] = useState(true);
+  const [autoResolveInternalLinks, setAutoResolveInternalLinks] = useState(true);
+  const [linkResolverDomainsText, setLinkResolverDomainsText] = useState("");
   const [enableEmojiReactions, setEnableEmojiReactions] = useState(true);
   const [calendarAwareDrafts, setCalendarAwareDrafts] = useState(true);
   const [calendarPreview, setCalendarPreview] = useState<{
@@ -145,6 +162,8 @@ export function CopilotPage({
   const [webCdpUrl, setWebCdpUrl] = useState("");
   const [webHeadlessSend, setWebHeadlessSend] = useState(true);
   const [webAutoFillOnly, setWebAutoFillOnly] = useState(false);
+  const [appendAiGeneratedTag, setAppendAiGeneratedTag] = useState(true);
+  const [aiGeneratedTagText, setAiGeneratedTagText] = useState(DEFAULT_AI_GENERATED_TAG);
   const [systemPrompt, setSystemPrompt] = useState("");
 
   // Quick web-sender test form
@@ -218,6 +237,22 @@ export function CopilotPage({
   loadCopilotRef.current = loadCopilot;
 
   useEffect(() => {
+    if (!draftInboxOpen) return;
+    let active = true;
+    void api
+      .listLocalProjects()
+      .then((res) => {
+        if (active && Array.isArray(res?.items)) {
+          setLocalProjects(res.items.filter((p) => p.enabled));
+        }
+      })
+      .catch(() => null);
+    return () => {
+      active = false;
+    };
+  }, [draftInboxOpen]);
+
+  useEffect(() => {
     void loadCopilot();
   }, [loadCopilot, refreshSignal]);
 
@@ -236,6 +271,13 @@ export function CopilotPage({
     setLookbackMinutes(c.lookbackMinutes);
     setMaxNewDraftsPerScan(c.maxNewDraftsPerScan);
     setWsCallbacksEnabled(c.wsCallbacksEnabled);
+    setEnableImageRecognition(c.enableImageRecognition ?? true);
+    setEnableFileReading(c.enableFileReading ?? true);
+    setEnableHistorySearch(c.enableHistorySearch ?? true);
+    setEnableQuickNetworkProbe(c.enableQuickNetworkProbe ?? true);
+    setEnableLinkResolution(c.enableLinkResolution ?? true);
+    setAutoResolveInternalLinks(c.autoResolveInternalLinks ?? true);
+    setLinkResolverDomainsText((c.linkResolverDomains ?? []).join(", "));
     setEnableEmojiReactions(c.enableEmojiReactions ?? true);
     setCalendarAwareDrafts(c.calendarAwareDrafts ?? true);
     setReactionRecallEnabled(c.reactionRecallEnabled ?? true);
@@ -254,6 +296,8 @@ export function CopilotPage({
     setWebCdpUrl(c.webCdpUrl);
     setWebHeadlessSend(c.webHeadlessSend);
     setWebAutoFillOnly(c.webAutoFillOnly);
+    setAppendAiGeneratedTag(c.appendAiGeneratedTag ?? true);
+    setAiGeneratedTagText(c.aiGeneratedTagText || DEFAULT_AI_GENERATED_TAG);
     setSystemPrompt(c.systemPrompt);
   }, [config]);
 
@@ -731,9 +775,121 @@ export function CopilotPage({
       const res = await api.runAiCommand({
         rawText: `${prefix} #${d.id} 请结合草稿 #${d.id} 的定位结果，直接修复对应代码并运行编译/测试验证`,
         linkedDraftId: d.id,
+        taskMode: "code",
         sendCard: true,
       });
       onToast(`已派发 /ai 代码修复任务 #${res.item.id}，可在飞书或「/ai 代码助手」查看进度与 Diff`, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDispatchDraftActionPlan(d: CopilotDraftRecord) {
+    setBusy(`action-${d.id}`);
+    try {
+      const prefix = config?.aiCommand?.prefix || "/ai";
+      const res = await api.runAiCommand({
+        rawText: `${prefix} #${d.id} 请结合草稿 #${d.id} 中的消息和链接，先只读核验本人相关记录与本机信息，拟定待确认的执行方案（确认后再代为写入/更新）`,
+        linkedDraftId: d.id,
+        taskMode: "action",
+        sendCard: true,
+      });
+      onToast(
+        `已派发动作规划任务 #${res.item.id}：Agent 将先只读核验并推送确认卡片，经你确认后再实际写入`,
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleProbeDraft(d: CopilotDraftRecord) {
+    setBusy(`probe-${d.id}`);
+    try {
+      const res = await api.probeCopilotDraft(d.id);
+      dirtyEditIdsRef.current.delete(d.id);
+      setEditMap((prev) => ({ ...prev, [d.id]: res.draft.suggestedReply }));
+      onToast(
+        res.probe.ok
+          ? `探测完成并回填草稿：${res.probe.summary}`
+          : `探测异常：${res.probe.summary}`,
+        res.probe.ok ? "ok" : "err",
+      );
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleResolveDraftLinks(d: CopilotDraftRecord, forceRefresh = false) {
+    setBusy(`links-${d.id}`);
+    try {
+      const res = await api.resolveCopilotDraftLinks(d.id, { forceRefresh });
+      setLinkResolveMap((prev) => ({
+        ...prev,
+        [d.id]: {
+          results: res.results,
+          engineUsed: res.engineUsed,
+          error: res.error,
+        },
+      }));
+      if (res.resolvedCount > 0) {
+        dirtyEditIdsRef.current.delete(d.id);
+        setEditMap((prev) => ({ ...prev, [d.id]: res.draft.suggestedReply }));
+        onToast(
+          `已解析 ${res.resolvedCount} 个链接${res.fromCacheCount > 0 ? `（含 ${res.fromCacheCount} 个缓存命中）` : ""}并更新草稿`,
+          "ok",
+        );
+      } else {
+        onToast(res.error || "未能从链接中解析出有效内容", "err");
+      }
+      await loadCopilot();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRefineDraft(d: CopilotDraftRecord) {
+    const instruction = (refineInputMap[d.id] ?? "").trim();
+    const projectChoice = refineProjectMap[d.id] ?? "auto";
+    let mode: DraftRefineMode = "auto";
+    let projectIds: number[] | undefined;
+
+    if (projectChoice === "none") {
+      mode = "rewrite";
+    } else if (projectChoice.startsWith("project:")) {
+      const pid = Number.parseInt(projectChoice.slice("project:".length), 10);
+      if (Number.isFinite(pid) && pid > 0) {
+        projectIds = [pid];
+        mode = "investigate";
+      }
+    }
+
+    if (!instruction && !projectIds) {
+      onToast("请输入补充指示或选择要切换排查的本地工程", "err");
+      return;
+    }
+
+    setBusy(`refine-${d.id}`);
+    try {
+      const res = await api.refineCopilotDraft(d.id, {
+        instruction,
+        projectIds,
+        mode,
+      });
+      dirtyEditIdsRef.current.delete(d.id);
+      setEditMap((prev) => ({ ...prev, [d.id]: res.draft.suggestedReply }));
+      setRefineInputMap((prev) => ({ ...prev, [d.id]: "" }));
+      onToast(res.summaryNote || `草稿 #${d.id} 已按指示继续推进并更新飞书卡片`, res.error ? "err" : "ok");
+      await loadCopilot();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -765,6 +921,7 @@ export function CopilotPage({
       dirtyEditIdsRef.current.clear();
       setEditMap({});
       setInvestigateMap({});
+      setLinkResolveMap({});
       onToast(`已清空 ${res.deleted} 条副驾草稿`, "ok");
       await loadCopilot();
     } catch (err) {
@@ -815,6 +972,16 @@ export function CopilotPage({
           lookbackMinutes: Number(lookbackMinutes) || 60,
           maxNewDraftsPerScan: Number(maxNewDraftsPerScan) || 5,
           wsCallbacksEnabled,
+          enableImageRecognition,
+          enableFileReading,
+          enableHistorySearch,
+          enableQuickNetworkProbe,
+          enableLinkResolution,
+          autoResolveInternalLinks,
+          linkResolverDomains: linkResolverDomainsText
+            .split(/[,，\s]+/)
+            .map((s) => s.trim())
+            .filter(Boolean),
           enableEmojiReactions,
           calendarAwareDrafts,
           reactionRecallEnabled,
@@ -833,6 +1000,8 @@ export function CopilotPage({
           webCdpUrl: webCdpUrl.trim(),
           webHeadlessSend,
           webAutoFillOnly,
+          appendAiGeneratedTag,
+          aiGeneratedTagText: aiGeneratedTagText.trim() || DEFAULT_AI_GENERATED_TAG,
           systemPrompt: systemPrompt.trim(),
         },
       });
@@ -996,6 +1165,20 @@ export function CopilotPage({
                 </span>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-1.5 text-zinc-500">
+                <div>
+                  飞书历史消息只读检索：
+                  <span
+                    className={
+                      auth.canSearchMessagesViaOpenApi
+                        ? "text-emerald-600 dark:text-emerald-400"
+                        : "text-zinc-500 dark:text-zinc-400"
+                    }
+                  >
+                    {auth.canSearchMessagesViaOpenApi
+                      ? "已授权（支持自动翻查既往结论/链接）"
+                      : "未开通（可选：需 search:message 权限）"}
+                  </span>
+                </div>
                 <div>
                   飞书日历只读：
                   <span
@@ -1641,6 +1824,73 @@ export function CopilotPage({
               <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
                 <input
                   type="checkbox"
+                  checked={enableImageRecognition}
+                  onChange={(e) => setEnableImageRecognition(e.target.checked)}
+                />
+                聊天图片自动识别：下载对方发的图片/截图并由多模态 AI 识别文字与画面（支持报错排查与 /ai 关联）
+              </label>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={enableFileReading}
+                  onChange={(e) => setEnableFileReading(e.target.checked)}
+                />
+                小文本/脚本/日志附件只读解析：自动读取聊天发来的 .log/.bat/.ps1/.json/.md 等小文件（≤128KB，只读不执行）
+              </label>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={enableHistorySearch}
+                  onChange={(e) => setEnableHistorySearch(e.target.checked)}
+                />
+                飞书历史消息检索增强：对方问起“上次结论/之前链接/历史排障”时自动只读翻查相关消息
+              </label>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
+                  checked={enableQuickNetworkProbe}
+                  onChange={(e) => setEnableQuickNetworkProbe(e.target.checked)}
+                />
+                卡片「一键只读网络自检」按钮：识别到 ping/DNS/接口连通排查时提供人工确认按钮，实测结果自动回填草稿
+              </label>
+              <div className="col-span-2 space-y-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
+                <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={enableLinkResolution}
+                    onChange={(e) => setEnableLinkResolution(e.target.checked)}
+                  />
+                  <span>
+                    本地 Agent 只读解析链接（复用 <code>/ai</code> 引擎：
+                    <code>{config?.aiCommand?.engine || "codex_cli"}</code>，自动选用本机{" "}
+                    <code>lark-cli</code> / <code>bytedcli</code> / <code>gamecli</code> 等工具）
+                  </span>
+                </label>
+                <div className="space-y-1.5 pl-5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                  <label className="inline-flex items-center gap-2">
+                    <input
+                      type="checkbox"
+                      checked={autoResolveInternalLinks}
+                      disabled={!enableLinkResolution}
+                      onChange={(e) => setAutoResolveInternalLinks(e.target.checked)}
+                    />
+                    高信号消息（单聊 / @我 / 表情捞回）命中飞书文档、Wiki、表格、Meego 或内部平台链接时自动异步解析并原位刷新卡片
+                  </label>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-zinc-500 dark:text-zinc-400">补充自动解析域名（可选）：</span>
+                    <input
+                      value={linkResolverDomainsText}
+                      disabled={!enableLinkResolution || !autoResolveInternalLinks}
+                      onChange={(e) => setLinkResolverDomainsText(e.target.value)}
+                      placeholder="例如 notion.so, docs.example.com（逗号分隔）"
+                      className="min-w-[240px] flex-1 rounded border border-sky-200 bg-white px-2 py-0.5 text-xs outline-none disabled:opacity-50 dark:border-sky-500/30 dark:bg-zinc-900"
+                    />
+                  </div>
+                </div>
+              </div>
+              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
+                <input
+                  type="checkbox"
                   checked={calendarAwareDrafts}
                   onChange={(e) => setCalendarAwareDrafts(e.target.checked)}
                 />
@@ -1731,6 +1981,26 @@ export function CopilotPage({
                     />
                     允许 @我 与高优消息穿透静音
                   </label>
+                </div>
+              </div>
+              <div className="col-span-2 space-y-2 rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-3 dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-200">
+                  <input
+                    type="checkbox"
+                    checked={appendAiGeneratedTag}
+                    onChange={(e) => setAppendAiGeneratedTag(e.target.checked)}
+                  />
+                  回复附带 AI 生成标记：发送副驾草稿或 /ai 同步回复时自动附加标记（默认开启）
+                </label>
+                <div className="flex flex-wrap items-center gap-2 pl-5 text-[11px] text-zinc-600 dark:text-zinc-300">
+                  <span className="text-zinc-500 dark:text-zinc-400">标记文案：</span>
+                  <input
+                    value={aiGeneratedTagText}
+                    disabled={!appendAiGeneratedTag}
+                    onChange={(e) => setAiGeneratedTagText(e.target.value)}
+                    placeholder={DEFAULT_AI_GENERATED_TAG}
+                    className="min-w-[180px] flex-1 rounded border border-emerald-200 bg-white px-2 py-0.5 text-xs outline-none disabled:opacity-50 dark:border-emerald-500/30 dark:bg-zinc-900"
+                  />
                 </div>
               </div>
               <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
@@ -1973,7 +2243,7 @@ export function CopilotPage({
                             <span>{d.aiSummary}</span>
                           </div>
                         )}
-                        <div className="rounded-lg bg-white p-2.5 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
+                        <div className="whitespace-pre-wrap rounded-lg bg-white p-2.5 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
                           {d.originalText}
                         </div>
                         {d.aiReason && (
@@ -1988,7 +2258,11 @@ export function CopilotPage({
 
                       <div className="mt-3">
                         <label className="mb-1 block text-[11px] font-medium text-zinc-500">
-                          {editable ? "建议回复草稿（可编辑后以本人身份发送）" : "回复内容"}
+                          {editable
+                            ? (config?.feishuCopilot.appendAiGeneratedTag ?? true)
+                              ? `建议回复草稿（可编辑，发送时自动附带 ${config?.feishuCopilot.aiGeneratedTagText || DEFAULT_AI_GENERATED_TAG}）`
+                              : "建议回复草稿（可编辑后以本人身份发送）"
+                            : "回复内容"}
                         </label>
                         <textarea
                           rows={2}
@@ -2001,6 +2275,57 @@ export function CopilotPage({
                           className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
                         />
                       </div>
+
+                      {editable && (
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-violet-200/80 bg-violet-50/40 p-2 dark:border-violet-500/30 dark:bg-violet-500/10">
+                          <select
+                            value={refineProjectMap[d.id] ?? "auto"}
+                            disabled={busy !== null}
+                            onChange={(e) =>
+                              setRefineProjectMap((prev) => ({
+                                ...prev,
+                                [d.id]: e.target.value,
+                              }))
+                            }
+                            className="rounded-md border border-violet-200 bg-white px-2 py-1 text-xs outline-none disabled:opacity-50 dark:border-violet-500/30 dark:bg-zinc-900"
+                          >
+                            <option value="auto">自动判断（追问 / 换工程）</option>
+                            <option value="none">不查工程（仅按指示改写）</option>
+                            {localProjects.map((p) => (
+                              <option key={p.id} value={`project:${p.id}`}>
+                                📁 {p.name}
+                              </option>
+                            ))}
+                          </select>
+                          <input
+                            type="text"
+                            value={refineInputMap[d.id] ?? ""}
+                            disabled={busy !== null}
+                            onChange={(e) =>
+                              setRefineInputMap((prev) => ({
+                                ...prev,
+                                [d.id]: e.target.value,
+                              }))
+                            }
+                            onKeyDown={(e) => {
+                              if (e.key === "Enter" && !e.shiftKey) {
+                                e.preventDefault();
+                                void handleRefineDraft(d);
+                              }
+                            }}
+                            placeholder="对结果不满意？补充指示继续推进（如：找错工程了，查下 Client_Demo / 别问对方要脚本）..."
+                            className="min-w-[220px] flex-1 rounded-md border border-violet-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-violet-400 disabled:opacity-50 dark:border-violet-500/30 dark:bg-zinc-900"
+                          />
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handleRefineDraft(d)}
+                            className="inline-flex items-center gap-1 rounded-md bg-violet-600 px-3 py-1 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+                          >
+                            {busy === `refine-${d.id}` ? "推进中..." : "💬 继续推进"}
+                          </button>
+                        </div>
+                      )}
 
                       {editable && (
                         <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
@@ -2079,6 +2404,58 @@ export function CopilotPage({
                               >
                                 ⏰ 稍后处理
                               </button>
+                              {enableLinkResolution && /https?:\/\//i.test(d.originalText) && (
+                                <button
+                                  type="button"
+                                  disabled={busy !== null}
+                                  onClick={() =>
+                                    void handleResolveDraftLinks(
+                                      d,
+                                      d.aiReason.includes("🔗 已解析"),
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
+                                >
+                                  {busy === `links-${d.id}`
+                                    ? "Agent 解析中..."
+                                    : d.aiReason.includes("🔗 已解析")
+                                      ? "🔗 刷新链接解析"
+                                      : "🔗 Agent 解析链接"}
+                                </button>
+                              )}
+                              {config?.aiCommand?.enabled !== false &&
+                                config?.aiCommand?.allowExternalActionExecution !== false &&
+                                (/https?:\/\/[^\s]*\/(?:base|sheets|docx|wiki|task|approval)\//i.test(
+                                  d.originalText,
+                                ) ||
+                                  /资产盘点|资产台账|更新状态|填表|多维表格|电子表格|飞书表格|台账|第\s*[一二三四五六七八九十\d]+\s*列/i.test(
+                                    d.originalText,
+                                  )) && (
+                                  <button
+                                    type="button"
+                                    disabled={busy !== null}
+                                    onClick={() => void handleDispatchDraftActionPlan(d)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100 disabled:opacity-50 dark:border-teal-500/30 dark:bg-teal-500/15 dark:text-teal-300 dark:hover:bg-teal-500/25"
+                                  >
+                                    <Bot className="h-3.5 w-3.5" />
+                                    {busy === `action-${d.id}`
+                                      ? "拟定方案中..."
+                                      : "Agent 拟定代写方案"}
+                                  </button>
+                                )}
+                              {enableQuickNetworkProbe &&
+                                /\b(?:ping|mtr|tracert|nslookup|dns)\b|丢包|延迟|解析|接口|502|503|504|通不通/i.test(
+                                  `${d.originalText} ${d.aiSummary}`,
+                                ) && (
+                                  <button
+                                    type="button"
+                                    disabled={busy !== null}
+                                    onClick={() => void handleProbeDraft(d)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
+                                  >
+                                    {busy === `probe-${d.id}` ? "探测中..." : "🧪 只读网络自检"}
+                                  </button>
+                                )}
                               {isDeveloperMode && (
                                 <>
                                   <button
@@ -2128,6 +2505,65 @@ export function CopilotPage({
                           )}
                         </div>
                       </div>
+
+                      {linkResolveMap[d.id] && (
+                        <div className="mt-3 space-y-2 rounded-lg border border-sky-200/80 bg-sky-50/40 p-3 text-xs dark:border-sky-500/30 dark:bg-sky-500/10">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="font-semibold text-sky-900 dark:text-sky-200">
+                              🔗 本地 Agent 链接解析结果（{linkResolveMap[d.id].engineUsed}）
+                            </span>
+                            {linkResolveMap[d.id].error && (
+                              <span className="text-[11px] text-rose-600 dark:text-rose-400">
+                                {linkResolveMap[d.id].error}
+                              </span>
+                            )}
+                          </div>
+                          {linkResolveMap[d.id].results.map((item) => (
+                            <div
+                              key={item.normalizedUrl || item.url}
+                              className="space-y-1 rounded-md border border-sky-200/70 bg-white/80 p-2.5 dark:border-sky-500/20 dark:bg-zinc-900/60"
+                            >
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+                                  {item.title || item.sourceType || "链接内容"}
+                                </span>
+                                {item.sourceType && <Badge tone="neutral">{item.sourceType}</Badge>}
+                                {item.toolUsed && <Badge tone="live">{item.toolUsed}</Badge>}
+                                {item.cached && <Badge tone="standby">缓存命中</Badge>}
+                                {!item.ok && <Badge tone="error">未解析</Badge>}
+                              </div>
+                              <div className="truncate font-mono text-[11px] text-zinc-400">
+                                {item.url}
+                              </div>
+                              {item.ok ? (
+                                <>
+                                  {item.summary && (
+                                    <p className="leading-relaxed text-zinc-700 dark:text-zinc-300">
+                                      {item.summary}
+                                    </p>
+                                  )}
+                                  {item.keyPoints.length > 0 && (
+                                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-zinc-600 dark:text-zinc-400">
+                                      {item.keyPoints.map((kp, i) => (
+                                        <li key={i}>{kp}</li>
+                                      ))}
+                                    </ul>
+                                  )}
+                                  {item.actionItems.length > 0 && (
+                                    <div className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
+                                      待确认：{item.actionItems.join("；")}
+                                    </div>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
+                                  原因：{item.error || "无可用内容"}
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
 
                       {investigateMap[d.id] && (
                         <div className="mt-3 space-y-2 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 text-xs dark:border-indigo-500/30 dark:bg-indigo-500/10">

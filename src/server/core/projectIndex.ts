@@ -585,6 +585,53 @@ export function extractFileHeadings(content: string, ext: string): string[] {
   return Array.from(found);
 }
 
+export interface ProjectAgentsGuide {
+  fileName: string;
+  content: string;
+  truncated: boolean;
+}
+
+const AGENTS_GUIDE_CANDIDATES = ["AGENTS.md", "agents.md"] as const;
+
+/**
+ * Safely read a configured project's root `AGENTS.md` (preventing symlink escapes and redacting secrets).
+ */
+export function readProjectAgentsGuide(
+  rootPath: string,
+  maxChars = 3000,
+): ProjectAgentsGuide | null {
+  const cleanRoot = rootPath.trim();
+  if (!cleanRoot) return null;
+  const boundedMax = Math.max(400, Math.min(Math.floor(maxChars) || 3000, 16_000));
+
+  for (const fileName of AGENTS_GUIDE_CANDIDATES) {
+    const candidate = path.join(cleanRoot, fileName);
+    if (!fs.existsSync(candidate)) continue;
+
+    const check = resolveSafePathInsideRoot(cleanRoot, candidate);
+    if (!check.ok) continue;
+
+    try {
+      const stat = fs.statSync(check.realTarget);
+      if (!stat.isFile() || stat.size <= 0 || stat.size > 512 * 1024) continue;
+      const rawBuf = fs.readFileSync(check.realTarget);
+      if (rawBuf.subarray(0, 8192).includes(0)) continue;
+
+      const text = redactSecrets(rawBuf.toString("utf-8")).trim();
+      if (!text) continue;
+
+      const truncated = text.length > boundedMax;
+      const content = truncated
+        ? `${text.slice(0, boundedMax).trimEnd()}\n...(AGENTS.md 过长已截断)...`
+        : text;
+      return { fileName, content, truncated };
+    } catch {
+      continue;
+    }
+  }
+  return null;
+}
+
 function readGitBranch(rootPath: string): string {
   try {
     const headPath = path.join(rootPath, ".git", "HEAD");
@@ -1389,6 +1436,9 @@ export class LocalProjectIndex {
     chatName?: string;
     senderName?: string;
     messageText: string;
+    excludeFileNames?: string[];
+    profileSuggestedProjects?: string[];
+    profileTopics?: string[];
     limit?: number;
   }): ProjectMatchHit[] {
     const projects = this.storage.listLocalProjects({ enabledOnly: true });
@@ -1396,9 +1446,54 @@ export class LocalProjectIndex {
 
     const chatL = (input.chatName ?? "").trim().toLowerCase();
     const senderL = (input.senderName ?? "").trim().toLowerCase();
-    const msgText = input.messageText ?? "";
+    let msgText = input.messageText ?? "";
+    if (input.excludeFileNames && input.excludeFileNames.length > 0) {
+      for (const fname of input.excludeFileNames) {
+        const clean = fname.trim();
+        if (!clean) continue;
+        msgText = msgText.split(clean).join(" ");
+        const stem = path.basename(clean, path.extname(clean));
+        if (stem && stem.length >= 3) {
+          msgText = msgText.split(stem).join(" ");
+        }
+      }
+    }
     const combinedL = `${chatL} ${senderL} ${msgText}`.toLowerCase();
+    const msgLower = msgText.toLowerCase();
     const { codeTokens, generalTokens } = extractMessageTokens(msgText);
+
+    const suggestedProjectSet = new Set(
+      (input.profileSuggestedProjects ?? []).map((p) => p.trim().toLowerCase()).filter(Boolean),
+    );
+    // Check whether the message actually relates to the profile's known domain topics/jargon
+    // so casual chatter ("中午吃啥？") with a coworker doesn't trigger false repo lookups
+    const profileTopicTerms = (input.profileTopics ?? [])
+      .flatMap((t) =>
+        t
+          .split(/[=：:,，、/\s()（）]+/)
+          .map((seg) => seg.trim().toLowerCase())
+          .filter((seg) => seg.length >= 2),
+      );
+    const hitsProfileDomain = profileTopicTerms.some((term) => {
+      if (/^[a-z0-9]{2,4}$/i.test(term)) {
+        return new RegExp(`(?:^|[^a-z0-9_])${term}(?:$|[^a-z0-9_])`, "i").test(msgText);
+      }
+      return msgLower.includes(term);
+    });
+
+    const matchesShortSafeToken = (haystack: string, rawHaystack: string, tok: string): boolean => {
+      if (tok.length <= 4 && /^[a-z0-9]+$/i.test(tok)) {
+        // Split path/CamelCase identifier into word segments so "sso" never matches "processor" or "SSocial"
+        const segments = rawHaystack
+          .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+          .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter(Boolean);
+        return segments.includes(tok);
+      }
+      return haystack.includes(tok);
+    };
 
     // Precompute expanded terms & document frequency (IDF weighting across projects)
     const projectTermMap = new Map<number, string[]>();
@@ -1484,7 +1579,7 @@ export class LocalProjectIndex {
           if (tok.length < 3) continue;
           if (baseL === tok || stemL === tok) {
             fScore += 12;
-          } else if (relL.includes(tok)) {
+          } else if (matchesShortSafeToken(relL, f.relPath, tok)) {
             fScore += 5;
           }
           for (const h of f.headings) {
@@ -1492,7 +1587,7 @@ export class LocalProjectIndex {
             if (hL === tok) {
               fScore += 12;
               matchedSymbols.push(h);
-            } else if (hL.includes(tok)) {
+            } else if (matchesShortSafeToken(hL, h, tok)) {
               fScore += 6;
               matchedSymbols.push(h);
             }
@@ -1530,6 +1625,54 @@ export class LocalProjectIndex {
         }
       }
 
+      // 4) Project root AGENTS.md content match (architecture, terminology, FAQ, ownership, commands)
+      const agentsGuide = readProjectAgentsGuide(project.rootPath, 12_000);
+      if (agentsGuide) {
+        const agentsRaw = agentsGuide.content;
+        const agentsLower = agentsRaw.toLowerCase();
+        let agentsScore = 0;
+        let codeHits = 0;
+        for (const tok of codeTokens) {
+          if (tok.length < 3) continue;
+          const hit =
+            tok.length <= 3 && /^[a-z0-9]+$/i.test(tok)
+              ? new RegExp(`(?:^|[^a-z0-9_])${tok}(?:$|[^a-z0-9_])`, "i").test(agentsLower)
+              : agentsLower.includes(tok);
+          if (hit) {
+            codeHits += 1;
+            agentsScore += 6;
+            if (codeHits >= 2) break;
+          }
+        }
+        const matchedZh: string[] = [];
+        for (const zh of generalTokens) {
+          if (!/[\u4e00-\u9fff]/.test(zh) || zh.length < 2) continue;
+          if (agentsRaw.includes(zh)) {
+            matchedZh.push(zh);
+            if (matchedZh.length >= 3) break;
+          }
+        }
+        if (matchedZh.length >= 2 || matchedZh.some((z) => z.length >= 4)) {
+          agentsScore += Math.min(12, matchedZh.length * 4 + (matchedZh.some((z) => z.length >= 4) ? 4 : 0));
+        }
+        const cappedAgentsScore = Math.min(14, agentsScore);
+        if (cappedAgentsScore >= 8 || (cappedAgentsScore >= 4 && score > 0)) {
+          score += cappedAgentsScore;
+          if (!reasons.includes("命中 AGENTS.md")) {
+            reasons.push("命中 AGENTS.md");
+          }
+        }
+      }
+
+      // 5) Profile-distilled project association boost (when message touches this chat's work domain or repo cues)
+      if (
+        suggestedProjectSet.has(project.name.toLowerCase()) &&
+        (score > 0 || hitsProfileDomain || codeTokens.length > 0)
+      ) {
+        score += 18;
+        reasons.unshift(`画像关联工程「${project.name}」`);
+      }
+
       if (score >= 8) {
         hits.push({
           project,
@@ -1547,6 +1690,65 @@ export class LocalProjectIndex {
     return hits
       .sort((a, b) => b.score - a.score || b.project.id - a.project.id)
       .slice(0, Math.max(1, input.limit ?? 2));
+  }
+
+  readProjectAgentsGuide(
+    project: LocalProjectRecord,
+    maxChars = 3000,
+  ): ProjectAgentsGuide | null {
+    return readProjectAgentsGuide(project.rootPath, maxChars);
+  }
+
+  buildProjectsAgentsPromptBlock(
+    projects: LocalProjectRecord[],
+    opts: { totalMaxChars?: number; perProjectMaxChars?: number } = {},
+  ): { promptBlock: string; projectNames: string[] } {
+    const unique: LocalProjectRecord[] = [];
+    const seen = new Set<number>();
+    for (const p of projects) {
+      if (!p || seen.has(p.id)) continue;
+      seen.add(p.id);
+      unique.push(p);
+    }
+    if (unique.length === 0) {
+      return { promptBlock: "", projectNames: [] };
+    }
+
+    const totalMaxChars = Math.max(800, Math.min(opts.totalMaxChars ?? 4200, 12_000));
+    const found: Array<{ project: LocalProjectRecord; guide: ProjectAgentsGuide }> = [];
+    for (const p of unique) {
+      const guide = readProjectAgentsGuide(p.rootPath, totalMaxChars);
+      if (guide) found.push({ project: p, guide });
+    }
+    if (found.length === 0) {
+      return { promptBlock: "", projectNames: [] };
+    }
+
+    const perProjectBudget = Math.max(
+      700,
+      Math.min(
+        opts.perProjectMaxChars ?? (found.length === 1 ? 3600 : 2000),
+        Math.floor((totalMaxChars - 200) / found.length),
+      ),
+    );
+
+    const blocks: string[] = [];
+    const projectNames: string[] = [];
+    for (const { project, guide } of found) {
+      const clipped =
+        guide.content.length > perProjectBudget
+          ? `${guide.content.slice(0, perProjectBudget).trimEnd()}\n...(AGENTS.md 过长已截断)...`
+          : guide.content;
+      blocks.push(`### ${project.name}/${guide.fileName}\n${clipped}`);
+      projectNames.push(project.name);
+    }
+
+    return {
+      promptBlock:
+        "【关联工程 AGENTS.md 指南（回答该工程相关问题时请优先依据并严格遵循其中的架构、规范、流程、口径与约定）】\n" +
+        blocks.join("\n\n"),
+      projectNames,
+    };
   }
 
   // ---- Sandboxed Read-Only Directory Exploration Primitives (for Agentic Investigation & Fast Search) ----
@@ -1964,6 +2166,96 @@ export class LocalProjectIndex {
       vcs: "none",
       output: `未能查询到版本 ${rev} 的变更详情`,
       summary: "未找到版本详情",
+    };
+  }
+
+  /**
+   * Read-only line-level blame (`git blame` / `svn blame`) for a specific file and line range,
+   * so the investigator can pinpoint who last modified an erroring line and in which commit.
+   */
+  async getProjectFileBlame(
+    project: LocalProjectRecord,
+    relPath: string,
+    startLine = 1,
+    endLine?: number,
+  ): Promise<{ vcs: "git" | "svn" | "none"; output: string; summary: string }> {
+    const cleanRel = relPath.replace(/^[/\\]+/, "").replace(/\\/g, "/").trim();
+    if (!cleanRel) {
+      throw new Error("请提供相对文件路径");
+    }
+    const absPath = path.resolve(project.rootPath, cleanRel);
+    const check = resolveSafePathInsideRoot(project.rootPath, absPath);
+    if (!check.ok) {
+      throw new Error(`安全拦截：${check.reason ?? "禁止访问工程目录外或敏感文件"}`);
+    }
+    if (
+      isSensitiveOrIgnoredFile(path.basename(absPath)) ||
+      isSensitiveOrIgnoredFile(path.basename(check.realTarget))
+    ) {
+      throw new Error("安全拦截：禁止对敏感配置文件执行 blame");
+    }
+    if (!fs.existsSync(check.realTarget) || !fs.statSync(check.realTarget).isFile()) {
+      throw new Error(`文件不存在：${cleanRel}`);
+    }
+
+    const s = Math.max(1, Math.floor(startLine) || 1);
+    const e = Math.max(s, Math.min(Math.floor(endLine ?? s + 29) || s + 29, s + 39));
+
+    const gitCheck = await runSubprocessCapture(
+      "git",
+      ["rev-parse", "--is-inside-work-tree"],
+      project.rootPath,
+      5_000,
+    );
+    if (gitCheck.code === 0 && gitCheck.stdout.trim() === "true") {
+      const res = await runSubprocessCapture(
+        "git",
+        ["blame", `-L`, `${s},${e}`, "--date=short", "--", cleanRel],
+        project.rootPath,
+        10_000,
+      );
+      if (res.code === 0 && res.stdout.trim()) {
+        const lines = res.stdout
+          .trim()
+          .split(/\r?\n/)
+          .map((l) => redactSecrets(l).slice(0, 220));
+        return {
+          vcs: "git",
+          output: `Git blame ${project.name}/${cleanRel}（第 ${s}-${e} 行）：\n${lines.join("\n")}`,
+          summary: `Git blame 第 ${s}-${e} 行（${lines.length} 行）`,
+        };
+      }
+      // Fall back to file-level log if range exceeds file or file is untracked
+      return this.getProjectVcsLog(project, { limit: 6, subPath: cleanRel });
+    }
+
+    if (fs.existsSync(path.join(project.rootPath, ".svn"))) {
+      const res = await runSubprocessCapture(
+        "svn",
+        ["blame", "-v", "--non-interactive", check.realTarget],
+        project.rootPath,
+        12_000,
+      );
+      if (res.code === 0 && res.stdout.trim()) {
+        const allLines = res.stdout.split(/\r?\n/);
+        const sliced = allLines
+          .slice(s - 1, e)
+          .map((l, idx) => `L${s + idx}: ${redactSecrets(l.trim()).slice(0, 220)}`);
+        if (sliced.length > 0) {
+          return {
+            vcs: "svn",
+            output: `SVN blame ${project.name}/${cleanRel}（第 ${s}-${s + sliced.length - 1} 行）：\n${sliced.join("\n")}`,
+            summary: `SVN blame 第 ${s}-${s + sliced.length - 1} 行`,
+          };
+        }
+      }
+      return this.getProjectVcsLog(project, { limit: 6, subPath: cleanRel });
+    }
+
+    return {
+      vcs: "none",
+      output: `工程 ${project.name} 未检测到 Git/SVN 元数据，无法执行 blame`,
+      summary: "无 Git/SVN 仓库",
     };
   }
 

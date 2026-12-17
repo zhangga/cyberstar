@@ -1,10 +1,12 @@
 import * as lark from "@larksuiteoapi/node-sdk";
 import {
   getFeishuReactionPreset,
+  resolveAiGeneratedTagText,
   type AiCommandRecord,
   type CopilotDraftRecord,
   type FeishuConfig,
   type FeishuDomain,
+  type MeegoProposalRecord,
   type MemoryRecapPayload,
   type MemoryRecord,
   type MorningBriefingPayload,
@@ -12,6 +14,9 @@ import {
   type Urgency,
 } from "../../shared/schemas.js";
 import { formatBriefingEventLines } from "./calendarHelper.js";
+import { extractLinksFromText } from "./feishuUser.js";
+import { selectManualResolvableLinks } from "./linkResolver.js";
+import { detectNetworkProbeSuggestion } from "./netProbe.js";
 
 export class FeishuAPIError extends Error {
   readonly code: number;
@@ -259,6 +264,15 @@ export class FeishuClient {
   static buildCopilotDraftCard(
     draft: CopilotDraftRecord,
     domain: FeishuDomain = "feishu",
+    opts: {
+      enableQuickNetworkProbe?: boolean;
+      enableLinkResolution?: boolean;
+      enableActionExecution?: boolean;
+      appendAiGeneratedTag?: boolean;
+      aiGeneratedTagText?: string;
+      refineExpanded?: boolean;
+      availableProjects?: Array<{ id: number; name: string }>;
+    } = {},
   ): Record<string, unknown> {
     const applinkHost = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
     const chatLabel = draft.chatType === "p2p" ? "单聊" : `群聊 · ${draft.chatName || "未命名群"}`;
@@ -315,7 +329,7 @@ export class FeishuClient {
     const summaryLines = [
       `**会话：** ${chatLabel}　**发送人：** ${draft.senderName || "未知"}`,
       ...(draft.aiSummary ? [`**AI 摘要：** ${draft.aiSummary}`] : []),
-      `**原消息：** ${draft.originalText.slice(0, 400)}`,
+      `**原消息：** ${draft.originalText.slice(0, 600)}`,
       ...(draft.aiReason ? [`<font color='grey'>研判依据：${draft.aiReason}</font>`] : []),
     ];
 
@@ -370,7 +384,12 @@ export class FeishuClient {
             input_type: "multiline_text",
             rows: 3,
             width: "fill",
-            label: { tag: "plain_text", content: "建议回复（可编辑后确认发送）" },
+            label: {
+              tag: "plain_text",
+              content: opts.appendAiGeneratedTag
+                ? `建议回复（可编辑，发送时自动附带 ${resolveAiGeneratedTagText(opts.aiGeneratedTagText)}）`
+                : "建议回复（可编辑后确认发送）",
+            },
             placeholder: { tag: "plain_text", content: "输入要以本人身份回复的内容..." },
             default_value: draft.editedReply || draft.suggestedReply,
           },
@@ -497,26 +516,169 @@ export class FeishuClient {
         });
       }
 
-      const actionColumns: Array<Record<string, unknown>> = [
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 1,
-          elements: [
-            {
-              tag: "button",
-              type: "default",
-              width: "fill",
-              text: { tag: "plain_text", content: "🔍 查本地工程" },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: { action: "investigate", draftId: String(draft.id) },
-                },
-              ],
+      if (opts.enableLinkResolution !== false) {
+        const resolvableLinks = selectManualResolvableLinks(
+          extractLinksFromText(draft.originalText),
+          [],
+          3,
+        );
+        if (resolvableLinks.length > 0) {
+          const alreadyResolved = draft.aiReason.includes("🔗 已解析");
+          const firstLabel = resolvableLinks[0].categoryLabel || "链接";
+          const btnText = alreadyResolved
+            ? `🔗 重新解析链接（${resolvableLinks.length}个·刷新缓存）`
+            : resolvableLinks.length > 1
+              ? `🔗 用本地 Agent 解析 ${resolvableLinks.length} 个链接并更新草稿`
+              : `🔗 用本地 Agent 解析${firstLabel}并更新草稿`;
+          bodyElements.push({
+            tag: "button",
+            type: "default",
+            width: "fill",
+            text: {
+              tag: "plain_text",
+              content: btnText,
             },
-          ],
-        },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  action: "resolve_links",
+                  draftId: String(draft.id),
+                  forceRefresh: alreadyResolved ? "1" : "0",
+                },
+              },
+            ],
+          });
+        }
+      }
+
+      if (opts.enableActionExecution !== false) {
+        const actionLinks = selectManualResolvableLinks(
+          extractLinksFromText(draft.originalText),
+          [],
+          3,
+        ).filter(
+          (l) =>
+            (l.category === "feishu_base" ||
+              l.category === "feishu_sheet" ||
+              l.category === "feishu_doc" ||
+              l.category === "feishu_wiki" ||
+              l.category === "feishu_task" ||
+              l.category === "feishu_approval" ||
+              l.category === "meego" ||
+              (l.category === "bytedance_internal" && l.categoryLabel !== "Codebase 代码/MR")),
+        );
+        const hasActionIntent =
+          actionLinks.length > 0 ||
+          /资产盘点|资产台账|更新状态|填表|填写|第\s*[一二三四五六七八九十\d]+\s*列|多维表格|电子表格|飞书表格|台账|发起审批|创建任务/i.test(
+            draft.originalText,
+          );
+        if (hasActionIntent) {
+          const targetLabel = actionLinks[0]?.categoryLabel || "表格/事务";
+          bodyElements.push({
+            tag: "button",
+            type: "default",
+            width: "fill",
+            text: {
+              tag: "plain_text",
+              content: `🤖 用本地 Agent 拟定「${targetLabel}」执行方案（确认后再代写）`,
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  action: "plan_action",
+                  draftId: String(draft.id),
+                },
+              },
+            ],
+          });
+        }
+      }
+
+      if (opts.enableQuickNetworkProbe !== false) {
+        const probeSuggestion = detectNetworkProbeSuggestion(
+          `${draft.originalText}\n${draft.aiSummary}`,
+        );
+        if (probeSuggestion) {
+          bodyElements.push({
+            tag: "button",
+            type: "default",
+            width: "fill",
+            text: {
+              tag: "plain_text",
+              content: `${probeSuggestion.label}（本机只读实测回填草稿）`,
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  action: "net_probe",
+                  kind: probeSuggestion.kind,
+                  target: probeSuggestion.target,
+                  draftId: String(draft.id),
+                },
+              },
+            ],
+          });
+        }
+      }
+
+      // Row 1: Follow-up / Switch project + Quick local project investigation
+      bodyElements.push({
+        tag: "column_set",
+        flex_mode: "bisect",
+        horizontal_spacing: "8px",
+        columns: [
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: opts.refineExpanded ? "primary" : "default",
+                width: "fill",
+                text: {
+                  tag: "plain_text",
+                  content: opts.refineExpanded ? "💬 收起追问面板" : "💬 追问 / 换工程",
+                },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: {
+                      action: opts.refineExpanded ? "close_refine" : "open_refine",
+                      draftId: String(draft.id),
+                    },
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            tag: "column",
+            width: "weighted",
+            weight: 1,
+            elements: [
+              {
+                tag: "button",
+                type: "default",
+                width: "fill",
+                text: { tag: "plain_text", content: "🔍 查本地工程" },
+                behaviors: [
+                  {
+                    type: "callback",
+                    value: { action: "investigate", draftId: String(draft.id) },
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+      // Row 2: Dismiss + Open original conversation
+      const secondaryColumns: Array<Record<string, unknown>> = [
         {
           tag: "column",
           width: "weighted",
@@ -539,7 +701,7 @@ export class FeishuClient {
       ];
 
       if (draft.chatId.startsWith("oc_")) {
-        actionColumns.push({
+        secondaryColumns.push({
           tag: "column",
           width: "weighted",
           weight: 1,
@@ -565,9 +727,78 @@ export class FeishuClient {
 
       bodyElements.push({
         tag: "column_set",
-        flex_mode: actionColumns.length >= 3 ? "trisect" : "bisect",
+        flex_mode: secondaryColumns.length >= 2 ? "bisect" : "none",
         horizontal_spacing: "8px",
-        columns: actionColumns,
+        columns: secondaryColumns,
+      });
+
+      // Expandable top-level Card 2.0 form for multi-turn refinement & switching project
+      // (Kept at top level instead of inside collapsible_panel per Feishu Card 2.0 spec)
+      if (opts.refineExpanded) {
+        const projectOptions: Array<Record<string, unknown>> = [
+          {
+            text: { tag: "plain_text", content: "自动判断（按补充指示）" },
+            value: "auto",
+          },
+          {
+            text: { tag: "plain_text", content: "不查工程（仅按指示改写草稿）" },
+            value: "none",
+          },
+          ...(opts.availableProjects ?? []).slice(0, 18).map((p) => ({
+            text: { tag: "plain_text", content: `📁 ${p.name}` },
+            value: `project:${p.id}`,
+          })),
+        ];
+
+        bodyElements.push({ tag: "hr" });
+        bodyElements.push({
+          tag: "markdown",
+          content:
+            "**💬 补充指示 / 指定工程继续推进**\n" +
+            "<font color='grey'>可选指定本地工程并输入纠偏/追问说明，提交后将异步重新排查或改写并原位更新本卡片。</font>",
+        });
+        bodyElements.push({
+          tag: "form",
+          name: `copilot_refine_form_${draft.id}_${formRev}`,
+          vertical_spacing: "8px",
+          elements: [
+            {
+              tag: "select_static",
+              name: "refine_project",
+              width: "fill",
+              placeholder: { tag: "plain_text", content: "指定本地工程（可选，默认自动判断）" },
+              initial_option: "auto",
+              options: projectOptions,
+            },
+            {
+              tag: "input",
+              name: "refine_instruction",
+              required: false,
+              input_type: "multiline_text",
+              rows: 2,
+              width: "fill",
+              label: { tag: "plain_text", content: "追问 / 纠偏指示" },
+              placeholder: {
+                tag: "plain_text",
+                content: "例如：找错工程了，请查客户端工程里的配置；或：别问对方要脚本，直接说已验证正常",
+              },
+            },
+            {
+              tag: "button",
+              name: `btn_refine_${draft.id}`,
+              form_action_type: "submit",
+              type: "primary_filled",
+              width: "fill",
+              text: { tag: "plain_text", content: "🚀 按指示继续推进" },
+            },
+          ],
+        });
+      }
+
+      bodyElements.push({
+        tag: "markdown",
+        content:
+          "<font color='grey'>💡 不满意？点「💬 追问 / 换工程」或在飞书直接「引用回复」本卡片输入补充指令，即可多轮推进</font>",
       });
     } else if (draft.status === "sending") {
       const pendingText = draft.editedReply || draft.suggestedReply;
@@ -1154,15 +1385,15 @@ export class FeishuClient {
   }
 
   /**
-   * Build Feishu Card JSON 2.0 interactive card for /ai coding & engineering commands.
-   * Supports progress status, diff review, editable commit confirmation, local commit, push, revert,
-   * cancellation, retry, and optional one-click reply back to the original Feishu chat.
+   * Build Feishu Card JSON 2.0 interactive card for /ai coding & external action commands.
+   * Supports both code-repo Diff/Commit confirmation AND two-phase external action Plan -> Confirm -> Execute.
    */
   static buildAiCommandCard(
     cmd: AiCommandRecord,
     domain: FeishuDomain = "feishu",
   ): Record<string, unknown> {
     const applinkHost = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+    const isActionMode = cmd.taskMode === "action";
     const engineLabel: Record<string, string> = {
       codex_cli: "Codex CLI",
       agy_cli: "Antigravity CLI",
@@ -1170,25 +1401,38 @@ export class FeishuClient {
     };
 
     let headerTemplate = "blue";
-    let headerTitle = `🛠️ CyberStar /ai · 任务 #${cmd.id}`;
+    let headerTitle = isActionMode
+      ? `🤖 CyberStar Agent · 任务 #${cmd.id}`
+      : `🛠️ CyberStar /ai · 任务 #${cmd.id}`;
     let statusTag = { text: "执行中", color: "blue" };
 
     if (cmd.status === "queued") {
       headerTemplate = "wathet";
-      headerTitle = `⏳ CyberStar /ai 排队中 · #${cmd.id}`;
+      headerTitle = isActionMode
+        ? `⏳ CyberStar Agent 排队中 · #${cmd.id}`
+        : `⏳ CyberStar /ai 排队中 · #${cmd.id}`;
       statusTag = { text: "排队中", color: "blue" };
     } else if (cmd.status === "running") {
       headerTemplate = "blue";
-      headerTitle = `🛠️ CyberStar /ai 处理中 · #${cmd.id}`;
-      statusTag = { text: "执行中", color: "blue" };
+      const turnSuffix = cmd.turnCount > 1 ? ` · 第 ${cmd.turnCount} 轮` : "";
+      headerTitle = isActionMode
+        ? `🔍 Agent 调研/执行中${turnSuffix} · #${cmd.id}`
+        : `🛠️ CyberStar /ai 处理中${turnSuffix} · #${cmd.id}`;
+      statusTag = { text: isActionMode ? "执行调研中" : "执行中", color: "blue" };
     } else if (cmd.status === "awaiting_confirm") {
       headerTemplate = "orange";
-      headerTitle = `📝 代码已修改 · 待确认提交 #${cmd.id}`;
-      statusTag = { text: "待确认提交", color: "orange" };
+      headerTitle = isActionMode
+        ? `📝 执行方案已就绪 · 待确认执行 #${cmd.id}`
+        : `📝 代码已修改 · 待确认提交 #${cmd.id}`;
+      statusTag = { text: isActionMode ? "待确认执行" : "待确认提交", color: "orange" };
     } else if (cmd.status === "committing") {
       headerTemplate = "wathet";
       headerTitle = `⏳ 正在提交代码 · #${cmd.id}`;
       statusTag = { text: "提交中", color: "blue" };
+    } else if (cmd.status === "executing") {
+      headerTemplate = "wathet";
+      headerTitle = `⚙️ 正在执行已确认动作 · #${cmd.id}`;
+      statusTag = { text: "动作执行中", color: "blue" };
     } else if (cmd.status === "committed") {
       headerTemplate = "green";
       headerTitle = cmd.pushed
@@ -1197,8 +1441,15 @@ export class FeishuClient {
       statusTag = { text: cmd.pushed ? "已推送" : "已本地提交", color: "green" };
     } else if (cmd.status === "completed") {
       headerTemplate = "green";
-      headerTitle = `✨ CyberStar /ai 已完成 · #${cmd.id}`;
-      statusTag = { text: "已完成", color: "green" };
+      headerTitle = isActionMode
+        ? cmd.actionExecuted
+          ? `✅ 动作已执行并验收 · #${cmd.id}`
+          : `✨ Agent 调研完成 · #${cmd.id}`
+        : `✨ CyberStar /ai 已完成 · #${cmd.id}`;
+      statusTag = {
+        text: isActionMode && cmd.actionExecuted ? "已执行验收" : "已完成",
+        color: "green",
+      };
     } else if (cmd.status === "reverted") {
       headerTemplate = "grey";
       headerTitle = `↩️ 已撤销改动 · #${cmd.id}`;
@@ -1209,15 +1460,26 @@ export class FeishuClient {
       statusTag = { text: "已取消", color: "neutral" };
     } else if (cmd.status === "failed") {
       headerTemplate = "red";
-      headerTitle = `❌ /ai 执行失败 · #${cmd.id}`;
+      headerTitle = isActionMode
+        ? `❌ Agent 执行失败 · #${cmd.id}`
+        : `❌ /ai 执行失败 · #${cmd.id}`;
       statusTag = { text: "失败", color: "red" };
     }
 
     const subtitleParts = [
-      cmd.projectName
-        ? `${cmd.projectName}${cmd.vcsBranch ? ` (${cmd.vcsBranch})` : ""}`
-        : "自动匹配本地工程",
+      isActionMode
+        ? cmd.actionPlan?.toolHint
+          ? `表格/动作执行 · ${cmd.actionPlan.toolHint}`
+          : "表格/办公动作执行"
+        : cmd.projectName
+          ? `${cmd.projectName}${cmd.vcsBranch ? ` (${cmd.vcsBranch})` : ""}`
+          : "自动匹配本地工程",
       engineLabel[cmd.engine] ?? cmd.engine,
+      cmd.turnCount > 1
+        ? `多轮会话 · 第 ${cmd.turnCount} 轮`
+        : cmd.agentSessionId
+          ? "可续聊会话"
+          : "",
       cmd.linkedDraftId ? `关联草稿 #${cmd.linkedDraftId}` : "",
     ].filter(Boolean);
 
@@ -1234,7 +1496,7 @@ export class FeishuClient {
       `**来源：** ${sourceLabel}` +
         (cmd.linkedDraftId ? `　**关联：** 草稿 #${cmd.linkedDraftId}（${cmd.linkedChatName || cmd.linkedSenderName || "上下文"}）` : ""),
     ];
-    if (cmd.projectName) {
+    if (!isActionMode && cmd.projectName) {
       const vcsTag =
         cmd.vcsType === "git"
           ? `Git · ${cmd.vcsBranch || "HEAD"}`
@@ -1253,9 +1515,18 @@ export class FeishuClient {
         tag: "markdown",
         content:
           cmd.status === "queued"
-            ? "<font color='grey'>⏳ 正在等待前一个 /ai 任务完成后自动执行……</font>"
-            : `<font color='grey'>⚙️ 正在调用 **${engineLabel[cmd.engine] ?? cmd.engine}** 排查问题、修改代码并验证，完成后将自动更新此卡片……</font>`,
+            ? "<font color='grey'>⏳ 正在等待前一个任务完成后自动执行……</font>"
+            : isActionMode
+              ? `<font color='grey'>🔍 正在调用 **${engineLabel[cmd.engine] ?? cmd.engine}** 调研目标工具/本机状态并处理任务，完成后自动更新此卡片……</font>`
+              : `<font color='grey'>⚙️ 正在调用 **${engineLabel[cmd.engine] ?? cmd.engine}** 排查问题、修改代码并验证，完成后将自动更新此卡片……</font>`,
       });
+      if (cmd.status === "running" && cmd.progressLog.trim()) {
+        const safeLog = cmd.progressLog.replace(/```/g, "'''").slice(-900);
+        elements.push({
+          tag: "markdown",
+          content: `**实时执行进度：**\n\`\`\`text\n${safeLog}\n\`\`\``,
+        });
+      }
       elements.push({
         tag: "button",
         type: "default",
@@ -1275,10 +1546,42 @@ export class FeishuClient {
           `**提交信息：** ${cmd.commitMessage}\n` +
           "<font color='grey'>⏳ 正在执行版本控制提交，完成后将自动更新此卡片……</font>",
       });
+    } else if (cmd.status === "executing") {
+      const execLines = [
+        ...(cmd.actionPlan?.title ? [`**执行方案：** ${cmd.actionPlan.title}`] : []),
+        ...(cmd.actionUserNote ? [`**本人补充要求：** ${cmd.actionUserNote}`] : []),
+        `<font color='grey'>⚙️ 已获本人确认，正在调用 **${engineLabel[cmd.engine] ?? cmd.engine}** 执行写入并回读核验，完成后自动更新此卡片……</font>`,
+      ];
+      elements.push({
+        tag: "markdown",
+        content: execLines.join("\n"),
+      });
+      if (cmd.progressLog.trim()) {
+        const safeLog = cmd.progressLog.replace(/```/g, "'''").slice(-900);
+        elements.push({
+          tag: "markdown",
+          content: `**实时执行进度：**\n\`\`\`text\n${safeLog}\n\`\`\``,
+        });
+      }
+      elements.push({
+        tag: "button",
+        type: "default",
+        size: "small",
+        text: { tag: "plain_text", content: "🛑 取消执行" },
+        behaviors: [
+          {
+            type: "callback",
+            value: { action: "ai_cmd_cancel", commandId: String(cmd.id) },
+          },
+        ],
+      });
     } else {
       const detailLines: string[] = [];
       if (cmd.summary) detailLines.push(`**结论：** ${cmd.summary}`);
-      if (cmd.analysis) detailLines.push(`**说明：**\n${cmd.analysis.slice(0, 1200)}`);
+      if (cmd.analysis) detailLines.push(`**核验说明：**\n${cmd.analysis.slice(0, 1200)}`);
+      if (isActionMode && cmd.actionExecutionResult) {
+        detailLines.push(`**执行与回读结果：**\n${cmd.actionExecutionResult.slice(0, 1200)}`);
+      }
       if (cmd.verification) detailLines.push(`**验证：** ${cmd.verification.slice(0, 400)}`);
       if (cmd.commitHash) {
         detailLines.push(
@@ -1295,6 +1598,52 @@ export class FeishuClient {
         elements.push({
           tag: "markdown",
           content: detailLines.join("\n"),
+        });
+      }
+
+      // Structured Action Plan preview block for action mode
+      if (isActionMode && cmd.actionPlan) {
+        const plan = cmd.actionPlan;
+        const riskBadge =
+          plan.riskLevel === "high"
+            ? "🔴 高风险"
+            : plan.riskLevel === "low"
+              ? "🟢 低风险"
+              : "🟠 中风险";
+        const planLines: string[] = [
+          `**📋 拟执行方案：** ${plan.title}　（${riskBadge}${plan.toolHint ? ` · \`${plan.toolHint}\`` : ""}）`,
+        ];
+        if (plan.targetSummary) {
+          planLines.push(`**目标对象：** ${plan.targetSummary}`);
+        }
+        if (plan.changes.length > 0) {
+          const shown = plan.changes.slice(0, 12).map((ch, idx) => {
+            const valPart = ch.before ? `\`${ch.before}\` → \`${ch.after}\`` : `→ \`${ch.after}\``;
+            const reasonPart = ch.reason ? ` *(${ch.reason})*` : "";
+            return `${idx + 1}. **${ch.item || `条目 ${idx + 1}`}**：${valPart}${reasonPart}`;
+          });
+          if (plan.changes.length > 12) {
+            shown.push(`… 另有 ${plan.changes.length - 12} 项变更（可在 CyberStar 控制台查看全部）`);
+          }
+          planLines.push(`**拟变更明细（${plan.changes.length} 项）：**\n${shown.join("\n")}`);
+        }
+        if (plan.executionSteps.length > 0) {
+          planLines.push(
+            `**执行步骤：**\n${plan.executionSteps.slice(0, 6).map((s, i) => `${i + 1}. ${s}`).join("\n")}`,
+          );
+        }
+        if (plan.warnings.length > 0) {
+          planLines.push(
+            `<font color='orange'>**⚠️ 注意事项：** ${plan.warnings.slice(0, 4).join("；")}</font>`,
+          );
+        }
+        if (cmd.actionUserNote && cmd.actionExecuted) {
+          planLines.push(`**执行时附带微调：** ${cmd.actionUserNote}`);
+        }
+        elements.push({ tag: "hr" });
+        elements.push({
+          tag: "markdown",
+          content: planLines.join("\n"),
         });
       }
 
@@ -1325,8 +1674,93 @@ export class FeishuClient {
 
       const formRev = cmd.updatedAt.replace(/\D/g, "").slice(-6) || "0";
 
-      // Interactive actions for awaiting_confirm
-      if (cmd.status === "awaiting_confirm" && cmd.changedFiles.length > 0) {
+      // Interactive confirmation for action mode (awaiting_confirm)
+      if (isActionMode && cmd.status === "awaiting_confirm" && cmd.actionPlan) {
+        elements.push({
+          tag: "form",
+          name: `aicmd_action_form_${cmd.id}_${formRev}`,
+          vertical_spacing: "8px",
+          elements: [
+            {
+              tag: "input",
+              name: "action_user_note",
+              required: false,
+              input_type: "multiline_text",
+              rows: 2,
+              width: "fill",
+              label: {
+                tag: "plain_text",
+                content: "可选：补充修改意见或逐项微调（留空则严格按上述方案执行）",
+              },
+              placeholder: {
+                tag: "plain_text",
+                content: "例如：DEMO-002 改为「计划归还」，其余按方案更新为「继续使用」",
+              },
+              default_value: cmd.actionUserNote || "",
+            },
+            {
+              tag: "button",
+              name: `btn_aicmd_exec_${cmd.id}`,
+              form_action_type: "submit",
+              type: "primary_filled",
+              width: "fill",
+              text: {
+                tag: "plain_text",
+                content: "✅ 确认并执行（将实际写入）",
+              },
+            },
+          ],
+        });
+
+        elements.push({
+          tag: "column_set",
+          flex_mode: "bisect",
+          horizontal_spacing: "8px",
+          columns: [
+            {
+              tag: "column",
+              width: "weighted",
+              weight: 1,
+              elements: [
+                {
+                  tag: "button",
+                  type: "default",
+                  width: "fill",
+                  text: { tag: "plain_text", content: "🔄 重新核验拟定" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { action: "ai_cmd_retry", commandId: String(cmd.id) },
+                    },
+                  ],
+                },
+              ],
+            },
+            {
+              tag: "column",
+              width: "weighted",
+              weight: 1,
+              elements: [
+                {
+                  tag: "button",
+                  type: "danger",
+                  width: "fill",
+                  text: { tag: "plain_text", content: "🛑 取消不执行" },
+                  behaviors: [
+                    {
+                      type: "callback",
+                      value: { action: "ai_cmd_cancel", commandId: String(cmd.id) },
+                    },
+                  ],
+                },
+              ],
+            },
+          ],
+        });
+      }
+
+      // Interactive actions for code mode (awaiting_confirm)
+      if (!isActionMode && cmd.status === "awaiting_confirm" && cmd.changedFiles.length > 0) {
         if (cmd.vcsType !== "none") {
           elements.push({
             tag: "form",
@@ -1481,8 +1915,9 @@ export class FeishuClient {
 
       // Failure / cancelled recovery buttons
       if (cmd.status === "failed" || cmd.status === "cancelled") {
-        const recoverCols: Array<Record<string, unknown>> = [
-          {
+        const recoverCols: Array<Record<string, unknown>> = [];
+        if (isActionMode && cmd.actionPlan && !cmd.actionExecuted) {
+          recoverCols.push({
             tag: "column",
             width: "weighted",
             weight: 1,
@@ -1491,17 +1926,39 @@ export class FeishuClient {
                 tag: "button",
                 type: "primary",
                 width: "fill",
-                text: { tag: "plain_text", content: "🔄 重新执行" },
+                text: { tag: "plain_text", content: "🔄 重试执行方案" },
                 behaviors: [
                   {
                     type: "callback",
-                    value: { action: "ai_cmd_retry", commandId: String(cmd.id) },
+                    value: { action: "ai_cmd_exec_retry", commandId: String(cmd.id) },
                   },
                 ],
               },
             ],
-          },
-        ];
+          });
+        }
+        recoverCols.push({
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: isActionMode && cmd.actionPlan && !cmd.actionExecuted ? "default" : "primary",
+              width: "fill",
+              text: {
+                tag: "plain_text",
+                content: isActionMode ? "🔍 重新核验拟定" : "🔄 重新执行",
+              },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: { action: "ai_cmd_retry", commandId: String(cmd.id) },
+                },
+              ],
+            },
+          ],
+        });
         if (cmd.changedFiles.length > 0) {
           recoverCols.push({
             tag: "column",
@@ -1548,12 +2005,31 @@ export class FeishuClient {
           ],
         });
       }
+
+      if (
+        cmd.status === "awaiting_confirm" ||
+        cmd.status === "completed" ||
+        cmd.status === "committed" ||
+        cmd.status === "failed" ||
+        cmd.status === "cancelled"
+      ) {
+        const approvalHint =
+          isActionMode && cmd.status === "awaiting_confirm"
+            ? "（回复「确认/执行」可直接放行）"
+            : "";
+        elements.push({
+          tag: "markdown",
+          content: `<font color='grey'>💡 在机器人私聊中直接「引用回复」此卡片，可在同一会话继续追问、传截图或追加操作${approvalHint}</font>`,
+        });
+      }
     }
 
     const durationStr = cmd.durationMs > 0 ? ` · 耗时 ${(cmd.durationMs / 1000).toFixed(1)}s` : "";
+    const turnStr = cmd.turnCount > 1 ? ` · 第 ${cmd.turnCount} 轮` : "";
+    const footerLabel = isActionMode ? "CyberStar Agent 动作助手" : "CyberStar /ai 代码助手";
     elements.push({
       tag: "markdown",
-      content: `<font color='grey'>CyberStar /ai 代码助手 · 任务 #${cmd.id}${durationStr} · ${formatLocalTime(cmd.updatedAt || cmd.createdAt)}</font>`,
+      content: `<font color='grey'>${footerLabel} · 任务 #${cmd.id}${turnStr}${durationStr} · ${formatLocalTime(cmd.updatedAt || cmd.createdAt)}</font>`,
     });
 
     return {
@@ -1573,6 +2049,335 @@ export class FeishuClient {
             color: statusTag.color,
           },
         ],
+      },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements,
+      },
+    };
+  }
+
+  /**
+   * Build Feishu Card JSON 2.0 interactive confirmation card for a Meego comment proposal.
+   * Supports editing the comment inline and publishing to Meego with one click or dismissing.
+   */
+  static buildMeegoProposalCard(
+    proposal: MeegoProposalRecord,
+    opts: {
+      consoleUrl?: string;
+      appendAiGeneratedTag?: boolean;
+      aiGeneratedTagText?: string;
+    } = {},
+  ): Record<string, unknown> {
+    const relationLabel =
+      proposal.relation === "both"
+        ? "指派给我 + 我关注"
+        : proposal.relation === "watched"
+          ? "我在关注人中"
+          : "指派给我";
+    const confMeta =
+      proposal.confidence === "high"
+        ? { label: "高置信度", color: "green" }
+        : proposal.confidence === "medium"
+          ? { label: "中置信度", color: "blue" }
+          : { label: "低置信度", color: "grey" };
+
+    const statusMeta =
+      proposal.status === "published"
+        ? { label: "已追加评论", color: "green", template: "green" }
+        : proposal.status === "dismissed"
+          ? { label: "已忽略", color: "grey", template: "grey" }
+          : proposal.status === "failed"
+            ? { label: "发布失败", color: "red", template: "red" }
+            : { label: "待确认发布", color: "indigo", template: "indigo" };
+
+    const elements: Array<Record<string, unknown>> = [];
+
+    const metaParts = [
+      `空间：**${proposal.projectName || proposal.projectKey}**`,
+      `类型：**${proposal.workItemTypeName || proposal.workItemType || "工单"}**`,
+      `状态：**${proposal.workItemStatus || "-"}**`,
+      `关系：**${relationLabel}**`,
+    ];
+    if (proposal.priority) metaParts.push(`优先级：**${proposal.priority}**`);
+    if (proposal.nodeNames.length > 0) {
+      metaParts.push(`节点：**${proposal.nodeNames.join("、")}**`);
+    }
+
+    elements.push({
+      tag: "markdown",
+      content: `${metaParts.join(" · ")}\n\n**核心结论：** ${proposal.summary || "已完成只读排查"}`,
+    });
+
+    if (proposal.analysis && proposal.analysis !== proposal.summary) {
+      elements.push({
+        tag: "markdown",
+        content: `**排查依据：**\n${proposal.analysis.slice(0, 900)}`,
+      });
+    }
+
+    if (proposal.evidences.length > 0) {
+      const evLines = proposal.evidences.slice(0, 5).map((e) => {
+        const refPart = e.ref ? `（\`${e.ref}\`）` : "";
+        return `- [${e.kind}] ${e.summary}${refPart}`;
+      });
+      elements.push({
+        tag: "markdown",
+        content: `**核验证据：**\n${evLines.join("\n")}`,
+      });
+    }
+
+    if (proposal.riskFlags.length > 0) {
+      elements.push({
+        tag: "markdown",
+        content: `<font color='orange'>⚠️ 留意提示：${proposal.riskFlags.join("、")}</font>`,
+      });
+    }
+
+    elements.push({ tag: "hr" });
+
+    if (proposal.status === "pending" || proposal.status === "failed") {
+      if (proposal.errorMessage) {
+        elements.push({
+          tag: "markdown",
+          content: `<font color='red'>上次发布报错：${proposal.errorMessage.slice(0, 200)}</font>`,
+        });
+      }
+      elements.push({
+        tag: "form",
+        name: `meego_form_${proposal.id}`,
+        elements: [
+          {
+            tag: "input",
+            name: "meego_comment",
+            required: true,
+            input_type: "multiline_text",
+            rows: 4,
+            width: "fill",
+            label: {
+              tag: "plain_text",
+              content: opts.appendAiGeneratedTag
+                ? `拟追加的 Meego 评论（可编辑，发布时自动附带 ${resolveAiGeneratedTagText(opts.aiGeneratedTagText)}）`
+                : "拟追加的 Meego 评论（可编辑后确认发布）",
+            },
+            placeholder: { tag: "plain_text", content: "输入要追加到 Meego 的评论内容..." },
+            default_value: proposal.editedComment || proposal.suggestedComment,
+          },
+          {
+            tag: "button",
+            name: `btn_meego_publish_${proposal.id}`,
+            form_action_type: "submit",
+            type: "primary_filled",
+            width: "fill",
+            text: {
+              tag: "plain_text",
+              content: "✅ 确认追加到 Meego 评论",
+            },
+            behaviors: [
+              {
+                type: "callback",
+                value: {
+                  action: "meego_publish",
+                  proposalId: String(proposal.id),
+                },
+              },
+            ],
+          },
+        ],
+      });
+
+      const actionCols: Array<Record<string, unknown>> = [
+        {
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: "default",
+              size: "small",
+              width: "fill",
+              text: { tag: "plain_text", content: "跳过 / 忽略" },
+              behaviors: [
+                {
+                  type: "callback",
+                  value: {
+                    action: "meego_dismiss",
+                    proposalId: String(proposal.id),
+                  },
+                },
+              ],
+            },
+          ],
+        },
+      ];
+
+      if (proposal.workItemUrl) {
+        actionCols.push({
+          tag: "column",
+          width: "weighted",
+          weight: 1,
+          elements: [
+            {
+              tag: "button",
+              type: "default",
+              size: "small",
+              width: "fill",
+              text: { tag: "plain_text", content: "🔗 打开 Meego 单" },
+              behaviors: [
+                {
+                  type: "open_url",
+                  default_url: proposal.workItemUrl,
+                  pc_url: proposal.workItemUrl,
+                  ios_url: "",
+                  android_url: "",
+                },
+              ],
+            },
+          ],
+        });
+      }
+
+      elements.push({
+        tag: "column_set",
+        flex_mode: "bisect",
+        horizontal_spacing: "8px",
+        columns: actionCols,
+      });
+    } else if (proposal.status === "published") {
+      elements.push({
+        tag: "markdown",
+        content:
+          `**✅ 已追加到 Meego 评论**${proposal.publishedCommentId ? `（comment_id: \`${proposal.publishedCommentId}\`）` : ""}\n` +
+          `${(proposal.editedComment || proposal.suggestedComment).slice(0, 600)}`,
+      });
+      if (proposal.workItemUrl) {
+        elements.push({
+          tag: "button",
+          type: "default",
+          size: "small",
+          text: { tag: "plain_text", content: "🔗 打开 Meego 查看评论" },
+          behaviors: [
+            {
+              type: "open_url",
+              default_url: proposal.workItemUrl,
+              pc_url: proposal.workItemUrl,
+              ios_url: "",
+              android_url: "",
+            },
+          ],
+        });
+      }
+    } else {
+      elements.push({
+        tag: "markdown",
+        content: `<font color='grey'>已忽略该评论草稿，未向 Meego 写入任何内容。</font>`,
+      });
+    }
+
+    const footerParts = [
+      `CyberStar Meego 主动式 Agent · 提案 #${proposal.id}`,
+      `工单 #${proposal.workItemId}`,
+    ];
+    if (opts.consoleUrl) {
+      footerParts.push(`[控制台](${opts.consoleUrl})`);
+    }
+    elements.push({
+      tag: "markdown",
+      content: `<font color='grey'>${footerParts.join(" · ")}</font>`,
+    });
+
+    return {
+      schema: "2.0",
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
+      header: {
+        template: statusMeta.template,
+        title: {
+          tag: "plain_text",
+          content: `🧩 Meego #${proposal.workItemId} ${proposal.workItemName}`.slice(0, 80),
+        },
+        text_tag_list: [
+          {
+            tag: "text_tag",
+            text: { tag: "plain_text", content: statusMeta.label },
+            color: statusMeta.color,
+          },
+          {
+            tag: "text_tag",
+            text: { tag: "plain_text", content: confMeta.label },
+            color: confMeta.color,
+          },
+        ],
+      },
+      body: {
+        direction: "vertical",
+        padding: "12px 12px 16px 12px",
+        vertical_spacing: "10px",
+        elements,
+      },
+    };
+  }
+
+  /**
+   * Build Feishu Card JSON 2.0 morning digest summary for overnight Meego proposals.
+   */
+  static buildMeegoDigestCard(
+    proposals: MeegoProposalRecord[],
+    opts: { consoleUrl?: string } = {},
+  ): Record<string, unknown> {
+    const lines = proposals.slice(0, 8).map((p, idx) => {
+      const rel = p.relation === "both" ? "指派+关注" : p.relation === "watched" ? "关注" : "指派";
+      const conf = p.confidence === "high" ? "高" : p.confidence === "medium" ? "中" : "低";
+      const titleLink = p.workItemUrl
+        ? `[#${p.workItemId} ${p.workItemName.slice(0, 36)}](${p.workItemUrl})`
+        : `#${p.workItemId} ${p.workItemName.slice(0, 36)}`;
+      return `${idx + 1}. **${titleLink}**（${rel} · ${conf}置信）\n   ${p.summary.slice(0, 72)}`;
+    });
+
+    const elements: Array<Record<string, unknown>> = [
+      {
+        tag: "markdown",
+        content:
+          `夜间/空闲巡检共整理出 **${proposals.length}** 条有明确依据的 Meego 评论草稿（均尚未自动发布，下方已附逐条确认卡片）：\n\n` +
+          lines.join("\n\n"),
+      },
+    ];
+
+    if (opts.consoleUrl) {
+      elements.push({
+        tag: "button",
+        type: "default",
+        size: "small",
+        text: { tag: "plain_text", content: "在 CyberStar 插件中心集中处理" },
+        behaviors: [
+          {
+            type: "open_url",
+            default_url: opts.consoleUrl,
+            pc_url: opts.consoleUrl,
+            ios_url: "",
+            android_url: "",
+          },
+        ],
+      });
+    }
+
+    return {
+      schema: "2.0",
+      config: {
+        update_multi: true,
+        width_mode: "default",
+      },
+      header: {
+        template: "indigo",
+        title: {
+          tag: "plain_text",
+          content: `🌙 Meego 夜间巡检晨报 · ${proposals.length} 条待确认结论`,
+        },
       },
       body: {
         direction: "vertical",

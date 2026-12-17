@@ -5,8 +5,10 @@ import { EventBus } from "./core/bus.js";
 import { FeishuClient } from "./core/feishu.js";
 import { FeishuUserClient } from "./core/feishuUser.js";
 import { FeishuWebSender } from "./core/feishuWebSender.js";
+import { LinkResolverService } from "./core/linkResolver.js";
 import { MemoryCore } from "./core/memory.js";
 import { PluginManager } from "./core/plugin.js";
+import { ProfileDistiller } from "./core/profileDistiller.js";
 import { LocalProjectIndex } from "./core/projectIndex.js";
 import { ProjectInvestigator } from "./core/projectInvestigator.js";
 import { AiCommandRunner } from "./core/aiCommandRunner.js";
@@ -14,6 +16,7 @@ import { NOOP_SECRET_CIPHER, type SecretCipher } from "./core/secretStore.js";
 import { resolveLogPath, rotateLogFile } from "./core/serviceManager.js";
 import { FeishuCopilotPlugin } from "./plugins/feishuCopilot.js";
 import { MacWeChatWatcherPlugin } from "./plugins/macWechat.js";
+import { MeegoAgentPlugin } from "./plugins/meegoAgent.js";
 import { Storage } from "./storage.js";
 
 export const CYBERSTAR_VERSION = "0.1.0";
@@ -30,10 +33,13 @@ export class CyberStarRuntime {
   readonly bus: EventBus;
   readonly projects: LocalProjectIndex;
   readonly investigator: ProjectInvestigator;
+  readonly linkResolver: LinkResolverService;
   readonly aiCommands: AiCommandRunner;
   readonly memory: MemoryCore;
+  readonly profileDistiller: ProfileDistiller;
   readonly plugins: PluginManager;
   readonly copilot: FeishuCopilotPlugin;
+  readonly meegoAgent: MeegoAgentPlugin;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
 
   constructor(opts: { dataDir?: string; loadEnv?: boolean; secretCipher?: SecretCipher } = {}) {
@@ -60,6 +66,11 @@ export class CyberStarRuntime {
     this.bus = new EventBus(this.configManager, this.storage, this.feishu, this.ai);
     this.projects = new LocalProjectIndex(this.storage, this.bus);
     this.investigator = new ProjectInvestigator(this.configManager, this.storage, this.projects);
+    this.linkResolver = new LinkResolverService(
+      () => this.configManager.config.ai,
+      () => this.configManager.config.aiCommand,
+      this.storage,
+    );
     this.aiCommands = new AiCommandRunner(
       this.configManager,
       this.storage,
@@ -67,6 +78,14 @@ export class CyberStarRuntime {
       this.feishu,
       this.projects,
     );
+    this.aiCommands.setUserIdentityProvider(() => {
+      const auth = this.feishuUser.getSafeStatus();
+      return {
+        userName: auth.userName,
+        openId: auth.openId,
+        email: auth.email,
+      };
+    });
     this.memory = new MemoryCore(
       this.configManager,
       this.storage,
@@ -88,12 +107,41 @@ export class CyberStarRuntime {
       this.memory,
       this.investigator,
       this.aiCommands,
+      this.linkResolver,
+      this.projects,
+    );
+
+    this.profileDistiller = new ProfileDistiller(
+      this.configManager,
+      this.storage,
+      this.ai,
+      this.feishuUser,
+      this.bus,
+      this.projects,
+      () => this.copilot.resolveBotOpenIdSafe(),
+    );
+    this.copilot.setProfileDistiller(this.profileDistiller);
+
+    this.meegoAgent = new MeegoAgentPlugin(
+      this.configManager,
+      this.storage,
+      this.bus,
+      this.feishu,
+      this.ai,
+      this.projects,
+      this.investigator,
+      this.linkResolver,
+    );
+
+    this.copilot.registerCardActionHandler("meego_", (ctx) =>
+      this.meegoAgent.handleCardAction(ctx),
     );
 
     this.plugins.register(
       new MacWeChatWatcherPlugin(this.configManager, this.storage, this.bus),
     );
     this.plugins.register(this.copilot);
+    this.plugins.register(this.meegoAgent);
   }
 
   runMaintenance(opts: {
@@ -133,6 +181,9 @@ export class CyberStarRuntime {
       maxRows: opts.aiCommandsMaxRows,
       retentionDays: opts.aiCommandsRetentionDays,
     });
+    this.storage.pruneOldImageCache();
+    this.storage.pruneOldLinkCache();
+    this.storage.pruneOldMeegoProposals();
     this.storage.checkpointWal();
 
     if (logRotated || deletedDrafts > 0 || deletedEvents > 0 || deletedAiCommands > 0) {
@@ -168,6 +219,7 @@ export class CyberStarRuntime {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;
     }
+    this.profileDistiller.cancelActiveJob();
     await this.plugins.stopAll();
     await this.aiCommands.shutdown();
     await this.copilot.shutdown();

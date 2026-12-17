@@ -14,6 +14,7 @@ import {
 } from "../../shared/schemas.js";
 import type { Storage } from "../storage.js";
 import { FeishuAPIError } from "./feishu.js";
+import { isSensitiveFileName, redactSecrets } from "./security.js";
 import {
   NOOP_SECRET_CIPHER,
   protectSecret,
@@ -86,6 +87,40 @@ export interface FeishuMessageReactionItem {
   actionTimeMs: number;
 }
 
+export interface FeishuMessageImageRef {
+  messageId: string;
+  imageKey: string;
+}
+
+export interface FeishuMessageFileRef {
+  messageId: string;
+  fileKey: string;
+  fileName: string;
+}
+
+export interface FeishuMessageLinkRef {
+  url: string;
+  label?: string;
+  source: "text" | "post_link" | "card_button" | "card_link" | "card_markdown" | "card_body";
+}
+
+export interface DownloadedFeishuImage {
+  messageId: string;
+  imageKey: string;
+  mimeType: string;
+  data: Buffer;
+  sizeBytes: number;
+}
+
+export interface DownloadedFeishuFile {
+  messageId: string;
+  fileKey: string;
+  fileName: string;
+  content: string;
+  sizeBytes: number;
+  truncated: boolean;
+}
+
 export interface FeishuUserMessageItem {
   messageId: string;
   chatId: string;
@@ -103,6 +138,9 @@ export interface FeishuUserMessageItem {
   mentions?: FeishuMessageMention[];
   mentionedMe?: boolean;
   mentionedAll?: boolean;
+  images?: FeishuMessageImageRef[];
+  files?: FeishuMessageFileRef[];
+  links?: FeishuMessageLinkRef[];
 }
 
 function accountsBaseUrl(domain: FeishuDomain): string {
@@ -250,7 +288,849 @@ export function extractInteractiveAtMentions(rawContent: string): FeishuMessageM
 }
 
 const DEFAULT_FEISHU_FETCH_TIMEOUT_MS = 18_000;
+const DEFAULT_FEISHU_RESOURCE_TIMEOUT_MS = 25_000;
+const DEFAULT_MAX_IMAGE_BYTES = 8 * 1024 * 1024;
+const DEFAULT_MAX_TEXT_FILE_BYTES = 128 * 1024;
+const SAFE_FEISHU_RESOURCE_KEY_RE = /^[A-Za-z0-9_.-]{4,200}$/;
 const REACTIVE_REFRESH_CODES = new Set([99991668, 99991669, 99991677, 20003]);
+
+const READABLE_TEXT_ATTACHMENT_EXTS = new Set([
+  ".txt",
+  ".log",
+  ".md",
+  ".markdown",
+  ".json",
+  ".jsonl",
+  ".yaml",
+  ".yml",
+  ".toml",
+  ".ini",
+  ".conf",
+  ".cfg",
+  ".csv",
+  ".tsv",
+  ".xml",
+  ".sql",
+  ".bat",
+  ".cmd",
+  ".ps1",
+  ".sh",
+  ".bash",
+  ".zsh",
+  ".py",
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".ts",
+  ".tsx",
+  ".jsx",
+  ".java",
+  ".kt",
+  ".go",
+  ".rs",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".h",
+  ".hpp",
+  ".cs",
+  ".lua",
+  ".gradle",
+  ".properties",
+  ".diff",
+  ".patch",
+  ".html",
+  ".css",
+]);
+
+function normalizeSafeImageKey(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const key = raw.trim();
+  if (!key || key.includes("..") || !SAFE_FEISHU_RESOURCE_KEY_RE.test(key)) return "";
+  return key;
+}
+
+/**
+ * Check whether a chat attachment filename is a safe, readable plain-text/code/script/log file
+ * (explicitly excludes sensitive credential files like `.env`, `.pem`, `.key`, `credentials.json`).
+ */
+export function isReadableTextAttachment(fileName: string): boolean {
+  const clean = fileName.trim();
+  if (!clean) return false;
+  const base = clean.split(/[/\\]/).pop() ?? clean;
+  if (isSensitiveFileName(base)) return false;
+  const dotIdx = base.lastIndexOf(".");
+  if (dotIdx <= 0) return false;
+  const ext = base.slice(dotIdx).toLowerCase();
+  return READABLE_TEXT_ATTACHMENT_EXTS.has(ext);
+}
+
+/**
+ * Extract downloadable file attachment refs (`file_key` + `file_name`) from Feishu `file` or `post` messages.
+ */
+export function extractFeishuMessageFiles(
+  msgType: string,
+  rawContent: string,
+): Array<{ fileKey: string; fileName: string }> {
+  if (!rawContent) return [];
+  if (msgType !== "file" && msgType !== "post") return [];
+  try {
+    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return [];
+
+    if (msgType === "file") {
+      const fileKey = normalizeSafeImageKey(parsed.file_key);
+      const fileName = typeof parsed.file_name === "string" ? parsed.file_name.trim() : "";
+      return fileKey ? [{ fileKey, fileName }] : [];
+    }
+
+    const out: Array<{ fileKey: string; fileName: string }> = [];
+    const seen = new Set<string>();
+    const rawFiles = Array.isArray(parsed.files) ? parsed.files : [];
+    for (const entry of rawFiles) {
+      if (!entry || typeof entry !== "object") continue;
+      const f = entry as Record<string, unknown>;
+      if (f.is_folder) continue;
+      const fileKey = normalizeSafeImageKey(f.file_key ?? f.key);
+      if (!fileKey || seen.has(fileKey)) continue;
+      seen.add(fileKey);
+      const fileName = typeof f.file_name === "string" ? f.file_name.trim() : "";
+      out.push({ fileKey, fileName });
+      if (out.length >= 4) break;
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Inject read-only text excerpts for chat file attachments into parsed message text.
+ */
+export function injectFileContentsIntoText(
+  text: string,
+  entries: Array<{ fileName: string; content: string | null | undefined }>,
+): string {
+  const valid = entries.filter((e) => Boolean(e.content && e.content.trim()));
+  if (valid.length === 0) return text;
+
+  let out = text;
+  const extras: string[] = [];
+  for (const entry of valid) {
+    const snippet = entry.content!.trim();
+    const block = `[文件内容摘要（${entry.fileName || "文本附件"}，仅只读解析未执行）：\n${snippet}\n]`;
+    const marker = entry.fileName ? `[文件] ${entry.fileName}` : "[文件]";
+    if (out.includes(marker) && !out.includes(`[文件内容摘要（${entry.fileName || "文本附件"}`)) {
+      out = out.replace(marker, `${marker}\n${block}`);
+    } else {
+      extras.push(block);
+    }
+  }
+  if (extras.length === 0) return out;
+  return out.trim() ? `${out.trim()}\n${extras.join("\n")}` : extras.join("\n");
+}
+
+function isLikelyBinaryBuffer(buf: Buffer): boolean {
+  const sampleLen = Math.min(buf.length, 8192);
+  if (sampleLen === 0) return false;
+  let weird = 0;
+  for (let i = 0; i < sampleLen; i++) {
+    const b = buf[i];
+    if (b === 0) return true;
+    if (b < 0x09 || (b > 0x0d && b < 0x20)) {
+      weird += 1;
+    }
+  }
+  return weird / sampleLen > 0.12;
+}
+
+const RAW_HTTP_URL_RE =
+  /https?:\/\/[^\s<>"'{}|\\^`\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+/gi;
+const MARKDOWN_LINK_RE = /\[([^\]\r\n]{1,120})\]\((https?:\/\/[^\s)]+)\)/gi;
+
+/**
+ * Normalize and validate an extracted HTTP(S) URL, stripping trailing punctuation
+ * while preserving balanced parentheses (e.g. Wikipedia or doc anchor URLs).
+ */
+export function cleanExtractedHttpUrl(raw: string): string {
+  let candidate = String(raw ?? "").trim();
+  if (!candidate) return "";
+  candidate = candidate.replace(/^[\s<("'`「『【《]+/, "");
+
+  // Trim trailing punctuation iteratively while keeping balanced parentheses
+  while (candidate.length > 0) {
+    if (/[.,;:!?，。；：！？、》】」』"'`>]$/.test(candidate)) {
+      candidate = candidate.slice(0, -1);
+      continue;
+    }
+    if (candidate.endsWith(")")) {
+      const opens = (candidate.match(/\(/g) ?? []).length;
+      const closes = (candidate.match(/\)/g) ?? []).length;
+      if (closes > opens) {
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+    }
+    if (candidate.endsWith("]")) {
+      const opens = (candidate.match(/\[/g) ?? []).length;
+      const closes = (candidate.match(/\]/g) ?? []).length;
+      if (closes > opens) {
+        candidate = candidate.slice(0, -1);
+        continue;
+      }
+    }
+    break;
+  }
+
+  if (!/^https?:\/\//i.test(candidate)) return "";
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (!parsed.hostname) return "";
+    return parsed.toString();
+  } catch {
+    return "";
+  }
+}
+
+function addUniqueLink(
+  out: FeishuMessageLinkRef[],
+  byUrl: Map<string, FeishuMessageLinkRef>,
+  rawUrl: unknown,
+  label: unknown,
+  source: FeishuMessageLinkRef["source"],
+  maxLinks = 8,
+): string {
+  if (typeof rawUrl !== "string") return "";
+  const url = cleanExtractedHttpUrl(rawUrl);
+  if (!url) return "";
+  const cleanLabel =
+    typeof label === "string"
+      ? label.replace(/\s+/g, " ").trim().slice(0, 80)
+      : "";
+  const existing = byUrl.get(url);
+  if (existing) {
+    if (!existing.label && cleanLabel && cleanLabel !== url) {
+      existing.label = cleanLabel;
+    }
+    return url;
+  }
+  if (out.length >= maxLinks) return url;
+  const ref: FeishuMessageLinkRef = {
+    url,
+    ...(cleanLabel && cleanLabel !== url ? { label: cleanLabel } : {}),
+    source,
+  };
+  out.push(ref);
+  byUrl.set(url, ref);
+  return url;
+}
+
+function pickFeishuLinkUrl(obj: unknown): string {
+  if (typeof obj === "string") return cleanExtractedHttpUrl(obj);
+  if (!obj || typeof obj !== "object") return "";
+  const rec = obj as Record<string, unknown>;
+  for (const key of ["pc_url", "default_url", "url", "android_url", "ios_url", "href"]) {
+    const val = rec[key];
+    if (typeof val === "string") {
+      const cleaned = cleanExtractedHttpUrl(val);
+      if (cleaned) return cleaned;
+    }
+  }
+  return "";
+}
+
+function extractFeishuPlainLabel(node: unknown): string {
+  if (typeof node === "string") return node.replace(/\s+/g, " ").trim();
+  if (!node || typeof node !== "object") return "";
+  const rec = node as Record<string, unknown>;
+  if (typeof rec.content === "string") return rec.content.replace(/\s+/g, " ").trim();
+  if (typeof rec.text === "string") return rec.text.replace(/\s+/g, " ").trim();
+  if (typeof rec.title === "string") return rec.title.replace(/\s+/g, " ").trim();
+  if (rec.title && typeof rec.title === "object") {
+    return extractFeishuPlainLabel(rec.title);
+  }
+  return "";
+}
+
+function extractUrlsIntoList(
+  text: string,
+  out: FeishuMessageLinkRef[],
+  byUrl: Map<string, FeishuMessageLinkRef>,
+  source: FeishuMessageLinkRef["source"],
+  maxLinks = 8,
+): void {
+  if (!text) return;
+  for (const match of text.matchAll(MARKDOWN_LINK_RE)) {
+    const label = match[1]?.trim() ?? "";
+    const url = match[2] ?? "";
+    addUniqueLink(out, byUrl, url, label, source === "text" ? "text" : "card_markdown", maxLinks);
+  }
+  for (const match of text.matchAll(RAW_HTTP_URL_RE)) {
+    addUniqueLink(out, byUrl, match[0], "", source, maxLinks);
+  }
+}
+
+/**
+ * Extract all deduplicated HTTP(S) links from plain or markdown text.
+ */
+export function extractLinksFromText(text: string, maxLinks = 8): FeishuMessageLinkRef[] {
+  const out: FeishuMessageLinkRef[] = [];
+  const byUrl = new Map<string, FeishuMessageLinkRef>();
+  extractUrlsIntoList(text, out, byUrl, "text", maxLinks);
+  return out;
+}
+
+function extractButtonOpenUrl(obj: Record<string, unknown>): string {
+  const direct = pickFeishuLinkUrl(obj.url) || pickFeishuLinkUrl(obj.multi_url);
+  if (direct) return direct;
+  if (Array.isArray(obj.behaviors)) {
+    for (const b of obj.behaviors) {
+      if (!b || typeof b !== "object") continue;
+      const rec = b as Record<string, unknown>;
+      if (rec.type === "open_url") {
+        const u = pickFeishuLinkUrl(rec);
+        if (u) return u;
+      }
+    }
+  }
+  return "";
+}
+
+function formatTableCellValue(val: unknown): string {
+  if (val === null || val === undefined) return "";
+  if (typeof val === "string") return val.replace(/\s+/g, " ").trim();
+  if (typeof val === "number" || typeof val === "boolean") return String(val);
+  if (Array.isArray(val)) {
+    return val
+      .map((item) => formatTableCellValue(item))
+      .filter(Boolean)
+      .join("/");
+  }
+  if (typeof val === "object") {
+    const rec = val as Record<string, unknown>;
+    for (const k of ["text", "content", "name", "display_name", "label", "value"]) {
+      if (typeof rec[k] === "string" && String(rec[k]).trim()) {
+        return String(rec[k]).replace(/\s+/g, " ").trim();
+      }
+    }
+  }
+  return "";
+}
+
+interface InteractiveCardParsedDetails {
+  bodyText: string;
+  links: FeishuMessageLinkRef[];
+}
+
+function extractInteractiveCardDetails(
+  parsed: Record<string, unknown>,
+  title: string,
+): InteractiveCardParsedDetails {
+  const lines: string[] = [];
+  const seen = new Set<string>();
+  const links: FeishuMessageLinkRef[] = [];
+  const linksByUrl = new Map<string, FeishuMessageLinkRef>();
+  if (title) seen.add(title.trim());
+
+  const pushLine = (raw: string) => {
+    const clean = raw
+      .replace(/<at\s+id=[^>]*>([^<]*)<\/at>/gi, (_, inner: string) =>
+        inner.trim() ? `@${inner.trim()}` : "@某人",
+      )
+      .replace(/<\/?font[^>]*>/gi, "")
+      .replace(/<\/?text_tag[^>]*>/gi, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/[ \t]+/g, " ")
+      .replace(/\n{3,}/g, "\n")
+      .trim();
+    if (!clean || clean.length < 2) return;
+    if (seen.has(clean)) return;
+    seen.add(clean);
+    lines.push(clean);
+  };
+
+  // Extract header subtitle & status tags (e.g. 待审批 / P0 / 已通过)
+  const headerObj =
+    parsed.header && typeof parsed.header === "object"
+      ? (parsed.header as Record<string, unknown>)
+      : null;
+  if (headerObj) {
+    const subtitle = extractFeishuPlainLabel(headerObj.subtitle);
+    if (subtitle && subtitle !== title) {
+      pushLine(subtitle);
+      extractUrlsIntoList(subtitle, links, linksByUrl, "card_body");
+    }
+    if (Array.isArray(headerObj.text_tag_list)) {
+      const tags = headerObj.text_tag_list
+        .map((t) =>
+          t && typeof t === "object"
+            ? extractFeishuPlainLabel((t as Record<string, unknown>).text ?? t)
+            : "",
+        )
+        .filter(Boolean)
+        .slice(0, 6);
+      if (tags.length > 0) {
+        pushLine(`标签：${tags.join(" / ")}`);
+      }
+    }
+  }
+
+  // Whole-card click URL (`card_link`)
+  const cardLinkUrl = pickFeishuLinkUrl(parsed.card_link);
+  if (cardLinkUrl) {
+    addUniqueLink(links, linksByUrl, cardLinkUrl, title || "卡片链接", "card_link");
+  }
+
+  const walk = (node: unknown, depth = 0): void => {
+    if (depth > 12 || lines.length >= 36 || !node) return;
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    if (typeof node !== "object") return;
+    const obj = node as Record<string, unknown>;
+    const tag = typeof obj.tag === "string" ? obj.tag : "";
+
+    // Extract URLs from interactive buttons (Card 1.0 url/multi_url & Card 2.0 behaviors.open_url);
+    // skip pure callback buttons so UI noise stays out of card text.
+    if (tag === "button") {
+      const url = extractButtonOpenUrl(obj);
+      if (url) {
+        const label = extractFeishuPlainLabel(obj.text);
+        addUniqueLink(links, linksByUrl, url, label, "card_button");
+        pushLine(label && label !== url ? `[按钮链接] ${label}: ${url}` : `[按钮链接] ${url}`);
+      }
+      return;
+    }
+
+    // Overflow menus may also contain open-url options
+    if (tag === "overflow") {
+      if (Array.isArray(obj.options)) {
+        for (const opt of obj.options) {
+          if (!opt || typeof opt !== "object") continue;
+          const o = opt as Record<string, unknown>;
+          const url = extractButtonOpenUrl(o);
+          if (url) {
+            const label = extractFeishuPlainLabel(o.text);
+            addUniqueLink(links, linksByUrl, url, label, "card_button");
+            pushLine(label && label !== url ? `[菜单链接] ${label}: ${url}` : `[菜单链接] ${url}`);
+          }
+        }
+      }
+      return;
+    }
+
+    // Skip non-link interactive inputs / pickers
+    if (
+      tag === "input" ||
+      tag === "select_static" ||
+      tag === "select_person" ||
+      tag === "date_picker" ||
+      tag === "picker_datetime" ||
+      tag === "picker_time"
+    ) {
+      return;
+    }
+
+    // Card 2.0 structured table (`columns` + `rows`)
+    if (tag === "table") {
+      const colLabels = new Map<string, string>();
+      const colOrder: string[] = [];
+      if (Array.isArray(obj.columns)) {
+        for (const col of obj.columns) {
+          if (!col || typeof col !== "object") continue;
+          const c = col as Record<string, unknown>;
+          const name = typeof c.name === "string" ? c.name.trim() : "";
+          if (!name) continue;
+          const display =
+            typeof c.display_name === "string" && c.display_name.trim()
+              ? c.display_name.trim()
+              : name;
+          colLabels.set(name, display);
+          colOrder.push(name);
+        }
+      }
+      if (Array.isArray(obj.rows)) {
+        for (const row of obj.rows.slice(0, 10)) {
+          if (!row || typeof row !== "object" || Array.isArray(row)) continue;
+          const r = row as Record<string, unknown>;
+          const keys = colOrder.length > 0 ? colOrder : Object.keys(r);
+          const cells: string[] = [];
+          for (const key of keys.slice(0, 8)) {
+            const val = formatTableCellValue(r[key]);
+            if (!val) continue;
+            extractUrlsIntoList(val, links, linksByUrl, "card_body");
+            const headerLabel = colLabels.get(key) ?? key;
+            cells.push(`${headerLabel}: ${val}`);
+          }
+          if (cells.length > 0) {
+            pushLine(cells.join(" | "));
+          }
+        }
+      }
+      return;
+    }
+
+    if (tag === "img") {
+      const alt = extractFeishuPlainLabel(obj.alt) || extractFeishuPlainLabel(obj.title);
+      if (alt && !/^(image|img|图片)$/i.test(alt)) {
+        pushLine(`[卡片图：${alt}]`);
+      }
+      return;
+    }
+
+    if (tag === "at") {
+      const name = String(obj.user_name ?? obj.name ?? obj.user_id ?? "").trim();
+      if (name) pushLine(`@${name}`);
+      return;
+    }
+
+    if (tag === "person") {
+      const name = String(obj.user_name ?? obj.name ?? "").trim();
+      if (name) pushLine(name);
+      return;
+    }
+
+    if (tag === "markdown" && typeof obj.content === "string") {
+      extractUrlsIntoList(obj.content, links, linksByUrl, "card_markdown");
+      pushLine(obj.content);
+      return;
+    }
+    if ((tag === "plain_text" || tag === "lark_md") && typeof obj.content === "string") {
+      extractUrlsIntoList(obj.content, links, linksByUrl, "card_markdown");
+      pushLine(obj.content);
+      return;
+    }
+    if (tag === "a" && typeof obj.href === "string") {
+      const label = typeof obj.text === "string" ? obj.text.trim() : "";
+      const href = addUniqueLink(links, linksByUrl, obj.href, label, "card_body") || obj.href.trim();
+      if (href) pushLine(label && label !== href ? `${label} (${href})` : href);
+      return;
+    }
+    if (tag === "text" && typeof obj.text === "string") {
+      extractUrlsIntoList(obj.text, links, linksByUrl, "card_body");
+      pushLine(obj.text);
+      return;
+    }
+
+    // Walk nested elements / body / fields / columns / content / actions / extra / collapsible header
+    const childKeys = [
+      "header",
+      "title",
+      "subtitle",
+      "body",
+      "elements",
+      "fields",
+      "columns",
+      "actions",
+      "extra",
+      "text",
+      "content",
+      "rows",
+      "panels",
+    ];
+    for (const k of childKeys) {
+      if (k in obj && obj[k] !== undefined) {
+        walk(obj[k], depth + 1);
+      }
+    }
+  };
+
+  if (parsed.body) walk(parsed.body, 0);
+  if (parsed.elements) walk(parsed.elements, 0);
+
+  if (cardLinkUrl && !lines.some((line) => line.includes(cardLinkUrl))) {
+    pushLine(`[卡片链接] ${cardLinkUrl}`);
+  }
+
+  const joined = lines.join("\n").trim();
+  const bodyText =
+    !joined ? "" : joined.length > 1400 ? `${joined.slice(0, 1397)}…` : joined;
+  return { bodyText, links };
+}
+
+/**
+ * Extract all deduplicated HTTP(S) links from a raw Feishu message payload
+ * (plain text, rich-text `post` links, interactive card buttons / card_link / markdown, etc.).
+ */
+export function extractFeishuMessageLinks(
+  msgType: string,
+  rawContent: string,
+  parsedText?: string,
+  maxLinks = 8,
+): FeishuMessageLinkRef[] {
+  const out: FeishuMessageLinkRef[] = [];
+  const byUrl = new Map<string, FeishuMessageLinkRef>();
+
+  if (rawContent) {
+    try {
+      const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+      if (parsed && typeof parsed === "object") {
+        if (msgType === "interactive") {
+          const title =
+            typeof parsed.title === "string"
+              ? parsed.title.trim()
+              : extractFeishuPlainLabel((parsed.header as Record<string, unknown> | undefined)?.title);
+          const details = extractInteractiveCardDetails(parsed, title);
+          for (const link of details.links) {
+            addUniqueLink(out, byUrl, link.url, link.label, link.source, maxLinks);
+          }
+        } else if (msgType === "post") {
+          const walkRows = (rows: unknown) => {
+            if (!Array.isArray(rows)) return;
+            for (const row of rows) {
+              if (!Array.isArray(row)) continue;
+              for (const node of row) {
+                if (!node || typeof node !== "object") continue;
+                const n = node as Record<string, unknown>;
+                if (n.tag === "a" && typeof n.href === "string") {
+                  addUniqueLink(out, byUrl, n.href, n.text, "post_link", maxLinks);
+                } else if (typeof n.text === "string") {
+                  extractUrlsIntoList(n.text, out, byUrl, "text", maxLinks);
+                }
+              }
+            }
+          };
+          if (Array.isArray(parsed.content)) {
+            walkRows(parsed.content);
+          } else {
+            const locale = (parsed.zh_cn ?? parsed.en_us ?? Object.values(parsed)[0]) as
+              | Record<string, unknown>
+              | undefined;
+            if (locale && typeof locale === "object") {
+              if (typeof locale.title === "string") {
+                extractUrlsIntoList(locale.title, out, byUrl, "text", maxLinks);
+              }
+              walkRows(locale.content);
+            }
+          }
+        } else {
+          const directUrl = pickFeishuLinkUrl(parsed);
+          if (directUrl) {
+            addUniqueLink(
+              out,
+              byUrl,
+              directUrl,
+              extractFeishuPlainLabel(parsed),
+              "card_body",
+              maxLinks,
+            );
+          }
+          if (typeof parsed.text === "string") {
+            extractUrlsIntoList(parsed.text, out, byUrl, "text", maxLinks);
+          }
+        }
+      }
+    } catch {
+      // Fall back to parsedText below
+    }
+  }
+
+  if (parsedText) {
+    extractUrlsIntoList(parsedText, out, byUrl, "text", maxLinks);
+  }
+  return out;
+}
+
+/**
+ * Extract downloadable Feishu image keys from raw message content JSON.
+ * Supports `image` messages and inline `img` nodes inside `post` rich-text messages.
+ * Explicitly excludes `sticker` messages (unsupported by Feishu resource download API).
+ */
+export function extractFeishuMessageImageKeys(msgType: string, rawContent: string): string[] {
+  if (!rawContent) return [];
+  if (msgType === "sticker") return [];
+  if (msgType !== "image" && msgType !== "post") return [];
+
+  try {
+    const parsed = JSON.parse(rawContent) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object") return [];
+
+    if (msgType === "image") {
+      const key = normalizeSafeImageKey(parsed.image_key ?? parsed.img_key);
+      return key ? [key] : [];
+    }
+
+    // msgType === "post": preserve inline order so each key aligns 1:1 with `[图片]` placeholders
+    const keys: string[] = [];
+    const walkRows = (rows: unknown) => {
+      if (!Array.isArray(rows)) return;
+      for (const row of rows) {
+        if (!Array.isArray(row)) continue;
+        for (const node of row) {
+          if (!node || typeof node !== "object") continue;
+          const n = node as Record<string, unknown>;
+          if (n.tag !== "img") continue;
+          const key = normalizeSafeImageKey(n.image_key ?? n.img_key);
+          if (key) {
+            keys.push(key);
+            if (keys.length >= 8) return;
+          }
+        }
+      }
+    };
+
+    if (Array.isArray(parsed.content)) {
+      walkRows(parsed.content);
+    } else {
+      const locale = (parsed.zh_cn ?? parsed.en_us ?? Object.values(parsed)[0]) as
+        | Record<string, unknown>
+        | undefined;
+      if (locale && typeof locale === "object") {
+        walkRows(locale.content);
+      }
+    }
+    return keys;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Sniff image MIME type from binary magic bytes first (Feishu often responds with
+ * `application/octet-stream`), falling back to a safe `image/*` HTTP Content-Type header.
+ */
+export function detectImageMimeType(
+  buf: Buffer,
+  headerContentType?: string | null,
+): string | null {
+  if (!buf || buf.length < 4) return null;
+
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  // JPEG: FF D8 FF
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  // GIF87a / GIF89a: 47 49 46 38
+  if (buf[0] === 0x47 && buf[1] === 0x49 && buf[2] === 0x46 && buf[3] === 0x38) {
+    return "image/gif";
+  }
+  // WebP: RIFF....WEBP
+  if (
+    buf.length >= 12 &&
+    buf[0] === 0x52 &&
+    buf[1] === 0x49 &&
+    buf[2] === 0x46 &&
+    buf[3] === 0x46 &&
+    buf[8] === 0x57 &&
+    buf[9] === 0x45 &&
+    buf[10] === 0x42 &&
+    buf[11] === 0x50
+  ) {
+    return "image/webp";
+  }
+  // BMP: 42 4D
+  if (buf[0] === 0x42 && buf[1] === 0x4d) {
+    return "image/bmp";
+  }
+
+  const rawCt = String(headerContentType ?? "")
+    .split(";")[0]
+    .trim()
+    .toLowerCase();
+  if (
+    rawCt === "image/png" ||
+    rawCt === "image/jpeg" ||
+    rawCt === "image/jpg" ||
+    rawCt === "image/webp" ||
+    rawCt === "image/gif" ||
+    rawCt === "image/bmp"
+  ) {
+    return rawCt === "image/jpg" ? "image/jpeg" : rawCt;
+  }
+
+  return null;
+}
+
+/**
+ * Replace `[图片]` placeholders in parsed Feishu message text with recognized image captions.
+ * Keeps unrecognized placeholders intact and appends any extra captions cleanly if counts differ.
+ */
+export function injectImageDescriptionsIntoText(
+  text: string,
+  descriptions: Array<string | null | undefined>,
+): string {
+  if (!descriptions.length) return text;
+  const cleaned = descriptions.map((d) => (d ? d.replace(/\s+/g, " ").trim() : ""));
+  if (!cleaned.some(Boolean)) return text;
+
+  const multi = descriptions.length > 1;
+  let idx = 0;
+  const replaced = text.replace(/\[图片\]/g, (match) => {
+    if (idx >= cleaned.length) return match;
+    const desc = cleaned[idx];
+    const slotNum = idx + 1;
+    idx += 1;
+    if (!desc) return match;
+    return multi ? `[图片${slotNum}识别：${desc}]` : `[图片识别：${desc}]`;
+  });
+
+  const extras: string[] = [];
+  for (let i = idx; i < cleaned.length; i++) {
+    const desc = cleaned[i];
+    if (!desc) continue;
+    extras.push(multi ? `[图片${i + 1}识别：${desc}]` : `[图片识别：${desc}]`);
+  }
+  if (extras.length === 0) return replaced;
+  return replaced.trim() ? `${replaced.trim()}\n${extras.join("\n")}` : extras.join("\n");
+}
+
+async function readResponseBufferBounded(resp: Response, maxBytes: number): Promise<Buffer> {
+  const clHeader = resp.headers.get("content-length");
+  if (clHeader) {
+    const cl = Number.parseInt(clHeader, 10);
+    if (Number.isFinite(cl) && cl > maxBytes) {
+      try {
+        await resp.body?.cancel();
+      } catch {
+        // Ignore cancel failure
+      }
+      throw new Error(`图片体积过大（${(cl / (1024 * 1024)).toFixed(1)} MB，上限 ${Math.round(maxBytes / (1024 * 1024))} MB）`);
+    }
+  }
+
+  if (resp.body && typeof resp.body.getReader === "function") {
+    const reader = resp.body.getReader();
+    const chunks: Buffer[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`图片体积超过上限（>${Math.round(maxBytes / (1024 * 1024))} MB）`);
+        }
+        chunks.push(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+      }
+      return Buffer.concat(chunks, total);
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  const ab = await resp.arrayBuffer();
+  if (ab.byteLength > maxBytes) {
+    throw new Error(`图片体积超过上限（>${Math.round(maxBytes / (1024 * 1024))} MB）`);
+  }
+  return Buffer.from(ab);
+}
 
 async function fetchWithTimeout(
   url: string,
@@ -310,10 +1190,25 @@ export function parseFeishuMessageContent(
             .map((node) => {
               if (!node || typeof node !== "object") return "";
               const n = node as Record<string, unknown>;
-              if (n.tag === "text" || n.tag === "a") return String(n.text ?? "");
+              if (n.tag === "text") return String(n.text ?? "");
+              if (n.tag === "a") {
+                const label = String(n.text ?? "").trim();
+                const href = typeof n.href === "string" ? n.href.trim() : "";
+                if (href && /^https?:\/\//i.test(href) && !label.includes(href)) {
+                  return label ? `${label} (${href})` : href;
+                }
+                return label || href;
+              }
               if (n.tag === "at") return `@${String(n.user_name ?? n.user_id ?? "某人")}`;
               if (n.tag === "img") return "[图片]";
               if (n.tag === "media") return "[视频]";
+              if (n.tag === "md") return String(n.text ?? "");
+              if (n.tag === "code_block") {
+                const lang = typeof n.language === "string" && n.language.trim() ? `(${n.language.trim()})` : "";
+                const code = String(n.text ?? "").trim();
+                return code ? `\n[代码块${lang}]\n${code}\n` : "";
+              }
+              if (n.tag === "hr") return "\n";
               return String(n.text ?? "");
             })
             .join("")
@@ -335,20 +1230,25 @@ export function parseFeishuMessageContent(
           walkRows(locale.content);
         }
       }
+      if (Array.isArray(parsed.files)) {
+        for (const f of parsed.files) {
+          if (!f || typeof f !== "object") continue;
+          const fname = typeof (f as Record<string, unknown>).file_name === "string"
+            ? String((f as Record<string, unknown>).file_name).trim()
+            : "";
+          parts.push(fname ? `[文件] ${fname}` : "[文件]");
+        }
+      }
       return applyMentionReplacements(parts.join("\n").trim(), mentions) || "[富文本消息]";
     }
     if (msgType === "interactive") {
       const title =
         typeof parsed.title === "string"
           ? parsed.title.trim()
-          : typeof (parsed.header as Record<string, unknown> | undefined)?.title === "object"
-            ? String(
-                (
-                  (parsed.header as Record<string, unknown>).title as Record<string, unknown>
-                ).content ?? "",
-              ).trim()
-            : "";
-      return title ? `[卡片] ${title}` : "[交互卡片]";
+          : extractFeishuPlainLabel((parsed.header as Record<string, unknown> | undefined)?.title);
+      const { bodyText } = extractInteractiveCardDetails(parsed, title);
+      const header = title ? `[卡片] ${title}` : "[交互卡片]";
+      return bodyText ? applyMentionReplacements(`${header}\n${bodyText}`, mentions) : header;
     }
     if (msgType === "image") return "[图片]";
     if (msgType === "file") {
@@ -358,11 +1258,39 @@ export function parseFeishuMessageContent(
     if (msgType === "audio") return "[语音]";
     if (msgType === "media") return "[视频]";
     if (msgType === "sticker") return "[表情]";
-    if (msgType === "share_chat") return "[分享群聊]";
-    if (msgType === "share_user") return "[分享名片]";
+    if (msgType === "location") {
+      const name = typeof parsed.name === "string" ? parsed.name.trim() : "";
+      return name ? `[位置] ${name}` : "[位置]";
+    }
+    if (msgType === "folder") {
+      const name = String(parsed.file_name ?? parsed.name ?? "").trim();
+      const url = pickFeishuLinkUrl(parsed);
+      const parts = [name ? `[文件夹] ${name}` : "[文件夹]"];
+      if (url) parts.push(url);
+      return parts.join(" ");
+    }
+    if (msgType === "share_chat") {
+      const name = String(parsed.chat_name ?? parsed.name ?? "").trim();
+      return name ? `[分享群聊] ${name}` : "[分享群聊]";
+    }
+    if (msgType === "share_user") {
+      const name = String(parsed.user_name ?? parsed.name ?? "").trim();
+      return name ? `[分享名片] ${name}` : "[分享名片]";
+    }
+    if (msgType === "todo" || msgType === "calendar" || msgType === "share_calendar_event") {
+      const summary = String(parsed.summary ?? parsed.title ?? "").trim();
+      const url = pickFeishuLinkUrl(parsed);
+      const label = msgType === "todo" ? "[待办]" : "[日程]";
+      return [label, summary, url].filter(Boolean).join(" ");
+    }
     if (msgType === "merge_forward") return "[合并转发消息]";
     if (typeof parsed.text === "string" && parsed.text.trim()) {
       return parsed.text.trim();
+    }
+    const fallbackUrl = pickFeishuLinkUrl(parsed);
+    const fallbackTitle = extractFeishuPlainLabel(parsed);
+    if (fallbackTitle || fallbackUrl) {
+      return [`[${msgType || "消息"}]`, fallbackTitle, fallbackUrl].filter(Boolean).join(" ");
     }
     return `[${msgType || "消息"}]`;
   } catch {
@@ -493,6 +1421,7 @@ export class FeishuUserClient {
         canReactViaOpenApi: false,
         canReadReactionsViaOpenApi: false,
         canReadCalendarViaOpenApi: false,
+        canSearchMessagesViaOpenApi: false,
         expiresAt: null,
         refreshExpiresAt: null,
         hasRefreshToken: false,
@@ -529,6 +1458,7 @@ export class FeishuUserClient {
         grantedSet.has("calendar:calendar.event:read") ||
         grantedSet.has("calendar:calendar:readonly") ||
         grantedSet.has("calendar:calendar"),
+      canSearchMessagesViaOpenApi: grantedSet.has("search:message"),
       expiresAt: new Date(stored.expiresAtMs).toISOString(),
       refreshExpiresAt: stored.refreshExpiresAtMs
         ? new Date(stored.refreshExpiresAtMs).toISOString()
@@ -1178,36 +2108,170 @@ export class FeishuUserClient {
 
   private async fetchChatsByTypes(
     types: CopilotChatType[],
-    pageSize: number,
+    maxItems: number,
+    maxPages = 1,
   ): Promise<FeishuUserChatItem[]> {
-    const data = await this.requestAsUser<{
-      items?: Array<{
-        chat_id?: string;
-        name?: string;
-        chat_mode?: string;
-        p2p_target_id?: string;
-        external?: boolean;
-      }>;
-    }>({
-      method: "GET",
-      path: "/open-apis/im/v1/chats",
-      params: {
-        sort_type: "ByActiveTimeDesc",
-        types: types.join(","),
-        user_id_type: "open_id",
-        page_size: Math.max(1, Math.min(pageSize, 100)),
-      },
-    });
+    const safeMax = Math.max(1, Math.min(maxItems, 200));
+    const safePages = Math.max(1, Math.min(maxPages, 4));
+    const collected: FeishuUserChatItem[] = [];
+    const seen = new Set<string>();
+    let pageToken = "";
 
-    return (data.items ?? [])
-      .filter((c): c is typeof c & { chat_id: string } => Boolean(c.chat_id))
-      .map((c) => ({
-        chatId: c.chat_id,
-        name: c.name?.trim() || (c.chat_mode === "p2p" ? "单聊" : "(未命名群聊)"),
-        chatType: c.chat_mode === "p2p" ? "p2p" : "group",
-        p2pTargetId: c.p2p_target_id ?? "",
-        external: Boolean(c.external),
-      }));
+    for (let page = 0; page < safePages && collected.length < safeMax; page += 1) {
+      const remaining = safeMax - collected.length;
+      const data = await this.requestAsUser<{
+        items?: Array<{
+          chat_id?: string;
+          name?: string;
+          chat_mode?: string;
+          p2p_target_id?: string;
+          external?: boolean;
+        }>;
+        has_more?: boolean;
+        page_token?: string;
+      }>({
+        method: "GET",
+        path: "/open-apis/im/v1/chats",
+        params: {
+          sort_type: "ByActiveTimeDesc",
+          types: types.join(","),
+          user_id_type: "open_id",
+          page_size: Math.max(1, Math.min(remaining, 100)),
+          ...(pageToken ? { page_token: pageToken } : {}),
+        },
+      });
+
+      for (const c of data.items ?? []) {
+        if (!c.chat_id || seen.has(c.chat_id)) continue;
+        seen.add(c.chat_id);
+        collected.push({
+          chatId: c.chat_id,
+          name: c.name?.trim() || (c.chat_mode === "p2p" ? "单聊" : "(未命名群聊)"),
+          chatType: c.chat_mode === "p2p" ? "p2p" : "group",
+          p2pTargetId: c.p2p_target_id ?? "",
+          external: Boolean(c.external),
+        });
+        if (collected.length >= safeMax) break;
+      }
+
+      if (!data.has_more || !data.page_token) break;
+      pageToken = data.page_token;
+    }
+
+    return collected;
+  }
+
+  async searchUserChats(query: string, pageSize = 20): Promise<FeishuUserChatItem[]> {
+    const clean = query.trim();
+    if (!clean) return [];
+    try {
+      const data = await this.requestAsUser<{
+        items?: Array<{
+          chat_id?: string;
+          name?: string;
+          chat_mode?: string;
+          p2p_target_id?: string;
+          external?: boolean;
+        }>;
+      }>({
+        method: "GET",
+        path: "/open-apis/im/v1/chats/search",
+        params: {
+          user_id_type: "open_id",
+          query: clean,
+          page_size: Math.max(1, Math.min(pageSize, 50)),
+        },
+      });
+      return (data.items ?? [])
+        .filter((c): c is typeof c & { chat_id: string } => Boolean(c.chat_id))
+        .map((c) => ({
+          chatId: c.chat_id,
+          name: c.name?.trim() || (c.chat_mode === "p2p" ? "单聊" : "(未命名群聊)"),
+          chatType: c.chat_mode === "p2p" ? "p2p" : "group",
+          p2pTargetId: c.p2p_target_id ?? "",
+          external: Boolean(c.external),
+          isMuted: false,
+        }));
+    } catch {
+      return [];
+    }
+  }
+
+  /**
+   * Paginated chat listing with mute annotations and optional search fallback,
+   * used for profile cold-start selection and periodic profile discovery.
+   */
+  async listChatsForProfileDiscovery(opts: {
+    types?: CopilotChatType[];
+    maxPerType?: number;
+    query?: string;
+    includeMuted?: boolean;
+  } = {}): Promise<FeishuUserChatItem[]> {
+    const types = opts.types && opts.types.length > 0 ? opts.types : (["p2p", "group"] as CopilotChatType[]);
+    const maxPerType = Math.max(10, Math.min(opts.maxPerType ?? 80, 150));
+    const includeMuted = opts.includeMuted !== false;
+    const wantsP2P = types.includes("p2p");
+    const wantsGroup = types.includes("group");
+
+    const [p2pRaw, groupRaw] = await Promise.all([
+      wantsP2P ? this.fetchChatsByTypes(["p2p"], maxPerType, 2) : Promise.resolve([]),
+      wantsGroup ? this.fetchChatsByTypes(["group"], maxPerType, 2) : Promise.resolve([]),
+    ]);
+
+    const mutedMap = new Map<string, boolean>();
+    if (groupRaw.length > 0) {
+      for (let i = 0; i < groupRaw.length; i += 10) {
+        const chunk = groupRaw.slice(i, i + 10).map((c) => c.chatId);
+        try {
+          const muteRes = await this.requestAsUser<{
+            items?: Array<{ chat_id?: string; is_muted?: boolean }>;
+          }>({
+            method: "POST",
+            path: "/open-apis/im/v1/chat_user_setting/batch_query",
+            body: { chat_ids: chunk },
+          });
+          for (const entry of muteRes.items ?? []) {
+            if (entry.chat_id) mutedMap.set(entry.chat_id, Boolean(entry.is_muted));
+          }
+        } catch (err) {
+          if (
+            err instanceof FeishuAPIError &&
+            (err.code === 0 || err.code === 99991679 || err.code === 99991672 || err.code === 99991668)
+          ) {
+            break;
+          }
+        }
+      }
+    }
+
+    const p2pAnnotated = p2pRaw.map((c) => ({ ...c, isMuted: false }));
+    const groupAnnotated = groupRaw
+      .map((c) => ({ ...c, isMuted: mutedMap.get(c.chatId) ?? false }))
+      .filter((c) => includeMuted || !c.isMuted);
+
+    const byId = new Map<string, FeishuUserChatItem>();
+    for (const c of [...groupAnnotated, ...p2pAnnotated]) {
+      if (!byId.has(c.chatId)) byId.set(c.chatId, c);
+    }
+
+    const query = (opts.query ?? "").trim();
+    if (!query) {
+      return Array.from(byId.values());
+    }
+
+    const needle = query.toLowerCase();
+    const matched = Array.from(byId.values()).filter(
+      (c) => c.name.toLowerCase().includes(needle) || c.chatId.toLowerCase().includes(needle),
+    );
+    if (wantsGroup) {
+      const searched = await this.searchUserChats(query, 20);
+      for (const s of searched) {
+        if (!types.includes(s.chatType)) continue;
+        if (matched.some((m) => m.chatId === s.chatId)) continue;
+        matched.push({ ...s, isMuted: mutedMap.get(s.chatId) ?? false });
+      }
+    }
+    return matched;
   }
 
   async listUserChats(opts: {
@@ -1392,12 +2456,26 @@ export class FeishuUserClient {
               (mt) => mt.id === ownerOpenId && (!mt.idType || mt.idType === "open_id"),
             ),
         );
+        const imageKeys = extractFeishuMessageImageKeys(msgType, rawContent);
+        const images: FeishuMessageImageRef[] = imageKeys.map((imageKey) => ({
+          messageId: m.message_id,
+          imageKey,
+        }));
+        const fileRefs = extractFeishuMessageFiles(msgType, rawContent);
+        const files: FeishuMessageFileRef[] = fileRefs.map((f) => ({
+          messageId: m.message_id,
+          fileKey: f.fileKey,
+          fileName: f.fileName,
+        }));
+
+        const parsedText = parseFeishuMessageContent(msgType, rawContent, mergedMentions);
+        const links = extractFeishuMessageLinks(msgType, rawContent, parsedText);
 
         return {
           messageId: m.message_id,
           chatId: m.chat_id || fallbackChatId,
           msgType,
-          text: parseFeishuMessageContent(msgType, rawContent, mergedMentions),
+          text: parsedText,
           senderId: m.sender?.id ?? "",
           senderType: m.sender?.sender_type ?? "",
           senderName: m.sender?.sender_name?.trim() || "",
@@ -1413,6 +2491,9 @@ export class FeishuUserClient {
           ...(mergedMentions.length > 0 ? { mentions: mergedMentions } : {}),
           mentionedMe,
           mentionedAll,
+          ...(images.length > 0 ? { images } : {}),
+          ...(files.length > 0 ? { files } : {}),
+          ...(links.length > 0 ? { links } : {}),
         };
       });
   }
@@ -1462,6 +2543,132 @@ export class FeishuUserClient {
     return this.mapRawMessages(data.items ?? [], chatId);
   }
 
+  /**
+   * Paginated historical message fetch for cold-start and incremental profile distillation.
+   * Returns messages sorted chronologically ascending within `[startTimeMs, endTimeMs]`.
+   */
+  async listChatMessagesHistory(
+    chatId: string,
+    opts: {
+      startTimeMs: number;
+      endTimeMs?: number;
+      maxMessages?: number;
+      maxPages?: number;
+      pageDelayMs?: number;
+      signal?: AbortSignal;
+    },
+  ): Promise<{
+    messages: FeishuUserMessageItem[];
+    latestMessageTs: number;
+    truncated: boolean;
+    pagesFetched: number;
+  }> {
+    const cleanChatId = chatId.trim();
+    if (!cleanChatId) {
+      return { messages: [], latestMessageTs: 0, truncated: false, pagesFetched: 0 };
+    }
+    const maxMessages = Math.max(10, Math.min(Math.floor(opts.maxMessages ?? 200), 400));
+    const maxPages = Math.max(1, Math.min(Math.floor(opts.maxPages ?? Math.ceil(maxMessages / 50)), 8));
+    const startTimeMs = Math.max(0, Math.floor(opts.startTimeMs));
+    const endTimeMs = opts.endTimeMs && opts.endTimeMs > 0 ? Math.floor(opts.endTimeMs) : 0;
+    const pageDelayMs = Math.max(0, Math.min(opts.pageDelayMs ?? 150, 2000));
+
+    const seen = new Set<string>();
+    const collected: FeishuUserMessageItem[] = [];
+    let latestMessageTs = 0;
+    let pageToken = "";
+    let pagesFetched = 0;
+    let truncated = false;
+
+    for (let page = 0; page < maxPages; page += 1) {
+      if (opts.signal?.aborted) break;
+      if (page > 0 && pageDelayMs > 0) {
+        await new Promise((r) => setTimeout(r, pageDelayMs));
+        if (opts.signal?.aborted) break;
+      }
+
+      const pageSize = Math.min(50, Math.max(1, maxMessages - collected.length));
+      const data = await this.requestAsUser<{
+        items?: Array<{
+          message_id?: string;
+          chat_id?: string;
+          msg_type?: string;
+          create_time?: string;
+          deleted?: boolean;
+          thread_id?: string;
+          parent_id?: string;
+          root_id?: string;
+          body?: { content?: string };
+          mentions?: Array<{
+            key?: string;
+            id?: string;
+            id_type?: string;
+            name?: string;
+          }>;
+          sender?: {
+            id?: string;
+            sender_type?: string;
+            sender_name?: string;
+          };
+        }>;
+        has_more?: boolean;
+        page_token?: string;
+      }>({
+        method: "GET",
+        path: "/open-apis/im/v1/messages",
+        params: {
+          container_id_type: "chat",
+          container_id: cleanChatId,
+          sort_type: "ByCreateTimeDesc",
+          page_size: pageSize,
+          with_sender_name: "true",
+          ...(startTimeMs > 0 ? { start_time: String(Math.floor(startTimeMs / 1000)) } : {}),
+          ...(endTimeMs > 0 ? { end_time: String(Math.ceil(endTimeMs / 1000)) } : {}),
+          ...(pageToken ? { page_token: pageToken } : {}),
+        },
+      });
+      pagesFetched += 1;
+
+      const mapped = this.mapRawMessages(data.items ?? [], cleanChatId);
+      if (mapped.length === 0) break;
+
+      let reachedOlderThanStart = false;
+      for (const m of mapped) {
+        if (m.createdAtMs > latestMessageTs) latestMessageTs = m.createdAtMs;
+        if (startTimeMs > 0 && m.createdAtMs < startTimeMs) {
+          reachedOlderThanStart = true;
+          continue;
+        }
+        if (endTimeMs > 0 && m.createdAtMs > endTimeMs) continue;
+        if (seen.has(m.messageId)) continue;
+        seen.add(m.messageId);
+        collected.push(m);
+        if (collected.length >= maxMessages) {
+          truncated = Boolean(data.has_more);
+          break;
+        }
+      }
+
+      if (reachedOlderThanStart || collected.length >= maxMessages) {
+        if (collected.length >= maxMessages && data.has_more) truncated = true;
+        break;
+      }
+      if (!data.has_more || !data.page_token) break;
+      pageToken = data.page_token;
+      if (page === maxPages - 1 && data.has_more) {
+        truncated = true;
+      }
+    }
+
+    collected.sort((a, b) => a.createdAtMs - b.createdAtMs);
+    return {
+      messages: collected,
+      latestMessageTs,
+      truncated,
+      pagesFetched,
+    };
+  }
+
   async listThreadMessages(
     threadId: string,
     chatId: string,
@@ -1505,6 +2712,323 @@ export class FeishuUserClient {
     });
 
     return this.mapRawMessages(data.items ?? [], chatId);
+  }
+
+  /**
+   * Fetch full message detail(s) by message_id.
+   * For a normal message, returns 1 item; for a `merge_forward` container, returns the container
+   * plus all forwarded child items (whose image resources must be downloaded with the container messageId).
+   */
+  async getMessageItems(
+    messageId: string,
+    fallbackChatId = "",
+  ): Promise<FeishuUserMessageItem[]> {
+    const cleanId = messageId.trim();
+    if (!cleanId || !SAFE_FEISHU_RESOURCE_KEY_RE.test(cleanId)) return [];
+    const data = await this.requestAsUser<{
+      items?: Array<{
+        message_id?: string;
+        chat_id?: string;
+        msg_type?: string;
+        create_time?: string;
+        deleted?: boolean;
+        thread_id?: string;
+        parent_id?: string;
+        root_id?: string;
+        body?: { content?: string };
+        mentions?: Array<{
+          key?: string;
+          id?: string;
+          id_type?: string;
+          name?: string;
+        }>;
+        sender?: {
+          id?: string;
+          sender_type?: string;
+          sender_name?: string;
+        };
+      }>;
+    }>({
+      method: "GET",
+      path: `/open-apis/im/v1/messages/${encodeURIComponent(cleanId)}`,
+      params: { user_id_type: "open_id" },
+    });
+    return this.mapRawMessages(data.items ?? [], fallbackChatId);
+  }
+
+  private async downloadMessageResourceRaw(
+    messageId: string,
+    resourceKey: string,
+    resourceType: "image" | "file",
+    maxBytes: number,
+  ): Promise<{ buffer: Buffer; contentType: string }> {
+    const cleanMsgId = messageId.trim();
+    const cleanKey = normalizeSafeImageKey(resourceKey);
+    if (!cleanMsgId || !SAFE_FEISHU_RESOURCE_KEY_RE.test(cleanMsgId) || !cleanKey) {
+      throw new FeishuAPIError(0, "无效的消息 ID 或资源 Key");
+    }
+
+    const { domain } = this.requireAppCreds();
+    const url = new URL(
+      `${openApiBaseUrl(domain)}/open-apis/im/v1/messages/${encodeURIComponent(cleanMsgId)}/resources/${encodeURIComponent(cleanKey)}`,
+    );
+    url.searchParams.set("type", resourceType);
+
+    let retriedAuth = false;
+    let attempt = 0;
+
+    while (true) {
+      const token = await this.getValidAccessToken({ forceRefresh: retriedAuth && attempt === 0 });
+      let resp: Response;
+      try {
+        resp = await fetchWithTimeout(
+          url.toString(),
+          {
+            method: "GET",
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          },
+          DEFAULT_FEISHU_RESOURCE_TIMEOUT_MS,
+        );
+      } catch (err) {
+        if (attempt < 2) {
+          attempt += 1;
+          await new Promise((r) => setTimeout(r, 400 * attempt));
+          continue;
+        }
+        throw err;
+      }
+
+      if ((resp.status === 429 || resp.status >= 500) && attempt < 2) {
+        attempt += 1;
+        const retryAfterSec = Number.parseFloat(resp.headers.get("retry-after") ?? "");
+        const delayMs =
+          Number.isFinite(retryAfterSec) && retryAfterSec > 0
+            ? Math.min(retryAfterSec * 1000, 5_000)
+            : 500 * attempt;
+        try {
+          await resp.body?.cancel();
+        } catch {
+          // Ignore cancel failure
+        }
+        await new Promise((r) => setTimeout(r, delayMs));
+        continue;
+      }
+
+      const contentType = resp.headers.get("content-type") ?? "";
+      const isJsonHeader = contentType.toLowerCase().includes("application/json");
+      const buf = await readResponseBufferBounded(resp, maxBytes);
+
+      const looksLikeJsonError =
+        (!resp.ok && buf.length < 64 * 1024) ||
+        (resourceType === "image" &&
+          (isJsonHeader || (buf.length < 16 * 1024 && buf.length > 1 && buf[0] === 0x7b))) ||
+        (resourceType === "file" && isJsonHeader && buf.length < 16 * 1024);
+
+      if (looksLikeJsonError) {
+        let parsedErr: { code?: number; msg?: string } | null = null;
+        try {
+          const obj = JSON.parse(buf.toString("utf-8")) as { code?: number; msg?: string };
+          if (
+            obj &&
+            typeof obj === "object" &&
+            typeof obj.code === "number" &&
+            obj.code !== 0
+          ) {
+            parsedErr = obj;
+          } else if (!resp.ok && obj && typeof obj === "object" && ("code" in obj || "msg" in obj)) {
+            parsedErr = obj;
+          }
+        } catch {
+          parsedErr = null;
+        }
+        if (parsedErr) {
+          const errCode = Number(parsedErr.code ?? resp.status);
+          const isAuthExpired = resp.status === 401 || REACTIVE_REFRESH_CODES.has(errCode);
+          if (isAuthExpired && !retriedAuth) {
+            retriedAuth = true;
+            attempt = 0;
+            continue;
+          }
+          const msg = String(parsedErr.msg ?? `HTTP ${resp.status}`);
+          throw new FeishuAPIError(errCode, msg, scopeHintForCode(errCode, msg));
+        }
+      }
+
+      if (!resp.ok) {
+        if (resp.status === 401 && !retriedAuth) {
+          retriedAuth = true;
+          attempt = 0;
+          continue;
+        }
+        throw new FeishuAPIError(
+          resp.status,
+          `下载消息${resourceType === "image" ? "图片" : "附件"}失败 (HTTP ${resp.status})`,
+        );
+      }
+
+      return { buffer: buf, contentType };
+    }
+  }
+
+  /**
+   * Download an image resource embedded in a chat message as the authorized user.
+   * Uses `GET /open-apis/im/v1/messages/:message_id/resources/:file_key?type=image`,
+   * which requires only existing message-read user scopes (`im:message:readonly` + p2p/group read).
+   */
+  async downloadMessageImage(
+    messageId: string,
+    imageKey: string,
+    opts: { maxBytes?: number } = {},
+  ): Promise<DownloadedFeishuImage> {
+    const cleanMsgId = messageId.trim();
+    const cleanKey = normalizeSafeImageKey(imageKey);
+    const maxBytes = Math.max(
+      64 * 1024,
+      Math.min(opts.maxBytes ?? DEFAULT_MAX_IMAGE_BYTES, 20 * 1024 * 1024),
+    );
+    const { buffer: buf, contentType } = await this.downloadMessageResourceRaw(
+      cleanMsgId,
+      cleanKey,
+      "image",
+      maxBytes,
+    );
+    const mimeType = detectImageMimeType(buf, contentType);
+    if (!mimeType) {
+      throw new FeishuAPIError(0, "下载的消息附件不是受支持的图片格式");
+    }
+    return {
+      messageId: cleanMsgId,
+      imageKey: cleanKey,
+      mimeType,
+      data: buf,
+      sizeBytes: buf.length,
+    };
+  }
+
+  /**
+   * Read-only download of a small plain-text/script/log/config attachment inside a chat message.
+   * Rejects sensitive credential files, binary payloads, and oversized files; redacts secrets.
+   */
+  async downloadMessageTextFile(
+    messageId: string,
+    fileKey: string,
+    fileName: string,
+    opts: { maxBytes?: number; maxChars?: number } = {},
+  ): Promise<DownloadedFeishuFile> {
+    if (!isReadableTextAttachment(fileName)) {
+      throw new FeishuAPIError(0, `暂不支持直接读取该类型或敏感附件：${fileName || "(未知文件名)"}`);
+    }
+    const cleanMsgId = messageId.trim();
+    const cleanKey = normalizeSafeImageKey(fileKey);
+    const maxBytes = Math.max(
+      8 * 1024,
+      Math.min(opts.maxBytes ?? DEFAULT_MAX_TEXT_FILE_BYTES, 512 * 1024),
+    );
+    const maxChars = Math.max(200, Math.min(opts.maxChars ?? 1200, 4000));
+
+    const { buffer: buf } = await this.downloadMessageResourceRaw(
+      cleanMsgId,
+      cleanKey,
+      "file",
+      maxBytes,
+    );
+    if (buf.length === 0) {
+      return {
+        messageId: cleanMsgId,
+        fileKey: cleanKey,
+        fileName,
+        content: "（空文件）",
+        sizeBytes: 0,
+        truncated: false,
+      };
+    }
+    if (isLikelyBinaryBuffer(buf)) {
+      throw new FeishuAPIError(0, `附件 ${fileName} 为二进制内容，已跳过文本读取`);
+    }
+
+    const rawText = buf.toString("utf-8").replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n").trim();
+    const redacted = redactSecrets(rawText);
+    const lines = redacted.split("\n");
+    let truncated = false;
+    let body = lines.slice(0, 36).join("\n");
+    if (lines.length > 36) {
+      truncated = true;
+    }
+    if (body.length > maxChars) {
+      body = body.slice(0, maxChars).trimEnd();
+      truncated = true;
+    }
+    if (truncated) {
+      body = `${body}\n...(共 ${lines.length} 行 / ${buf.length} 字节，已截断)...`;
+    }
+    return {
+      messageId: cleanMsgId,
+      fileKey: cleanKey,
+      fileName,
+      content: body,
+      sizeBytes: buf.length,
+      truncated,
+    };
+  }
+
+  /**
+   * Read-only search across the user's visible Feishu messages (`POST /open-apis/search/v2/message`,
+   * requires `search:message` scope), then hydrate top matching message items.
+   */
+  async searchMessagesAsUser(
+    query: string,
+    opts: {
+      chatIds?: string[];
+      daysBack?: number;
+      maxResults?: number;
+      excludeMessageIds?: Set<string>;
+    } = {},
+  ): Promise<FeishuUserMessageItem[]> {
+    const cleanQuery = query.trim();
+    if (!cleanQuery) return [];
+    const maxResults = Math.max(1, Math.min(opts.maxResults ?? 5, 10));
+    const daysBack = Math.max(1, Math.min(opts.daysBack ?? 30, 90));
+    const nowSec = Math.floor(Date.now() / 1000);
+    const startSec = nowSec - daysBack * 86_400;
+
+    const data = await this.requestAsUser<{ items?: string[] }>({
+      method: "POST",
+      path: "/open-apis/search/v2/message",
+      params: {
+        user_id_type: "open_id",
+        page_size: Math.min(20, maxResults * 2 + 2),
+      },
+      body: {
+        query: cleanQuery,
+        start_time: String(startSec),
+        end_time: String(nowSec),
+        ...(opts.chatIds && opts.chatIds.length > 0 ? { chat_ids: opts.chatIds.slice(0, 10) } : {}),
+      },
+    });
+
+    const ids = (data.items ?? [])
+      .map((id) => String(id ?? "").trim())
+      .filter((id) => Boolean(id) && !opts.excludeMessageIds?.has(id))
+      .slice(0, maxResults);
+    if (ids.length === 0) return [];
+
+    const fetched = await Promise.all(
+      ids.map(async (mid) => {
+        try {
+          const items = await this.getMessageItems(mid);
+          return items.find((it) => it.messageId === mid) ?? items[0] ?? null;
+        } catch {
+          return null;
+        }
+      }),
+    );
+
+    return fetched.filter(
+      (m): m is FeishuUserMessageItem =>
+        Boolean(m && !m.deleted && m.msgType !== "system" && m.text.trim()),
+    );
   }
 
   async batchGetReadStatus(messageIds: string[]): Promise<Map<string, boolean>> {

@@ -1,8 +1,10 @@
 import { useCallback, useEffect, useState, type FormEvent } from "react";
 import {
+  AlertCircle,
   Archive,
   BookMarked,
   Brain,
+  Check,
   CheckCircle2,
   Clock,
   Code2,
@@ -10,14 +12,18 @@ import {
   FolderGit2,
   FolderOpen,
   MessageSquareQuote,
+  Pin,
   Plus,
   RefreshCw,
   Search,
   Send,
   Sparkles,
+  Square,
   Sun,
   Trash2,
   Users,
+  Wand2,
+  X,
 } from "lucide-react";
 import type {
   ContactProfileRecord,
@@ -26,6 +32,10 @@ import type {
   MemoryCategory,
   MemoryRecord,
   MemoryStats,
+  ProfileDistillCandidateChat,
+  ProfileDistillJobView,
+  ProfileDistillMode,
+  ProfileDistillTargetInput,
   ProjectCodeSearchHit,
   ProjectInvestigationEngine,
   ProjectInvestigationResult,
@@ -115,8 +125,11 @@ export function MemoryPage({
   const [newImportance, setNewImportance] = useState<Urgency>("normal");
   const [newTags, setNewTags] = useState("");
 
-  // Contact edit / add
+  // Contact edit / add & distillation filters
   const [editingContactId, setEditingContactId] = useState<number | null>(null);
+  const [contactFilter, setContactFilter] = useState<
+    "all" | "pinned" | "distilled" | "group" | "p2p"
+  >("all");
   const [contactForm, setContactForm] = useState({
     contactName: "",
     chatType: "p2p" as CopilotChatType,
@@ -125,13 +138,38 @@ export function MemoryPage({
     notes: "",
   });
 
+  // Cold-start & periodic profile distillation state
+  const [distillJob, setDistillJob] = useState<ProfileDistillJobView | null>(null);
+  const [showColdStartModal, setShowColdStartModal] = useState(false);
+  const [candidatesLoading, setCandidatesLoading] = useState(false);
+  const [candidatesError, setCandidatesError] = useState("");
+  const [candidates, setCandidates] = useState<ProfileDistillCandidateChat[]>([]);
+  const [candidateTypeFilter, setCandidateTypeFilter] = useState<"all" | "group" | "p2p">("all");
+  const [candidateQuery, setCandidateQuery] = useState("");
+  const [candidateIncludeMuted, setCandidateIncludeMuted] = useState(true);
+  const [selectedChatIds, setSelectedChatIds] = useState<Set<string>>(new Set());
+  const [manualChatIdInput, setManualChatIdInput] = useState("");
+  const [manualChatNameInput, setManualChatNameInput] = useState("");
+  const [manualChatTypeInput, setManualChatTypeInput] = useState<CopilotChatType>("group");
+  const [coldStartMode, setColdStartMode] = useState<ProfileDistillMode>("rebuild");
+  const [coldStartLookbackDays, setColdStartLookbackDays] = useState<number>(30);
+  const [coldStartPinSelected, setColdStartPinSelected] = useState(true);
+  const [coldStartImportSamples, setColdStartImportSamples] = useState(true);
+  const [coldStartEnableAuto, setColdStartEnableAuto] = useState(true);
+
   // Recall preview playground
+  const [recallChatType, setRecallChatType] = useState<CopilotChatType>("p2p");
+  const [recallChatName, setRecallChatName] = useState("");
   const [recallSender, setRecallSender] = useState("");
   const [recallText, setRecallText] = useState("");
   const [recallPreview, setRecallPreview] = useState<{
     promptBlock: string;
+    projectAgentsContext?: string;
+    agentsGuideProjects?: string[];
     usedSamples: number;
     usedMemories: number;
+    contactProfile: ContactProfileRecord | null;
+    speakerProfile: ContactProfileRecord | null;
     matchedProjects: ProjectMatchHit[];
   } | null>(null);
 
@@ -146,6 +184,12 @@ export function MemoryPage({
   const [morningBriefingTime, setMorningBriefingTime] = useState("09:30");
   const [dailyRecapEnabled, setDailyRecapEnabled] = useState(false);
   const [dailyRecapTime, setDailyRecapTime] = useState("18:30");
+  const [autoDistillProfiles, setAutoDistillProfiles] = useState(false);
+  const [profileDistillTime, setProfileDistillTime] = useState("23:00");
+  const [profileDistillIntervalDays, setProfileDistillIntervalDays] = useState(5);
+  const [profileDistillMaxChatsPerRun, setProfileDistillMaxChatsPerRun] = useState(6);
+  const [profileDistillMinNewMessages, setProfileDistillMinNewMessages] = useState(15);
+  const [profileDistillImportReplySamples, setProfileDistillImportReplySamples] = useState(true);
 
   const isDeveloperMode = (config?.ui?.mode ?? "developer") === "developer";
 
@@ -168,6 +212,12 @@ export function MemoryPage({
     setMorningBriefingTime(m.morningBriefingTime || "09:30");
     setDailyRecapEnabled(m.dailyRecapEnabled);
     setDailyRecapTime(m.dailyRecapTime || "18:30");
+    setAutoDistillProfiles(m.autoDistillProfiles ?? false);
+    setProfileDistillTime(m.profileDistillTime || "23:00");
+    setProfileDistillIntervalDays(m.profileDistillIntervalDays ?? 5);
+    setProfileDistillMaxChatsPerRun(m.profileDistillMaxChatsPerRun ?? 6);
+    setProfileDistillMinNewMessages(m.profileDistillMinNewMessages ?? 15);
+    setProfileDistillImportReplySamples(m.profileDistillImportReplySamples ?? true);
   }, [config]);
 
   const [debouncedSearch, setDebouncedSearch] = useState(search);
@@ -206,13 +256,21 @@ export function MemoryPage({
           setProjects(projRes.items);
           setStats(memStatsRes.stats);
         } else if (subTab === "contacts") {
-          const [contactRes, memStatsRes] = await Promise.all([
-            api.listMemoryContacts(debouncedSearch, { signal }),
+          const [contactRes, memStatsRes, jobStatusRes] = await Promise.all([
+            api.listMemoryContacts(debouncedSearch, {
+              signal,
+              chatType:
+                contactFilter === "group" || contactFilter === "p2p" ? contactFilter : "all",
+              pinnedOnly: contactFilter === "pinned",
+              distilledOnly: contactFilter === "distilled",
+            }),
             api.listMemories({ limit: 1 }, { signal }),
+            api.getProfileDistillStatus({ signal }).catch(() => null),
           ]);
           if (signal?.aborted) return;
           setContacts(contactRes.items);
           setStats(memStatsRes.stats);
+          if (jobStatusRes?.job) setDistillJob(jobStatusRes.job);
         } else {
           const [sampleRes, memStatsRes] = await Promise.all([
             api.listMemorySamples(debouncedSearch, { signal }),
@@ -227,8 +285,28 @@ export function MemoryPage({
         onToast(err instanceof Error ? err.message : String(err), "err");
       }
     },
-    [categoryFilter, statusFilter, debouncedSearch, subTab, onToast],
+    [categoryFilter, statusFilter, contactFilter, debouncedSearch, subTab, onToast],
   );
+
+  // Poll active distillation job smoothly while running
+  useEffect(() => {
+    if (distillJob?.status !== "running") return;
+    const timer = setInterval(() => {
+      void api
+        .getProfileDistillStatus()
+        .then((res) => {
+          if (res.job) {
+            setDistillJob(res.job);
+            if (res.job.status !== "running") {
+              void loadData();
+              void onReloadApp();
+            }
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [distillJob?.status, loadData, onReloadApp]);
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -408,18 +486,224 @@ export function MemoryPage({
     e.preventDefault();
     setBusy("recall");
     try {
+      const chatName =
+        recallChatType === "group"
+          ? recallChatName.trim() || recallSender.trim()
+          : recallSender.trim() || recallChatName.trim();
       const res = await api.previewMemoryRecall({
         senderName: recallSender.trim(),
-        chatName: recallSender.trim(),
-        chatType: "p2p",
+        chatName,
+        chatType: recallChatType,
         messageText: recallText.trim(),
       });
       setRecallPreview({
         promptBlock: res.promptBlock,
+        projectAgentsContext: res.projectAgentsContext,
+        agentsGuideProjects: res.agentsGuideProjects ?? [],
         usedSamples: res.usedSamples,
         usedMemories: res.usedMemories,
+        contactProfile: res.contactProfile,
+        speakerProfile: res.speakerProfile,
         matchedProjects: res.matchedProjects ?? [],
       });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function loadColdStartCandidates(queryOverride?: string, includeMutedOverride?: boolean) {
+    setCandidatesLoading(true);
+    setCandidatesError("");
+    try {
+      const res = await api.listProfileDistillCandidates({
+        types: ["p2p", "group"],
+        query: (queryOverride ?? candidateQuery).trim() || undefined,
+        includeMuted: includeMutedOverride ?? candidateIncludeMuted,
+      });
+      if (!res.ok) {
+        setCandidatesError(res.error || "拉取飞书会话失败");
+        return;
+      }
+      setCandidates(res.items);
+    } catch (err) {
+      setCandidatesError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCandidatesLoading(false);
+    }
+  }
+
+  function handleOpenColdStartModal() {
+    setShowColdStartModal(true);
+    setSelectedChatIds(new Set());
+    setColdStartMode("rebuild");
+    setColdStartLookbackDays(30);
+    setColdStartPinSelected(true);
+    setColdStartImportSamples(config?.memory.profileDistillImportReplySamples ?? true);
+    setColdStartEnableAuto(!(config?.memory.autoDistillProfiles ?? false));
+    void loadColdStartCandidates("", true);
+  }
+
+  function handleToggleCandidate(chatId: string) {
+    setSelectedChatIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(chatId)) next.delete(chatId);
+      else next.add(chatId);
+      return next;
+    });
+  }
+
+  function handleAddManualCandidate() {
+    const cid = manualChatIdInput.trim();
+    if (!cid) {
+      onToast("请填写飞书会话 chat_id（如 oc_xxx）", "err");
+      return;
+    }
+    const name = manualChatNameInput.trim() || cid;
+    setCandidates((prev) => {
+      if (prev.some((c) => c.chatId === cid)) return prev;
+      return [
+        {
+          chatId: cid,
+          name,
+          chatType: manualChatTypeInput,
+          openId: "",
+          external: false,
+          isMuted: false,
+          isIgnored: false,
+          profileId: null,
+          hasAutoProfile: false,
+          pinnedForDistill: false,
+          autoDistillEnabled: true,
+          lastDistilledAt: "",
+          sampleCount: 0,
+        },
+        ...prev,
+      ];
+    });
+    setSelectedChatIds((prev) => new Set(prev).add(cid));
+    setManualChatIdInput("");
+    setManualChatNameInput("");
+  }
+
+  async function handleStartColdStartDistill() {
+    const selected: ProfileDistillTargetInput[] = candidates
+      .filter((c) => selectedChatIds.has(c.chatId))
+      .map((c) => ({
+        chatId: c.chatId,
+        contactName: c.name,
+        chatType: c.chatType,
+        openId: c.openId,
+      }));
+    if (selected.length === 0) {
+      onToast("请至少勾选一个要总结的群聊或单聊会话", "err");
+      return;
+    }
+    setBusy("start-distill");
+    try {
+      const res = await api.startProfileDistill({
+        targets: selected,
+        mode: coldStartMode,
+        lookbackDays: coldStartLookbackDays,
+        pinSelected: coldStartPinSelected,
+        importSamples: coldStartImportSamples,
+        enableAutoDistill:
+          !(config?.memory.autoDistillProfiles ?? false) &&
+          coldStartPinSelected &&
+          coldStartEnableAuto,
+      });
+      setDistillJob(res.job);
+      setShowColdStartModal(false);
+      onToast(`已启动画像总结任务（共 ${selected.length} 个会话）`, "ok");
+      if (
+        !(config?.memory.autoDistillProfiles ?? false) &&
+        coldStartPinSelected &&
+        coldStartEnableAuto
+      ) {
+        await onReloadApp();
+      }
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleDistillSingleContact(
+    c: ContactProfileRecord,
+    mode: ProfileDistillMode,
+  ) {
+    if (!c.chatId) {
+      onToast("该画像未绑定飞书 chat_id，请通过「冷启动 / 指定会话总结」从飞书列表选择", "err");
+      return;
+    }
+    setBusy(`distill-${c.id}`);
+    try {
+      const res = await api.startProfileDistill({
+        targets: [
+          {
+            chatId: c.chatId,
+            contactName: c.contactName,
+            chatType: c.chatType,
+            openId: c.openId,
+          },
+        ],
+        mode,
+        lookbackDays: mode === "rebuild" ? 30 : config?.memory.profileDistillLookbackDays ?? 14,
+        pinSelected: c.pinnedForDistill,
+        importSamples: config?.memory.profileDistillImportReplySamples ?? true,
+      });
+      setDistillJob(res.job);
+      onToast(
+        mode === "rebuild"
+          ? `正在按近 30 天记录重建「${c.contactName}」画像...`
+          : `正在增量更新「${c.contactName}」画像...`,
+        "ok",
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRunScheduledDistillNow() {
+    setBusy("scheduled-distill");
+    try {
+      const res = await api.runScheduledProfileDistillNow();
+      if (res.job) setDistillJob(res.job);
+      onToast(res.message, "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleCancelDistillJob() {
+    setBusy("cancel-distill");
+    try {
+      const res = await api.cancelProfileDistill();
+      if (res.job) setDistillJob(res.job);
+      onToast(res.cancelled ? "正在中止画像提炼任务..." : "当前无运行中的提炼任务", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleQuickPatchContact(
+    c: ContactProfileRecord,
+    patch: Parameters<typeof api.updateMemoryContact>[1],
+    toastMsg: string,
+  ) {
+    setBusy(`patch-contact-${c.id}`);
+    try {
+      await api.updateMemoryContact(c.id, patch);
+      onToast(toastMsg, "ok");
+      await loadData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -641,6 +925,12 @@ export function MemoryPage({
           morningBriefingTime: morningBriefingTime.trim() || "09:30",
           dailyRecapEnabled,
           dailyRecapTime: dailyRecapTime.trim() || "18:30",
+          autoDistillProfiles,
+          profileDistillTime: profileDistillTime.trim() || "23:00",
+          profileDistillIntervalDays: Math.max(1, Math.min(30, Number(profileDistillIntervalDays) || 5)),
+          profileDistillMaxChatsPerRun: Math.max(1, Math.min(20, Number(profileDistillMaxChatsPerRun) || 6)),
+          profileDistillMinNewMessages: Math.max(3, Math.min(100, Number(profileDistillMinNewMessages) || 15)),
+          profileDistillImportReplySamples,
         },
       });
       onToast("数字记忆配置已保存", "ok");
@@ -1641,164 +1931,929 @@ export function MemoryPage({
 
       {/* SubTab 3: Contact Profiles */}
       {subTab === "contacts" && (
-        <div className="grid gap-4 lg:grid-cols-3">
-          <form
-            onSubmit={handleSaveContact}
-            className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
-          >
-            <div className="flex items-center justify-between">
-              <h2 className="text-sm font-semibold">
-                {editingContactId ? "编辑联系人风格画像" : "新增联系人 / 群风格画像"}
-              </h2>
-              {editingContactId && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setEditingContactId(null);
-                    setContactForm({
-                      contactName: "",
-                      chatType: "p2p",
-                      relationship: "",
-                      tonePreference: "",
-                      notes: "",
-                    });
+        <div className="space-y-4">
+          {/* Cold-start & Periodic Distillation Action Bar */}
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-indigo-200/80 bg-indigo-50/50 p-4 dark:border-indigo-500/30 dark:bg-indigo-500/10">
+            <div className="space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2 text-sm font-semibold text-indigo-950 dark:text-indigo-100">
+                <Wand2 className="h-4 w-4 text-indigo-600 dark:text-indigo-400" />
+                <span>联系人与常用群画像智能提炼</span>
+                {config?.memory.autoDistillProfiles ? (
+                  <Badge tone="live">
+                    已开启定期保鲜（每 {config.memory.profileDistillIntervalDays} 天 ·{" "}
+                    {config.memory.profileDistillTime}）
+                  </Badge>
+                ) : (
+                  <Badge tone="neutral">定期保鲜未开启</Badge>
+                )}
+              </div>
+              <p className="text-xs text-zinc-600 dark:text-zinc-300">
+                可主动指定已有的飞书群聊与私聊回溯历史记录冷启动建档；手工设定永不被 AI 覆盖，群聊起草自动注入「群画像 + 发言人画像」。
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={busy !== null || distillJob?.status === "running"}
+                onClick={handleOpenColdStartModal}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                冷启动 / 指定会话总结画像
+              </button>
+              <button
+                type="button"
+                disabled={busy !== null || distillJob?.status === "running"}
+                onClick={() => void handleRunScheduledDistillNow()}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-white px-3 py-2 text-xs font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-zinc-900 dark:text-indigo-300 dark:hover:bg-indigo-500/20"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                {busy === "scheduled-distill" ? "检查中..." : "立即增量更新常用画像"}
+              </button>
+            </div>
+          </div>
+
+          {/* Live / Recent Distillation Job Progress Banner */}
+          {distillJob && (
+            <div className="space-y-2.5 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <Badge
+                    tone={
+                      distillJob.status === "running"
+                        ? "standby"
+                        : distillJob.status === "completed"
+                          ? "live"
+                          : distillJob.status === "failed"
+                            ? "high"
+                            : "neutral"
+                    }
+                  >
+                    {distillJob.status === "running"
+                      ? "提炼进行中"
+                      : distillJob.status === "completed"
+                        ? "提炼已完成"
+                        : distillJob.status === "cancelled"
+                          ? "已中止"
+                          : "提炼失败"}
+                  </Badge>
+                  <span className="font-medium text-zinc-800 dark:text-zinc-100">
+                    {distillJob.message}
+                  </span>
+                  <span className="text-zinc-400">
+                    （{distillJob.completed}/{distillJob.total} · 近 {distillJob.lookbackDays} 天 ·{" "}
+                    {distillJob.mode === "rebuild" ? "重建模式" : "增量模式"}）
+                  </span>
+                </div>
+                <div className="flex items-center gap-2">
+                  {distillJob.status === "running" ? (
+                    <button
+                      type="button"
+                      disabled={busy === "cancel-distill"}
+                      onClick={() => void handleCancelDistillJob()}
+                      className="inline-flex items-center gap-1 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1 text-xs font-medium text-rose-700 hover:bg-rose-100 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300"
+                    >
+                      <Square className="h-3 w-3" />
+                      停止任务
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => setDistillJob(null)}
+                      className="rounded-lg p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                      title="收起进度面板"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                <div
+                  className={`h-full transition-all duration-300 ${
+                    distillJob.status === "failed"
+                      ? "bg-rose-500"
+                      : distillJob.status === "running"
+                        ? "bg-indigo-500"
+                        : "bg-emerald-500"
+                  }`}
+                  style={{
+                    width: `${
+                      distillJob.total > 0
+                        ? Math.max(4, Math.round((distillJob.completed / distillJob.total) * 100))
+                        : 100
+                    }%`,
                   }}
-                  className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
-                >
-                  取消编辑
-                </button>
+                />
+              </div>
+              {distillJob.items.length > 0 && (
+                <div className="max-h-40 space-y-1 overflow-auto pt-1 text-[11px]">
+                  {distillJob.items.map((it) => (
+                    <div
+                      key={it.chatId}
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-md bg-zinc-50 px-2.5 py-1.5 dark:bg-zinc-950"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="font-medium">{it.contactName}</span>
+                        <span className="text-zinc-400">
+                          [{it.chatType === "group" ? "群聊" : "单聊"}]
+                        </span>
+                        {it.validMessages > 0 && (
+                          <span className="text-zinc-400">{it.validMessages} 条有效消息</span>
+                        )}
+                        {it.importedSamples > 0 && (
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            +{it.importedSamples} 样本
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-right">
+                        {it.status === "done" && (
+                          <span className="text-emerald-600 dark:text-emerald-400">
+                            ✓ {it.summaryPreview || "已完成"}
+                          </span>
+                        )}
+                        {it.status === "skipped" && (
+                          <span className="text-zinc-500">跳过：{it.reason || "信息不足"}</span>
+                        )}
+                        {it.status === "failed" && (
+                          <span className="text-rose-600 dark:text-rose-400">
+                            失败：{it.error || "未知错误"}
+                          </span>
+                        )}
+                        {(it.status === "fetching" || it.status === "distilling") && (
+                          <span className="text-indigo-600 dark:text-indigo-400">
+                            {it.status === "fetching" ? "拉取历史记录..." : "AI 提炼画像中..."}
+                          </span>
+                        )}
+                        {it.status === "pending" && <span className="text-zinc-400">排队中</span>}
+                      </div>
+                    </div>
+                  ))}
+                </div>
               )}
             </div>
-            <p className="text-xs text-zinc-500 dark:text-zinc-400">
-              在这里设定你对特定领导、同事或大群的专属称呼与语气偏好，副驾起草时会自动遵循。
-            </p>
-            <div>
-              <label className="mb-1 block text-xs font-medium">联系人姓名 / 群名</label>
-              <input
-                value={contactForm.contactName}
-                onChange={(e) => setContactForm((p) => ({ ...p, contactName: e.target.value }))}
-                placeholder="例如：产品小王 / 核心研发群"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-            <div className="grid grid-cols-2 gap-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium">会话类型</label>
-                <select
-                  value={contactForm.chatType}
-                  onChange={(e) =>
-                    setContactForm((p) => ({ ...p, chatType: e.target.value as CopilotChatType }))
-                  }
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="p2p">单聊联系人</option>
-                  <option value="group">群聊</option>
-                </select>
+          )}
+
+          {/* Filter Pills */}
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {(
+              [
+                ["all", "全部画像"],
+                ["pinned", "常用钉选"],
+                ["distilled", "已提炼 AI 画像"],
+                ["group", "群聊"],
+                ["p2p", "单聊联系人"],
+              ] as const
+            ).map(([key, label]) => (
+              <button
+                key={key}
+                type="button"
+                onClick={() => setContactFilter(key)}
+                className={`rounded-full px-3 py-1 font-medium transition ${
+                  contactFilter === key
+                    ? "bg-indigo-600 text-white"
+                    : "border border-zinc-200 bg-white text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                }`}
+              >
+                {label}
+              </button>
+            ))}
+            <span className="ml-auto text-[11px] text-zinc-400">
+              已提炼 {stats?.distilledContacts ?? 0} 个 · 常用钉选 {stats?.pinnedContacts ?? 0} 个
+            </span>
+          </div>
+
+          <div className="grid gap-4 lg:grid-cols-3">
+            <form
+              onSubmit={handleSaveContact}
+              className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+            >
+              <div className="flex items-center justify-between">
+                <h2 className="text-sm font-semibold">
+                  {editingContactId ? "编辑手工画像（优先于 AI）" : "新增联系人 / 群手工画像"}
+                </h2>
+                {editingContactId && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setEditingContactId(null);
+                      setContactForm({
+                        contactName: "",
+                        chatType: "p2p",
+                        relationship: "",
+                        tonePreference: "",
+                        notes: "",
+                      });
+                    }}
+                    className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
+                  >
+                    取消编辑
+                  </button>
+                )}
               </div>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">
+                手工填写的称呼、语气与备注永远具有最高优先级，不会被定期 AI 提炼覆盖。
+              </p>
               <div>
-                <label className="mb-1 block text-xs font-medium">关系 / 角色</label>
+                <label className="mb-1 block text-xs font-medium">联系人姓名 / 群名</label>
                 <input
-                  value={contactForm.relationship}
-                  onChange={(e) => setContactForm((p) => ({ ...p, relationship: e.target.value }))}
-                  placeholder="直属主管 / 产品搭档"
+                  value={contactForm.contactName}
+                  onChange={(e) => setContactForm((p) => ({ ...p, contactName: e.target.value }))}
+                  placeholder="例如：产品小王 / 核心研发群"
                   className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                 />
               </div>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium">偏好语气与措辞要求</label>
-              <input
-                value={contactForm.tonePreference}
-                onChange={(e) => setContactForm((p) => ({ ...p, tonePreference: e.target.value }))}
-                placeholder="如：结论先行、简短克制，不用波浪号和表情"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium">补充备忘</label>
-              <textarea
-                rows={2}
-                value={contactForm.notes}
-                onChange={(e) => setContactForm((p) => ({ ...p, notes: e.target.value }))}
-                placeholder="如：负责支付网关，每次需求先问排期与影响面"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={busy !== null}
-              className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-            >
-              {editingContactId ? "保存画像修改" : "保存联系人画像"}
-            </button>
-          </form>
-
-          <div className="space-y-2.5 lg:col-span-2">
-            {contacts.length === 0 ? (
-              <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
-                暂无联系人画像。发送过真实飞书回复后会自动建立，也可以在左侧提前配置关键人物的回复风格。
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="mb-1 block text-xs font-medium">会话类型</label>
+                  <select
+                    value={contactForm.chatType}
+                    onChange={(e) =>
+                      setContactForm((p) => ({ ...p, chatType: e.target.value as CopilotChatType }))
+                    }
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  >
+                    <option value="p2p">单聊联系人</option>
+                    <option value="group">群聊</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="mb-1 block text-xs font-medium">关系 / 群定位</label>
+                  <input
+                    value={contactForm.relationship}
+                    onChange={(e) =>
+                      setContactForm((p) => ({ ...p, relationship: e.target.value }))
+                    }
+                    placeholder="直属主管 / 核心研发群"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
               </div>
-            ) : (
-              contacts.map((c) => (
-                <div
-                  key={c.id}
-                  className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-sm font-semibold">{c.contactName}</span>
-                      <Badge tone="neutral">{c.chatType === "group" ? "群聊" : "单聊"}</Badge>
-                      {c.relationship && <Badge tone="standby">{c.relationship}</Badge>}
-                      <Badge tone="live">{c.sampleCount} 条回复样本</Badge>
+              <div>
+                <label className="mb-1 block text-xs font-medium">偏好语气与措辞要求</label>
+                <input
+                  value={contactForm.tonePreference}
+                  onChange={(e) =>
+                    setContactForm((p) => ({ ...p, tonePreference: e.target.value }))
+                  }
+                  placeholder="如：结论先行、简短克制，不用波浪号和表情"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-medium">补充备忘</label>
+                <textarea
+                  rows={2}
+                  value={contactForm.notes}
+                  onChange={(e) => setContactForm((p) => ({ ...p, notes: e.target.value }))}
+                  placeholder="如：负责支付网关，每次需求先问排期与影响面"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+              <button
+                type="submit"
+                disabled={busy !== null}
+                className="w-full rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                {editingContactId ? "保存手工画像修改" : "保存手工联系人画像"}
+              </button>
+            </form>
+
+            <div className="space-y-3 lg:col-span-2">
+              {contacts.length === 0 ? (
+                <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
+                  暂无符合条件的联系人/群画像。点击上方「冷启动 / 指定会话总结画像」直接从现有飞书记录建档，或在左侧手工添加。
+                </div>
+              ) : (
+                contacts.map((c) => {
+                  const hasAuto = Boolean(
+                    c.autoRelationship ||
+                      c.autoTonePreference ||
+                      c.autoSummary ||
+                      c.profileMeta.topics.length > 0 ||
+                      (c.profileMeta.keyMembers?.length ?? 0) > 0 ||
+                      c.profileMeta.replyPolicyHint,
+                  );
+                  const hasManual = Boolean(c.relationship || c.tonePreference || c.notes);
+                  return (
+                    <div
+                      key={c.id}
+                      className="space-y-2.5 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+                    >
+                      <div className="flex flex-wrap items-start justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="text-sm font-semibold">{c.contactName}</span>
+                          <Badge tone="neutral">{c.chatType === "group" ? "群聊" : "单聊"}</Badge>
+                          {c.pinnedForDistill && <Badge tone="standby">常用钉选</Badge>}
+                          {hasAuto && (
+                            <Badge tone="live">
+                              AI 画像{c.distillVersion > 0 ? ` v${c.distillVersion}` : ""}
+                            </Badge>
+                          )}
+                          {c.relationship && <Badge tone="standby">手工:{c.relationship}</Badge>}
+                          <Badge tone="neutral">{c.sampleCount} 条样本</Badge>
+                          {!c.autoDistillEnabled && <Badge tone="neutral">已停用自动提炼</Badge>}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              void handleQuickPatchContact(
+                                c,
+                                { pinnedForDistill: !c.pinnedForDistill },
+                                c.pinnedForDistill
+                                  ? `已取消「${c.contactName}」常用钉选`
+                                  : `已将「${c.contactName}」钉选为常用会话`,
+                              )
+                            }
+                            title={c.pinnedForDistill ? "取消常用钉选" : "钉选为常用（优先定期保鲜）"}
+                            className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-[11px] ${
+                              c.pinnedForDistill
+                                ? "border-amber-300 bg-amber-50 text-amber-800 dark:border-amber-500/40 dark:bg-amber-500/15 dark:text-amber-300"
+                                : "border-zinc-200 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                            }`}
+                          >
+                            <Pin className="h-3 w-3" />
+                            {c.pinnedForDistill ? "已钉选" : "钉选"}
+                          </button>
+                          {c.chatId && (
+                            <>
+                              <button
+                                type="button"
+                                disabled={busy !== null || distillJob?.status === "running"}
+                                onClick={() =>
+                                  void handleDistillSingleContact(
+                                    c,
+                                    hasAuto ? "incremental" : "rebuild",
+                                  )
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2 py-1 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300"
+                              >
+                                <Sparkles className="h-3 w-3" />
+                                {hasAuto ? "增量刷新" : "30天总结"}
+                              </button>
+                              {hasAuto && (
+                                <button
+                                  type="button"
+                                  disabled={busy !== null || distillJob?.status === "running"}
+                                  onClick={() => void handleDistillSingleContact(c, "rebuild")}
+                                  className="rounded-lg border border-zinc-200 px-2 py-1 text-[11px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                                >
+                                  重建
+                                </button>
+                              )}
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingContactId(c.id);
+                              setContactForm({
+                                contactName: c.contactName,
+                                chatType: c.chatType,
+                                relationship: c.relationship,
+                                tonePreference: c.tonePreference,
+                                notes: c.notes,
+                              });
+                            }}
+                            className="rounded-lg border border-zinc-200 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                          >
+                            编辑手工
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() =>
+                              setDeleteConfirm({ type: "contact", id: c.id, label: c.contactName })
+                            }
+                            title="删除联系人画像"
+                            aria-label="删除联系人画像"
+                            className="rounded-lg border border-zinc-200 p-1 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Manual Layer */}
+                      {hasManual && (
+                        <div className="space-y-1 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-2.5 text-xs dark:border-zinc-800 dark:bg-zinc-950/60">
+                          <div className="text-[10px] font-semibold uppercase tracking-wide text-zinc-400">
+                            手工设定（最高优先级）
+                          </div>
+                          {c.tonePreference && (
+                            <div>
+                              <span className="font-medium text-indigo-600 dark:text-indigo-400">
+                                语气偏好：
+                              </span>
+                              <span>{c.tonePreference}</span>
+                            </div>
+                          )}
+                          {c.notes && (
+                            <div className="text-zinc-600 dark:text-zinc-300">备注：{c.notes}</div>
+                          )}
+                        </div>
+                      )}
+
+                      {/* AI Distilled Layer */}
+                      {hasAuto ? (
+                        <div className="space-y-1.5 rounded-lg border border-indigo-100 bg-indigo-50/40 p-3 text-xs dark:border-indigo-500/20 dark:bg-indigo-500/10">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[10px] font-semibold text-indigo-700 dark:text-indigo-300">
+                              AI 自动提炼画像
+                              {c.lastDistilledAt
+                                ? ` · 更新于 ${new Date(c.lastDistilledAt).toLocaleString("zh-CN", { hour12: false })}`
+                                : ""}
+                              {c.distillMessageCount > 0 ? ` · ${c.distillMessageCount} 条有效消息` : ""}
+                            </span>
+                            <div className="flex items-center gap-2 text-[11px]">
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setEditingContactId(c.id);
+                                  setContactForm({
+                                    contactName: c.contactName,
+                                    chatType: c.chatType,
+                                    relationship: c.relationship || c.autoRelationship,
+                                    tonePreference: c.tonePreference || c.autoTonePreference,
+                                    notes: c.notes || c.autoSummary,
+                                  });
+                                  onToast("已将 AI 提炼内容载入左侧手工编辑框，保存后即固化为手工规则", "ok");
+                                }}
+                                className="text-indigo-600 hover:underline dark:text-indigo-400"
+                              >
+                                采纳到手工
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() =>
+                                  void handleQuickPatchContact(
+                                    c,
+                                    { autoDistillEnabled: !c.autoDistillEnabled },
+                                    c.autoDistillEnabled
+                                      ? `已关闭「${c.contactName}」的定期自动提炼`
+                                      : `已恢复「${c.contactName}」的定期自动提炼`,
+                                  )
+                                }
+                                className="text-zinc-500 hover:underline dark:text-zinc-400"
+                              >
+                                {c.autoDistillEnabled ? "暂停自动更新" : "恢复自动更新"}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() =>
+                                  void handleQuickPatchContact(
+                                    c,
+                                    { clearAutoProfile: true },
+                                    `已清空「${c.contactName}」的 AI 提炼画像`,
+                                  )
+                                }
+                                className="text-rose-500 hover:underline dark:text-rose-400"
+                              >
+                                清空 AI 画像
+                              </button>
+                            </div>
+                          </div>
+
+                          {(c.autoRelationship || c.profileMeta.myRoleInGroup) && (
+                            <div>
+                              <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                                {c.chatType === "group" ? "群定位：" : "角色关系："}
+                              </span>
+                              <span>{c.autoRelationship || c.profileMeta.groupRole}</span>
+                              {c.profileMeta.myRoleInGroup && (
+                                <span className="ml-2 text-zinc-500 dark:text-zinc-400">
+                                  · 我的职责：{c.profileMeta.myRoleInGroup}
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {c.autoTonePreference && (
+                            <div>
+                              <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                                提炼语气：
+                              </span>
+                              <span>{c.autoTonePreference}</span>
+                              {c.profileMeta.addressingStyle && (
+                                <span className="ml-2 text-zinc-500 dark:text-zinc-400">
+                                  （称呼：{c.profileMeta.addressingStyle}）
+                                </span>
+                              )}
+                            </div>
+                          )}
+                          {c.profileMeta.replyPolicyHint && (
+                            <div>
+                              <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                                群内参与策略：
+                              </span>
+                              <span>{c.profileMeta.replyPolicyHint}</span>
+                            </div>
+                          )}
+                          {c.autoSummary && (
+                            <div className="text-zinc-600 dark:text-zinc-300">
+                              <span className="font-medium text-zinc-700 dark:text-zinc-200">
+                                长期背景：
+                              </span>
+                              {c.autoSummary}
+                            </div>
+                          )}
+                          {c.profileMeta.keyMembers && c.profileMeta.keyMembers.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              <span className="text-[11px] font-medium text-zinc-500">核心成员：</span>
+                              {c.profileMeta.keyMembers.map((m) => (
+                                <span
+                                  key={`${m.name}-${m.role}`}
+                                  className="rounded bg-white px-2 py-0.5 text-[11px] text-zinc-700 shadow-2xs dark:bg-zinc-900 dark:text-zinc-200"
+                                >
+                                  {m.name} · {m.role}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {(c.profileMeta.topics.length > 0 ||
+                            c.profileMeta.jargon.length > 0 ||
+                            c.profileMeta.suggestedProjects.length > 0) && (
+                            <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                              {c.profileMeta.suggestedProjects.map((proj) => (
+                                <span
+                                  key={`proj-${proj}`}
+                                  className="rounded-full bg-emerald-100/80 px-2 py-0.5 font-mono text-[10px] font-medium text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300"
+                                >
+                                  工程:{proj}
+                                </span>
+                              ))}
+                              {c.profileMeta.topics.map((t) => (
+                                <span
+                                  key={`topic-${t}`}
+                                  className="rounded-full bg-indigo-100/80 px-2 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
+                                >
+                                  #{t}
+                                </span>
+                              ))}
+                              {c.profileMeta.jargon.map((j) => (
+                                <span
+                                  key={`jargon-${j}`}
+                                  className="rounded-full bg-zinc-200/80 px-2 py-0.5 text-[10px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
+                                >
+                                  {j}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                          {c.profileMeta.communicationTips &&
+                            c.profileMeta.communicationTips.length > 0 && (
+                              <div className="text-[11px] text-zinc-600 dark:text-zinc-300">
+                                <span className="font-medium">沟通要点：</span>
+                                {c.profileMeta.communicationTips.join("；")}
+                              </div>
+                            )}
+                          {c.profileMeta.recentFocus && (
+                            <div className="text-[11px] text-amber-700 dark:text-amber-300">
+                              近期关注：{c.profileMeta.recentFocus}
+                              {c.profileMeta.recentFocusUpdatedAt
+                                ? `（${c.profileMeta.recentFocusUpdatedAt}）`
+                                : ""}
+                            </div>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-zinc-400">
+                          尚未生成 AI 提炼画像
+                          {c.chatId
+                            ? "，可点击右上角「30天总结」或顶部「冷启动」自动总结。"
+                            : "（未绑定飞书 chat_id）。"}
+                        </div>
+                      )}
+
+                      {c.distillError && (
+                        <div className="flex items-center gap-1.5 text-[11px] text-rose-600 dark:text-rose-400">
+                          <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                          <span>最近一次提炼失败：{c.distillError}</span>
+                        </div>
+                      )}
                     </div>
-                    <div className="flex items-center gap-2">
+                  );
+                })
+              )}
+            </div>
+          </div>
+
+          {/* Cold-Start Picker Modal */}
+          {showColdStartModal && (
+            <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4 backdrop-blur-xs">
+              <div className="flex max-h-[88vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl dark:border-zinc-800 dark:bg-zinc-900">
+                <div className="flex items-center justify-between border-b border-zinc-200 px-5 py-4 dark:border-zinc-800">
+                  <div>
+                    <h3 className="text-base font-semibold">冷启动：指定已有群聊与私聊总结画像</h3>
+                    <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
+                      勾选你常沟通的飞书单聊和工作群，系统将分页回溯所选时间范围内的聊天记录并提炼稳定画像（绝不覆盖已有手工规则）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowColdStartModal(false)}
+                    className="rounded-lg p-1.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="flex-1 space-y-4 overflow-y-auto p-5">
+                  {/* Search & Filter Row */}
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="relative min-w-[200px] flex-1">
+                      <Search className="pointer-events-none absolute left-2.5 top-2 h-3.5 w-3.5 text-zinc-400" />
+                      <input
+                        value={candidateQuery}
+                        onChange={(e) => setCandidateQuery(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === "Enter") {
+                            e.preventDefault();
+                            void loadColdStartCandidates(candidateQuery, candidateIncludeMuted);
+                          }
+                        }}
+                        placeholder="按群名、联系人名或 chat_id 搜索（回车可查远端飞书老群）"
+                        className="w-full rounded-lg border border-zinc-200 bg-zinc-50 py-1.5 pl-8 pr-3 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      disabled={candidatesLoading}
+                      onClick={() =>
+                        void loadColdStartCandidates(candidateQuery, candidateIncludeMuted)
+                      }
+                      className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
+                    >
+                      {candidatesLoading ? "加载中..." : "搜索 / 刷新"}
+                    </button>
+                    <label className="inline-flex items-center gap-1.5 text-xs text-zinc-600 dark:text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={candidateIncludeMuted}
+                        onChange={(e) => {
+                          setCandidateIncludeMuted(e.target.checked);
+                          void loadColdStartCandidates(candidateQuery, e.target.checked);
+                        }}
+                      />
+                      显示免打扰群
+                    </label>
+                  </div>
+
+                  {/* Type Filter + Quick Pickers */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex items-center gap-1.5">
+                      {(
+                        [
+                          ["all", "全部"],
+                          ["group", "群聊"],
+                          ["p2p", "私聊"],
+                        ] as const
+                      ).map(([k, label]) => (
+                        <button
+                          key={k}
+                          type="button"
+                          onClick={() => setCandidateTypeFilter(k)}
+                          className={`rounded-md px-2.5 py-1 font-medium ${
+                            candidateTypeFilter === k
+                              ? "bg-indigo-600 text-white"
+                              : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300"
+                          }`}
+                        >
+                          {label}
+                        </button>
+                      ))}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 text-[11px]">
                       <button
                         type="button"
                         onClick={() => {
-                          setEditingContactId(c.id);
-                          setContactForm({
-                            contactName: c.contactName,
-                            chatType: c.chatType,
-                            relationship: c.relationship,
-                            tonePreference: c.tonePreference,
-                            notes: c.notes,
-                          });
+                          const visible = candidates.filter(
+                            (c) => candidateTypeFilter === "all" || c.chatType === candidateTypeFilter,
+                          );
+                          setSelectedChatIds(new Set(visible.slice(0, 10).map((c) => c.chatId)));
                         }}
-                        className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                        className="text-indigo-600 hover:underline dark:text-indigo-400"
                       >
-                        编辑
+                        选前 10 个活跃会话
                       </button>
                       <button
                         type="button"
-                        disabled={busy !== null}
-                        onClick={() =>
-                          setDeleteConfirm({ type: "contact", id: c.id, label: c.contactName })
-                        }
-                        title="删除联系人画像"
-                        aria-label="删除联系人画像"
-                        className="rounded-lg border border-zinc-200 p-1.5 text-zinc-400 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
+                        onClick={() => {
+                          const visible = candidates.filter(
+                            (c) =>
+                              (candidateTypeFilter === "all" || c.chatType === candidateTypeFilter) &&
+                              !c.hasAutoProfile,
+                          );
+                          setSelectedChatIds(new Set(visible.slice(0, 15).map((c) => c.chatId)));
+                        }}
+                        className="text-indigo-600 hover:underline dark:text-indigo-400"
                       >
-                        <Trash2 className="h-3.5 w-3.5" />
+                        选尚未提炼的
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedChatIds(new Set())}
+                        className="text-zinc-500 hover:underline"
+                      >
+                        清空（已选 {selectedChatIds.size}）
                       </button>
                     </div>
                   </div>
-                  {c.tonePreference && (
-                    <div className="mt-2 text-xs">
-                      <span className="font-medium text-indigo-600 dark:text-indigo-400">
-                        语气偏好：
-                      </span>
-                      <span>{c.tonePreference}</span>
+
+                  {/* Candidates List */}
+                  {candidatesError && (
+                    <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700 dark:border-rose-500/30 dark:bg-rose-500/10 dark:text-rose-300">
+                      {candidatesError}
                     </div>
                   )}
-                  {c.notes && (
-                    <div className="mt-1 text-xs text-zinc-600 dark:text-zinc-300">
-                      备注：{c.notes}
+
+                  <div className="max-h-60 divide-y divide-zinc-100 overflow-y-auto rounded-xl border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
+                    {candidatesLoading && candidates.length === 0 ? (
+                      <div className="py-10 text-center text-xs text-zinc-400">
+                        正在从飞书拉取近期群聊与私聊列表...
+                      </div>
+                    ) : (
+                      (() => {
+                        const visible = candidates.filter(
+                          (c) => candidateTypeFilter === "all" || c.chatType === candidateTypeFilter,
+                        );
+                        if (visible.length === 0) {
+                          return (
+                            <div className="py-10 text-center text-xs text-zinc-400">
+                              暂无匹配的飞书会话。你可以输入关键词按回车搜索，或在下方手动粘贴 chat_id。
+                            </div>
+                          );
+                        }
+                        return visible.map((c) => {
+                          const checked = selectedChatIds.has(c.chatId);
+                          return (
+                            <label
+                              key={c.chatId}
+                              className={`flex cursor-pointer items-center justify-between gap-3 px-3.5 py-2.5 text-xs transition ${
+                                checked
+                                  ? "bg-indigo-50/70 dark:bg-indigo-500/15"
+                                  : "hover:bg-zinc-50 dark:hover:bg-zinc-800/50"
+                              }`}
+                            >
+                              <div className="flex min-w-0 items-center gap-2.5">
+                                <input
+                                  type="checkbox"
+                                  checked={checked}
+                                  onChange={() => handleToggleCandidate(c.chatId)}
+                                />
+                                <div className="min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="truncate font-medium">{c.name}</span>
+                                    <Badge tone="neutral">
+                                      {c.chatType === "group" ? "群聊" : "私聊"}
+                                    </Badge>
+                                    {c.isMuted && <Badge tone="neutral">免打扰</Badge>}
+                                    {c.pinnedForDistill && <Badge tone="standby">已钉选</Badge>}
+                                    {c.hasAutoProfile && <Badge tone="live">已有 AI 画像</Badge>}
+                                    {c.isIgnored && <Badge tone="high">已忽略</Badge>}
+                                  </div>
+                                  <div className="truncate font-mono text-[10px] text-zinc-400">
+                                    {c.chatId}
+                                    {c.lastDistilledAt
+                                      ? ` · 上次提炼：${c.lastDistilledAt.slice(0, 10)}`
+                                      : ""}
+                                  </div>
+                                </div>
+                              </div>
+                              {checked && <Check className="h-4 w-4 shrink-0 text-indigo-600" />}
+                            </label>
+                          );
+                        });
+                      })()
+                    )}
+                  </div>
+
+                  {/* Manual chat_id fallback */}
+                  <div className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                    <div className="mb-1.5 text-[11px] font-medium text-zinc-600 dark:text-zinc-300">
+                      列表中没找到？手动补充指定飞书会话 chat_id
                     </div>
-                  )}
+                    <div className="flex flex-wrap gap-2">
+                      <input
+                        value={manualChatIdInput}
+                        onChange={(e) => setManualChatIdInput(e.target.value)}
+                        placeholder="飞书 chat_id（如 oc_xxxx）"
+                        className="min-w-[160px] flex-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                      <input
+                        value={manualChatNameInput}
+                        onChange={(e) => setManualChatNameInput(e.target.value)}
+                        placeholder="显示名称（选填）"
+                        className="w-36 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                      <select
+                        value={manualChatTypeInput}
+                        onChange={(e) => setManualChatTypeInput(e.target.value as CopilotChatType)}
+                        className="rounded-lg border border-zinc-200 bg-white px-2 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      >
+                        <option value="group">群聊</option>
+                        <option value="p2p">私聊</option>
+                      </select>
+                      <button
+                        type="button"
+                        onClick={handleAddManualCandidate}
+                        className="rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800"
+                      >
+                        + 添加并勾选
+                      </button>
+                    </div>
+                  </div>
+
+                  {/* Distillation Parameters */}
+                  <div className="grid gap-3 rounded-xl border border-zinc-200 p-3.5 text-xs dark:border-zinc-800 sm:grid-cols-2">
+                    <div>
+                      <label className="mb-1 block font-medium">历史回溯范围（最多 200 条/会话）</label>
+                      <select
+                        value={coldStartLookbackDays}
+                        onChange={(e) => setColdStartLookbackDays(Number(e.target.value))}
+                        className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                      >
+                        <option value={7}>近 7 天</option>
+                        <option value={30}>近 30 天（推荐）</option>
+                        <option value={90}>近 90 天</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="mb-1 block font-medium">总结方式</label>
+                      <select
+                        value={coldStartMode}
+                        onChange={(e) => setColdStartMode(e.target.value as ProfileDistillMode)}
+                        className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                      >
+                        <option value="rebuild">冷启动重建 AI 画像（推荐）</option>
+                        <option value="incremental">仅基于新增消息增量滚动更新</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1.5 sm:col-span-2">
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={coldStartPinSelected}
+                          onChange={(e) => setColdStartPinSelected(e.target.checked)}
+                        />
+                        将所选会话钉选为常用，纳入后续定期增量保鲜（含免打扰常用群）
+                      </label>
+                      {!(config?.memory.autoDistillProfiles ?? false) && coldStartPinSelected && (
+                        <label className="flex items-center gap-2 text-indigo-700 dark:text-indigo-300">
+                          <input
+                            type="checkbox"
+                            checked={coldStartEnableAuto}
+                            onChange={(e) => setColdStartEnableAuto(e.target.checked)}
+                          />
+                          同时开启每日定期增量保鲜（默认每 {config?.memory.profileDistillIntervalDays ?? 5} 天 ·{" "}
+                          {config?.memory.profileDistillTime ?? "23:00"} 自动检查更新）
+                        </label>
+                      )}
+                      <label className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={coldStartImportSamples}
+                          onChange={(e) => setColdStartImportSamples(e.target.checked)}
+                        />
+                        顺带从真实历史聊天中抽取少量本人代表性回复样本（去重入库）
+                      </label>
+                    </div>
+                  </div>
                 </div>
-              ))
-            )}
-          </div>
+
+                <div className="flex items-center justify-between border-t border-zinc-200 px-5 py-3.5 dark:border-zinc-800">
+                  <span className="text-xs text-zinc-500">
+                    已选 <strong className="text-indigo-600 dark:text-indigo-400">{selectedChatIds.size}</strong>{" "}
+                    个会话（历史图片仅复用缓存，不额外调用识图）
+                  </span>
+                  <div className="flex items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setShowColdStartModal(false)}
+                      className="rounded-lg border border-zinc-200 px-3.5 py-2 text-xs font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                    >
+                      取消
+                    </button>
+                    <button
+                      type="button"
+                      disabled={selectedChatIds.size === 0 || busy === "start-distill"}
+                      onClick={() => void handleStartColdStartDistill()}
+                      className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" />
+                      {busy === "start-distill"
+                        ? "启动中..."
+                        : `开始总结所选 ${selectedChatIds.size} 个会话画像`}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       )}
 
@@ -1840,7 +2895,7 @@ export function MemoryPage({
                         checked={injectProjectsIntoDrafts}
                         onChange={(e) => setInjectProjectsIntoDrafts(e.target.checked)}
                       />
-                      飞书消息自动关联本地工程与疑似文件
+                      飞书消息自动关联本地工程、疑似文件与根目录 AGENTS.md 指南
                     </label>
                     <label className="flex items-center gap-2">
                       <input
@@ -1892,6 +2947,67 @@ export function MemoryPage({
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                   />
                 </div>
+                <div className="space-y-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 font-medium">
+                      <input
+                        type="checkbox"
+                        checked={autoDistillProfiles}
+                        onChange={(e) => setAutoDistillProfiles(e.target.checked)}
+                      />
+                      定期自动增量提炼联系人与常用群画像（不覆盖手工设定）
+                    </label>
+                    <input
+                      type="time"
+                      value={profileDistillTime}
+                      onChange={(e) => setProfileDistillTime(e.target.value)}
+                      className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                    />
+                  </div>
+                  <div className="grid grid-cols-3 gap-2 text-[11px]">
+                    <label className="space-y-0.5">
+                      <span className="text-zinc-500">冷却间隔（天）</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={30}
+                        value={profileDistillIntervalDays}
+                        onChange={(e) => setProfileDistillIntervalDays(Number(e.target.value))}
+                        className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-zinc-500">单轮上限（会话）</span>
+                      <input
+                        type="number"
+                        min={1}
+                        max={20}
+                        value={profileDistillMaxChatsPerRun}
+                        onChange={(e) => setProfileDistillMaxChatsPerRun(Number(e.target.value))}
+                        className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                    </label>
+                    <label className="space-y-0.5">
+                      <span className="text-zinc-500">新增消息门槛</span>
+                      <input
+                        type="number"
+                        min={3}
+                        max={100}
+                        value={profileDistillMinNewMessages}
+                        onChange={(e) => setProfileDistillMinNewMessages(Number(e.target.value))}
+                        className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
+                      />
+                    </label>
+                  </div>
+                  <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
+                    <input
+                      type="checkbox"
+                      checked={profileDistillImportReplySamples}
+                      onChange={(e) => setProfileDistillImportReplySamples(e.target.checked)}
+                    />
+                    提炼画像时顺带从真实聊天抽样导入本人回复样本
+                  </label>
+                </div>
               </div>
               <div className="flex flex-wrap items-center justify-between gap-2 pt-2">
                 <button
@@ -1922,18 +3038,36 @@ export function MemoryPage({
               <p className="text-xs text-zinc-500 dark:text-zinc-400">
                 输入模拟发送人与来信内容，实时预览 CyberStar 会向大模型注入哪些风格样本和相关记忆。
               </p>
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2 sm:grid-cols-3">
+                <select
+                  value={recallChatType}
+                  onChange={(e) => setRecallChatType(e.target.value as CopilotChatType)}
+                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="p2p">模拟单聊</option>
+                  <option value="group">模拟群聊（双画像）</option>
+                </select>
+                {recallChatType === "group" && (
+                  <input
+                    value={recallChatName}
+                    onChange={(e) => setRecallChatName(e.target.value)}
+                    placeholder="群名称（如：核心支付研发群）"
+                    className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                )}
                 <input
                   value={recallSender}
                   onChange={(e) => setRecallSender(e.target.value)}
-                  placeholder="发送人或群名（如：产品小王）"
+                  placeholder={recallChatType === "group" ? "群内发言人（如：产品小王）" : "发送人（如：产品小王）"}
                   className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                 />
                 <input
                   value={recallText}
                   onChange={(e) => setRecallText(e.target.value)}
                   placeholder="模拟对方来信（如：接口评审意见看了吗？）"
-                  className="rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
+                  className={`rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950 ${
+                    recallChatType === "group" ? "sm:col-span-3" : ""
+                  }`}
                 />
               </div>
               <button
@@ -1946,8 +3080,17 @@ export function MemoryPage({
               {recallPreview && (
                 <div className="space-y-2 rounded-lg bg-zinc-50 p-3 text-xs dark:bg-zinc-950">
                   <div className="text-[11px] font-medium text-indigo-600 dark:text-indigo-400">
-                    命中 {recallPreview.usedSamples} 条风格样本 · {recallPreview.usedMemories} 条相关记忆 ·{" "}
+                    {recallPreview.contactProfile
+                      ? `命中${recallPreview.contactProfile.chatType === "group" ? "群" : "联系人"}画像「${recallPreview.contactProfile.contactName}」`
+                      : "未命中会话画像"}
+                    {recallPreview.speakerProfile
+                      ? ` + 发言人画像「${recallPreview.speakerProfile.contactName}」`
+                      : ""}
+                    {" · "}命中 {recallPreview.usedSamples} 条风格样本 · {recallPreview.usedMemories} 条相关记忆 ·{" "}
                     {recallPreview.matchedProjects.length} 个关联工程
+                    {(recallPreview.agentsGuideProjects?.length ?? 0) > 0
+                      ? ` · 已加载 ${recallPreview.agentsGuideProjects!.join("、")}/AGENTS.md`
+                      : ""}
                   </div>
                   {recallPreview.matchedProjects.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
@@ -1979,7 +3122,9 @@ export function MemoryPage({
                     </div>
                   )}
                   <pre className="max-h-44 overflow-auto whitespace-pre-wrap font-sans text-[11px] leading-relaxed text-zinc-700 dark:text-zinc-300">
-                    {recallPreview.promptBlock || "（未命中任何样本、记忆或工程）"}
+                    {[recallPreview.promptBlock, recallPreview.projectAgentsContext]
+                      .filter(Boolean)
+                      .join("\n\n") || "（未命中任何样本、记忆或工程）"}
                   </pre>
                 </div>
               )}

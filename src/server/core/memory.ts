@@ -1,14 +1,15 @@
-import type {
-  ContactProfileRecord,
-  CopilotChatType,
-  CopilotDraftRecord,
-  FeishuCalendarEventItem,
-  MemoryCategory,
-  MemoryRecapPayload,
-  MemoryRecord,
-  MorningBriefingPayload,
-  ProjectMatchHit,
-  Urgency,
+import {
+  stripAiGeneratedTag,
+  type ContactProfileRecord,
+  type CopilotChatType,
+  type CopilotDraftRecord,
+  type FeishuCalendarEventItem,
+  type MemoryCategory,
+  type MemoryRecapPayload,
+  type MemoryRecord,
+  type MorningBriefingPayload,
+  type ProjectMatchHit,
+  type Urgency,
 } from "../../shared/schemas.js";
 import type { ConfigManager } from "../config.js";
 import type { Storage } from "../storage.js";
@@ -111,7 +112,93 @@ export function heuristicExtractCommitment(input: {
   };
 }
 
-const MAX_MEMORY_PROMPT_CHARS = 2_800;
+const MAX_MEMORY_PROMPT_CHARS = 4_200;
+
+function formatProfilePromptBlock(
+  profile: ContactProfileRecord,
+  opts: { header: string; maxChars: number; compact?: boolean },
+): string {
+  const lines: string[] = [];
+  const meta = profile.profileMeta;
+  const isGroup = profile.chatType === "group";
+
+  if (isGroup) {
+    const groupRole = profile.relationship || meta.groupRole || profile.autoRelationship;
+    if (groupRole) lines.push(`- 群定位：${groupRole.slice(0, 80)}`);
+    if (meta.myRoleInGroup) lines.push(`- 我的职责：${meta.myRoleInGroup.slice(0, 80)}`);
+
+    if (profile.tonePreference) {
+      lines.push(`- 偏好语气（手工优先）：${profile.tonePreference.slice(0, 140)}`);
+    } else if (profile.autoTonePreference) {
+      lines.push(`- 群内发言语气：${profile.autoTonePreference.slice(0, 130)}`);
+    }
+    if (meta.replyPolicyHint) {
+      lines.push(`- 参与与静默策略：${meta.replyPolicyHint.slice(0, 110)}`);
+    }
+
+    if (profile.notes) {
+      lines.push(`- 手工备注：${profile.notes.slice(0, 160)}`);
+    }
+    if (profile.autoSummary && profile.autoSummary !== profile.notes) {
+      lines.push(`- 群背景：${profile.autoSummary.slice(0, 160)}`);
+    }
+
+    if (!opts.compact && meta.keyMembers && meta.keyMembers.length > 0) {
+      const membersStr = meta.keyMembers
+        .slice(0, 6)
+        .map((m) => `${m.name}(${m.role})`)
+        .join("、");
+      lines.push(`- 核心成员分工：${membersStr}`);
+    }
+    if (!opts.compact && meta.jargon.length > 0) {
+      lines.push(`- 高频术语：${meta.jargon.slice(0, 5).join("；")}`);
+    }
+    if (!opts.compact && meta.topics.length > 0) {
+      lines.push(`- 常聊领域：${meta.topics.slice(0, 5).join("、")}`);
+    }
+    if (meta.recentFocus) {
+      const stamp = meta.recentFocusUpdatedAt ? `（${meta.recentFocusUpdatedAt.slice(5)}）` : "";
+      lines.push(`- 近期关注：${meta.recentFocus.slice(0, 80)}${stamp}`);
+    }
+  } else {
+    const rel = profile.relationship || profile.autoRelationship;
+    if (rel) lines.push(`- 关系/角色：${rel.slice(0, 80)}`);
+
+    if (profile.tonePreference) {
+      lines.push(`- 偏好语气（手工优先）：${profile.tonePreference.slice(0, 140)}`);
+    } else if (profile.autoTonePreference) {
+      lines.push(`- 偏好语气：${profile.autoTonePreference.slice(0, 130)}`);
+    }
+    if (!opts.compact && meta.addressingStyle) {
+      lines.push(`- 称呼习惯：${meta.addressingStyle.slice(0, 48)}`);
+    }
+
+    if (profile.notes) {
+      lines.push(`- 手工备注：${profile.notes.slice(0, opts.compact ? 100 : 160)}`);
+    }
+    if (profile.autoSummary && profile.autoSummary !== profile.notes) {
+      lines.push(`- 协作背景：${profile.autoSummary.slice(0, opts.compact ? 110 : 160)}`);
+    }
+    if (!opts.compact && meta.jargon.length > 0) {
+      lines.push(`- 高频术语：${meta.jargon.slice(0, 5).join("；")}`);
+    }
+    if (!opts.compact && meta.communicationTips && meta.communicationTips.length > 0) {
+      lines.push(`- 沟通要点：${meta.communicationTips.slice(0, 3).join("；")}`);
+    }
+    if (!opts.compact && meta.topics.length > 0) {
+      lines.push(`- 常聊领域：${meta.topics.slice(0, 5).join("、")}`);
+    }
+    if (!opts.compact && meta.recentFocus) {
+      const stamp = meta.recentFocusUpdatedAt ? `（${meta.recentFocusUpdatedAt.slice(5)}）` : "";
+      lines.push(`- 近期关注：${meta.recentFocus.slice(0, 80)}${stamp}`);
+    }
+  }
+
+  if (lines.length === 0) return "";
+  const body = lines.join("\n");
+  const clipped = body.length > opts.maxChars ? `${body.slice(0, opts.maxChars)}…` : body;
+  return `${opts.header}\n${clipped}`;
+}
 
 function isReactionOnlyDraft(draft: CopilotDraftRecord): boolean {
   return (
@@ -140,13 +227,18 @@ export class MemoryCore {
     chatId?: string;
     chatName: string;
     chatType: CopilotChatType;
+    senderId?: string;
     senderName: string;
     messageText: string;
+    excludeFileNames?: string[];
   }): {
     promptBlock: string;
+    projectAgentsContext: string;
+    agentsGuideProjects: string[];
     usedSamples: number;
     usedMemories: number;
     contactProfile: ContactProfileRecord | null;
+    speakerProfile: ContactProfileRecord | null;
     matchedProjects: ProjectMatchHit[];
     projectHint: string;
   } {
@@ -154,9 +246,12 @@ export class MemoryCore {
     if (!cfg.enabled) {
       return {
         promptBlock: "",
+        projectAgentsContext: "",
+        agentsGuideProjects: [],
         usedSamples: 0,
         usedMemories: 0,
         contactProfile: null,
+        speakerProfile: null,
         matchedProjects: [],
         projectHint: "",
       };
@@ -170,9 +265,25 @@ export class MemoryCore {
     const profile = cfg.injectIntoDrafts
       ? this.storage.findContactProfile({
           chatId: input.chatId,
+          openId: input.chatType === "p2p" ? input.senderId : undefined,
+          contactName: contactKey,
+          chatType: input.chatType,
+        }) ??
+        this.storage.findContactProfile({
+          chatId: input.chatId,
           contactName: contactKey,
         })
       : null;
+
+    const rawSpeakerProfile =
+      cfg.injectIntoDrafts && input.chatType === "group"
+        ? this.storage.findSpeakerProfile({
+            senderId: input.senderId,
+            senderName: input.senderName,
+          })
+        : null;
+    const speakerProfile =
+      rawSpeakerProfile && rawSpeakerProfile.id !== profile?.id ? rawSpeakerProfile : null;
 
     const samples = cfg.injectIntoDrafts
       ? this.storage.findReplySamplesForContext({
@@ -180,6 +291,7 @@ export class MemoryCore {
           contactName: contactKey,
           chatType: input.chatType,
           limit: cfg.maxStyleSamples,
+          commandPrefix: this.configManager.config.aiCommand.prefix,
         })
       : [];
 
@@ -194,31 +306,81 @@ export class MemoryCore {
         })
       : [];
 
+    const profileSuggestedProjects = Array.from(
+      new Set([
+        ...(profile?.profileMeta.suggestedProjects ?? []),
+        ...(speakerProfile?.profileMeta.suggestedProjects ?? []),
+      ]),
+    );
+    const profileTopics = [
+      ...(profile?.profileMeta.topics ?? []),
+      ...(profile?.profileMeta.jargon ?? []),
+      ...(profile?.profileMeta.recentFocus ? [profile.profileMeta.recentFocus] : []),
+      ...(speakerProfile?.profileMeta.topics ?? []),
+    ];
+
     const matchedProjects =
       cfg.injectProjectsIntoDrafts && this.projectIndex
         ? this.projectIndex.matchProjectsForMessage({
             chatName: input.chatName,
             senderName: input.senderName,
             messageText: input.messageText,
+            excludeFileNames: input.excludeFileNames,
+            profileSuggestedProjects,
+            profileTopics,
             limit: 2,
           })
         : [];
 
     const sections: string[] = [];
 
-    if (profile && (profile.relationship || profile.tonePreference || profile.notes)) {
-      const parts: string[] = [];
-      if (profile.relationship) parts.push(`关系/角色：${profile.relationship.slice(0, 120)}`);
-      if (profile.tonePreference) parts.push(`偏好语气：${profile.tonePreference.slice(0, 160)}`);
-      if (profile.notes) parts.push(`备注：${profile.notes.slice(0, 240)}`);
-      sections.push(`【联系人画像（${profile.contactName.slice(0, 60)}）】\n${parts.join("；")}`);
+    if (profile) {
+      const header =
+        input.chatType === "group"
+          ? `【常用群画像（${profile.contactName.slice(0, 60)}）】`
+          : `【联系人画像（${profile.contactName.slice(0, 60)}）】`;
+      const block = formatProfilePromptBlock(profile, {
+        header,
+        maxChars: input.chatType === "group" ? 680 : 560,
+      });
+      if (block) sections.push(block);
+    }
+
+    if (speakerProfile) {
+      const speakerBlock = formatProfilePromptBlock(speakerProfile, {
+        header: `【当前发言人画像（${speakerProfile.contactName.slice(0, 60)}）】`,
+        maxChars: 240,
+        compact: true,
+      });
+      if (speakerBlock) sections.push(speakerBlock);
+    }
+
+    // Cross-session team jargon lookup for terms not already defined in the current profile
+    if (cfg.injectIntoDrafts && input.messageText.trim()) {
+      const crossJargon = this.storage.recallRelevantJargonFromProfiles(input.messageText, {
+        excludeChatId: profile?.chatId || input.chatId,
+        excludeTerms: [
+          ...(profile?.profileMeta.jargon ?? []),
+          ...(speakerProfile?.profileMeta.jargon ?? []),
+        ],
+        limit: 4,
+      });
+      if (crossJargon.length > 0) {
+        sections.push(
+          `【团队常用术语参考（跨会话自动召回）】\n${crossJargon.map((j) => `- ${j}`).join("\n")}`,
+        );
+      }
     }
 
     if (samples.length > 0) {
       const lines = samples.map((s, idx) => {
         const incoming = s.incomingText.replace(/\s+/g, " ").slice(0, 70);
         const reply = s.finalReply.replace(/\s+/g, " ").slice(0, 90);
-        return `${idx + 1}. 收到「${incoming}」→ 我真实回复：「${reply}」`;
+        const isSameContext =
+          (input.chatId && s.chatId && s.chatId === input.chatId) ||
+          (contactKey && s.contactName && s.contactName === contactKey);
+        const scopeTag = isSameContext ? "" : "[其他会话通用口吻参考，勿照搬人名/链接] ";
+        return `${idx + 1}. ${scopeTag}收到「${incoming}」→ 我真实回复：「${reply}」`;
       });
       sections.push(
         `【我平时的真实回复风格样本（请自然模仿我的口吻、措辞习惯和简洁程度）】\n${lines.join("\n")}`,
@@ -248,6 +410,8 @@ export class MemoryCore {
     }
 
     let projectHint = "";
+    let projectAgentsContext = "";
+    let agentsGuideProjects: string[] = [];
     if (matchedProjects.length > 0) {
       const projLines = matchedProjects.map((hit) => {
         const branch = hit.project.gitBranch ? `（分支 ${hit.project.gitBranch}）` : "";
@@ -268,6 +432,14 @@ export class MemoryCore {
         `【可能关联的本地工程（仅提供路径与模块参考，不含源码）】\n${projLines.join("\n")}`,
       );
 
+      if (this.projectIndex) {
+        const agentsRes = this.projectIndex.buildProjectsAgentsPromptBlock(
+          matchedProjects.map((h) => h.project),
+        );
+        projectAgentsContext = agentsRes.promptBlock;
+        agentsGuideProjects = agentsRes.projectNames;
+      }
+
       const primary = matchedProjects[0];
       const topFiles = primary.matchedFiles.slice(0, 2).map((f) => f.relPath);
       projectHint =
@@ -284,9 +456,12 @@ export class MemoryCore {
 
     return {
       promptBlock,
+      projectAgentsContext,
+      agentsGuideProjects,
       usedSamples: samples.length,
       usedMemories: memories.length,
       contactProfile: profile,
+      speakerProfile,
       matchedProjects,
       projectHint,
     };
@@ -309,7 +484,10 @@ export class MemoryCore {
       return { learnedSample: false, extractedMemories: [] };
     }
 
-    const finalReply = (draft.editedReply || draft.suggestedReply).trim();
+    const aiTagText = this.configManager.config.feishuCopilot.aiGeneratedTagText;
+    const cleanEdited = stripAiGeneratedTag(draft.editedReply, aiTagText);
+    const cleanSuggested = stripAiGeneratedTag(draft.suggestedReply, aiTagText);
+    const finalReply = (cleanEdited || cleanSuggested).trim();
     if (!finalReply) return { learnedSample: false, extractedMemories: [] };
 
     const contactKey =
@@ -319,22 +497,21 @@ export class MemoryCore {
 
     let learnedSample = false;
     if (cfg.learnFromReplies && !this.storage.hasReplySampleByDraftId(draft.id)) {
-      const wasEdited =
-        Boolean(draft.editedReply.trim()) &&
-        draft.editedReply.trim() !== draft.suggestedReply.trim();
+      const wasEdited = Boolean(cleanEdited) && cleanEdited !== cleanSuggested;
       this.storage.insertReplySample({
         chatId: draft.chatId,
         chatName: draft.chatName,
         chatType: draft.chatType,
         contactName: contactKey,
         incomingText: draft.originalText,
-        aiDraft: draft.suggestedReply,
+        aiDraft: cleanSuggested,
         finalReply,
         wasEdited,
         draftId: draft.id,
       });
       this.storage.upsertContactProfile({
         chatId: draft.chatId,
+        openId: draft.chatType === "p2p" ? draft.senderId : "",
         contactName: contactKey,
         chatType: draft.chatType,
         incrementSamples: 1,
@@ -471,11 +648,14 @@ export class MemoryCore {
     let importedSamples = 0;
     const touchedContacts = new Set<string>();
 
+    const aiTagText = this.configManager.config.feishuCopilot.aiGeneratedTagText;
     for (const d of sentDrafts) {
       if (d.feishuMessageId.startsWith("sim_")) continue;
       if (isReactionOnlyDraft(d)) continue;
       if (this.storage.hasReplySampleByDraftId(d.id)) continue;
-      const finalReply = (d.editedReply || d.suggestedReply).trim();
+      const cleanEdited = stripAiGeneratedTag(d.editedReply, aiTagText);
+      const cleanSuggested = stripAiGeneratedTag(d.suggestedReply, aiTagText);
+      const finalReply = (cleanEdited || cleanSuggested).trim();
       if (!finalReply) continue;
 
       const contactKey =
@@ -489,15 +669,15 @@ export class MemoryCore {
         chatType: d.chatType,
         contactName: contactKey,
         incomingText: d.originalText,
-        aiDraft: d.suggestedReply,
+        aiDraft: cleanSuggested,
         finalReply,
-        wasEdited:
-          Boolean(d.editedReply.trim()) && d.editedReply.trim() !== d.suggestedReply.trim(),
+        wasEdited: Boolean(cleanEdited) && cleanEdited !== cleanSuggested,
         draftId: d.id,
         createdAt: d.updatedAt || d.createdAt,
       });
       this.storage.upsertContactProfile({
         chatId: d.chatId,
+        openId: d.chatType === "p2p" ? d.senderId : "",
         contactName: contactKey,
         chatType: d.chatType,
         incrementSamples: 1,

@@ -164,6 +164,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       if ("macWechat" in patch) {
         await rt.plugins.restart("mac_wechat");
       }
+      if ("meegoAgent" in patch) {
+        await rt.plugins.restart("meego_agent");
+      }
       if ("feishuCopilot" in patch || "feishu" in patch || "aiCommand" in patch) {
         if (rt.copilot.isEnabled()) {
           await rt.plugins.restart("feishu_copilot");
@@ -785,6 +788,105 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     }
   });
 
+  app.post("/api/copilot/drafts/:id/probe", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        kind?: "ping" | "dns" | "http";
+        target?: string;
+      };
+      const kind =
+        body.kind === "ping" || body.kind === "dns" || body.kind === "http"
+          ? body.kind
+          : undefined;
+      const res = await rt.copilot.runNetworkProbeForDraft(id, kind, body.target);
+      return c.json({ ok: true, draft: res.draft, probe: res.probe });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/drafts/:id/resolve-links", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        forceRefresh?: boolean;
+      };
+      const res = await rt.copilot.resolveLinksForDraft(id, {
+        mode: "manual",
+        forceRefresh: Boolean(body.forceRefresh),
+      });
+      return c.json({
+        ok: true,
+        draft: res.draft,
+        results: res.results,
+        engineUsed: res.engineUsed,
+        resolvedCount: res.resolvedCount,
+        fromCacheCount: res.fromCacheCount,
+        ...(res.error ? { error: res.error } : {}),
+      });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/copilot/drafts/:id/refine", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效草稿 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        instruction?: string;
+        projectIds?: number[];
+        mode?: "auto" | "investigate" | "resolve_links" | "net_probe" | "rewrite";
+      };
+      const mode =
+        body.mode === "investigate" ||
+        body.mode === "resolve_links" ||
+        body.mode === "net_probe" ||
+        body.mode === "rewrite"
+          ? body.mode
+          : "auto";
+      const projectIds = Array.isArray(body.projectIds)
+        ? body.projectIds
+            .map((v) => Number(v))
+            .filter((n) => Number.isFinite(n) && n > 0)
+        : undefined;
+      const res = await rt.copilot.refineDraft(id, {
+        instruction: typeof body.instruction === "string" ? body.instruction : "",
+        projectIds,
+        mode,
+        source: "web",
+      });
+      return c.json({
+        ok: true,
+        draft: res.draft,
+        action: res.action,
+        summaryNote: res.summaryNote,
+        ...(res.projectsInspected ? { projectsInspected: res.projectsInspected } : {}),
+        ...(res.error ? { error: res.error } : {}),
+      });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
   // ---- /ai Chat Code Command APIs ----
 
   app.get("/api/ai-commands", (c) => {
@@ -820,6 +922,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         rawText?: string;
         projectId?: number;
         linkedDraftId?: number;
+        taskMode?: "auto" | "code" | "action";
         chatName?: string;
         sendCard?: boolean;
         dryRun?: boolean;
@@ -837,6 +940,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
           ? rt.storage.getCopilotDraft(body.linkedDraftId)
           : null;
 
+      const explicitTaskMode =
+        body.taskMode === "code" || body.taskMode === "action" ? body.taskMode : "auto";
+
       const item = await rt.aiCommands.enqueueCommand({
         feishuMessageId: `console_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`,
         sourceChannel: linkedDraft ? "draft_card" : "console",
@@ -847,12 +953,70 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         rawText: normalized,
         explicitProjectId: body.projectId && body.projectId > 0 ? body.projectId : undefined,
         explicitDraftId: linkedDraft?.id,
+        explicitTaskMode,
         sendCard: body.sendCard !== false,
         dryRun: Boolean(body.dryRun),
       });
       if (!item) {
         return c.json({ ok: false, error: "指令格式未命中 /ai 前缀" }, 400);
       }
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/execute-action", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { userNote?: string };
+      const item = await rt.aiCommands.executeConfirmedAction(id, {
+        userNote: body.userNote,
+      });
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/replan", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { userNote?: string };
+      const item = await rt.aiCommands.replanActionCommand(id, body.userNote);
+      return c.json({ ok: true, item });
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/ai-commands/:id/followup", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效任务 ID" }, 400);
+    }
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as { message?: string };
+      const message = String(body.message ?? "").trim();
+      if (!message) {
+        return c.json({ ok: false, error: "追问内容不能为空" }, 400);
+      }
+      const item = await rt.aiCommands.continueCommand(id, message);
       return c.json({ ok: true, item });
     } catch (err) {
       return c.json(
@@ -1102,9 +1266,18 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   });
 
   app.get("/api/memory/contacts", (c) => {
+    const rawChatType = c.req.query("chatType");
+    const chatType =
+      rawChatType === "p2p" || rawChatType === "group" ? rawChatType : "all";
+    const pinnedOnly = c.req.query("pinnedOnly") === "1" || c.req.query("pinnedOnly") === "true";
+    const distilledOnly =
+      c.req.query("distilledOnly") === "1" || c.req.query("distilledOnly") === "true";
     const items = rt.storage.listContactProfiles({
       search: c.req.query("search"),
-      limit: 120,
+      chatType,
+      pinnedOnly,
+      distilledOnly,
+      limit: 200,
     });
     return c.json({ items });
   });
@@ -1113,11 +1286,14 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     try {
       const body = (await c.req.json()) as {
         chatId?: string;
+        openId?: string;
         contactName?: string;
         chatType?: "p2p" | "group";
         relationship?: string;
         tonePreference?: string;
         notes?: string;
+        autoDistillEnabled?: boolean;
+        pinnedForDistill?: boolean;
       };
       const contactName = (body.contactName ?? "").trim();
       if (!contactName) {
@@ -1125,11 +1301,18 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       }
       const item = rt.storage.upsertContactProfile({
         chatId: body.chatId ?? "",
+        openId: body.openId ?? "",
         contactName,
         chatType: body.chatType === "group" ? "group" : "p2p",
         relationship: body.relationship ?? "",
         tonePreference: body.tonePreference ?? "",
         notes: body.notes ?? "",
+        ...(typeof body.autoDistillEnabled === "boolean"
+          ? { autoDistillEnabled: body.autoDistillEnabled }
+          : {}),
+        ...(typeof body.pinnedForDistill === "boolean"
+          ? { pinnedForDistill: body.pinnedForDistill }
+          : {}),
       });
       rt.bus.emit({ type: "memory", data: { event: "contact_updated", id: item.id } });
       return c.json({ ok: true, item });
@@ -1151,9 +1334,19 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       const patch: Parameters<typeof rt.storage.updateContactProfile>[1] = {};
       if (typeof body.contactName === "string") patch.contactName = body.contactName;
       if (body.chatType === "p2p" || body.chatType === "group") patch.chatType = body.chatType;
+      if (typeof body.openId === "string") patch.openId = body.openId;
       if (typeof body.relationship === "string") patch.relationship = body.relationship;
       if (typeof body.tonePreference === "string") patch.tonePreference = body.tonePreference;
       if (typeof body.notes === "string") patch.notes = body.notes;
+      if (typeof body.autoDistillEnabled === "boolean") {
+        patch.autoDistillEnabled = body.autoDistillEnabled;
+      }
+      if (typeof body.pinnedForDistill === "boolean") {
+        patch.pinnedForDistill = body.pinnedForDistill;
+      }
+      if (body.clearAutoProfile === true) {
+        patch.clearAutoProfile = true;
+      }
 
       const item = rt.storage.updateContactProfile(id, patch);
       if (!item) {
@@ -1176,6 +1369,114 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     }
     const deleted = rt.storage.deleteContactProfile(id);
     return c.json({ ok: deleted });
+  });
+
+  // ---- Profile Cold-Start & Periodic Distillation APIs ----
+
+  app.get("/api/memory/profiles/candidates", async (c) => {
+    try {
+      const rawTypes = (c.req.query("types") ?? "").trim();
+      const types = rawTypes
+        ? rawTypes
+            .split(",")
+            .map((t) => t.trim())
+            .filter((t): t is "p2p" | "group" => t === "p2p" || t === "group")
+        : (["p2p", "group"] as Array<"p2p" | "group">);
+      const includeMuted = c.req.query("includeMuted") !== "0" && c.req.query("includeMuted") !== "false";
+      const query = c.req.query("query") ?? "";
+      const items = await rt.profileDistiller.listCandidateChats({
+        types,
+        query,
+        includeMuted,
+      });
+      return c.json({ ok: true, items });
+    } catch (err) {
+      return c.json(
+        { ok: false, items: [], error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.get("/api/memory/profiles/distill/status", (c) => {
+    return c.json({
+      ok: true,
+      running: rt.profileDistiller.isRunning(),
+      job: rt.profileDistiller.getJobStatus(),
+    });
+  });
+
+  app.post("/api/memory/profiles/distill", async (c) => {
+    try {
+      const body = (await c.req.json()) as {
+        targets?: Array<{
+          chatId?: string;
+          contactName?: string;
+          chatType?: "p2p" | "group";
+          openId?: string;
+        }>;
+        mode?: "rebuild" | "incremental";
+        lookbackDays?: number;
+        maxMessages?: number;
+        pinSelected?: boolean;
+        importSamples?: boolean;
+        enableAutoDistill?: boolean;
+      };
+      const rawTargets = Array.isArray(body.targets) ? body.targets : [];
+      const targets = rawTargets
+        .filter((t) => Boolean(t && typeof t.chatId === "string" && t.chatId.trim()))
+        .map((t) => ({
+          chatId: String(t.chatId).trim(),
+          contactName: typeof t.contactName === "string" ? t.contactName.trim() : "",
+          chatType: (t.chatType === "group" ? "group" : "p2p") as "p2p" | "group",
+          openId: typeof t.openId === "string" ? t.openId.trim() : "",
+        }));
+      const mode = body.mode === "incremental" ? "incremental" : "rebuild";
+      const job = rt.profileDistiller.startBatchJob({
+        targets,
+        mode,
+        lookbackDays: typeof body.lookbackDays === "number" ? body.lookbackDays : undefined,
+        maxMessages: typeof body.maxMessages === "number" ? body.maxMessages : undefined,
+        pinSelected: typeof body.pinSelected === "boolean" ? body.pinSelected : undefined,
+        importSamples: typeof body.importSamples === "boolean" ? body.importSamples : undefined,
+        enableAutoDistill: body.enableAutoDistill === true,
+        enforceMinThreshold: mode === "incremental" && targets.length > 1,
+      });
+      return c.json({ ok: true, job }, 202);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/memory/profiles/distill/scheduled-now", async (c) => {
+    try {
+      const job = await rt.profileDistiller.triggerScheduledNow();
+      if (!job) {
+        return c.json({
+          ok: true,
+          job: null,
+          message: "当前没有到达冷却周期或待更新的常用联系人/群会话",
+        });
+      }
+      return c.json({
+        ok: true,
+        job,
+        message: `已启动增量提炼任务（待检查 ${job.total} 个候选会话）`,
+      }, 202);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        400,
+      );
+    }
+  });
+
+  app.post("/api/memory/profiles/distill/cancel", (c) => {
+    const res = rt.profileDistiller.cancelActiveJob();
+    return c.json({ ok: true, ...res });
   });
 
   app.get("/api/memory/samples", (c) => {
@@ -1240,6 +1541,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       chatId?: string;
       chatName?: string;
       chatType?: "p2p" | "group";
+      senderId?: string;
       senderName?: string;
       messageText?: string;
     };
@@ -1247,6 +1549,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       chatId: body.chatId,
       chatName: body.chatName ?? "",
       chatType: body.chatType === "group" ? "group" : "p2p",
+      senderId: body.senderId,
       senderName: body.senderName ?? "",
       messageText: body.messageText ?? "",
     });
@@ -1551,6 +1854,139 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         400,
       );
     }
+  });
+
+  // ==================== Meego Proactive Agent Routes ====================
+
+  app.get("/api/meego/status", async (c) => {
+    try {
+      const refresh = c.req.query("refresh") === "1" || c.req.query("refresh") === "true";
+      const status = await rt.meegoAgent.getStatus({ refreshAuth: refresh });
+      return c.json(status);
+    } catch (err) {
+      return c.json(
+        { error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  });
+
+  app.get("/api/meego/proposals", (c) => {
+    const status = c.req.query("status");
+    const relation = c.req.query("relation");
+    const limit = Number.parseInt(c.req.query("limit") ?? "50", 10);
+    const items = rt.storage.listMeegoProposals({
+      status,
+      relation,
+      limit: Number.isFinite(limit) ? limit : 50,
+    });
+    return c.json({
+      items,
+      counts: rt.storage.getMeegoProposalCounts(),
+    });
+  });
+
+  app.post("/api/meego/scan", async (c) => {
+    try {
+      const body = ((await c.req.json().catch(() => ({}))) ?? {}) as {
+        dryRun?: boolean;
+        notifyNow?: boolean;
+        forceReanalyze?: boolean;
+        maxItems?: number;
+      };
+      const result = await rt.meegoAgent.runScan({
+        dryRun: Boolean(body.dryRun),
+        notifyNow: Boolean(body.notifyNow),
+        forceReanalyze: Boolean(body.forceReanalyze),
+        maxItemsOverride:
+          typeof body.maxItems === "number" && Number.isFinite(body.maxItems)
+            ? body.maxItems
+            : undefined,
+        trigger: "manual",
+      });
+      return c.json(result, result.ok ? 200 : 400);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  });
+
+  app.post("/api/meego/deliver", async (c) => {
+    try {
+      const body = ((await c.req.json().catch(() => ({}))) ?? {}) as { limit?: number };
+      const res = await rt.meegoAgent.deliverPendingDigest({
+        limit:
+          typeof body.limit === "number" && Number.isFinite(body.limit) ? body.limit : undefined,
+      });
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  });
+
+  app.post("/api/meego/proposals/:id/publish", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效的提案 ID" }, 400);
+    }
+    try {
+      const body = ((await c.req.json().catch(() => ({}))) ?? {}) as {
+        comment?: string;
+        dryRun?: boolean;
+      };
+      const res = await rt.meegoAgent.publishProposal(
+        id,
+        typeof body.comment === "string" ? body.comment : undefined,
+        { dryRun: Boolean(body.dryRun) },
+      );
+      return c.json(res, res.ok ? 200 : 400);
+    } catch (err) {
+      return c.json(
+        { ok: false, error: err instanceof Error ? err.message : String(err) },
+        500,
+      );
+    }
+  });
+
+  app.post("/api/meego/proposals/:id/dismiss", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效的提案 ID" }, 400);
+    }
+    const updated = await rt.meegoAgent.dismissProposal(id);
+    if (!updated) {
+      return c.json({ ok: false, error: `未找到提案 #${id}` }, 404);
+    }
+    return c.json({ ok: true, proposal: updated });
+  });
+
+  app.post("/api/meego/proposals/:id/notify", async (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效的提案 ID" }, 400);
+    }
+    const res = await rt.meegoAgent.notifyProposal(id);
+    return c.json(res, res.ok ? 200 : 400);
+  });
+
+  app.delete("/api/meego/proposals/:id", (c) => {
+    const id = Number.parseInt(c.req.param("id"), 10);
+    if (!Number.isFinite(id) || id <= 0) {
+      return c.json({ ok: false, error: "无效的提案 ID" }, 400);
+    }
+    const deleted = rt.storage.deleteMeegoProposal(id);
+    return c.json({ ok: deleted });
+  });
+
+  app.delete("/api/meego/proposals", (c) => {
+    const status = c.req.query("status");
+    const deleted = rt.storage.clearMeegoProposals({ status });
+    return c.json({ ok: true, deleted });
   });
 
   // Serve built React SPA static files (dist/web)

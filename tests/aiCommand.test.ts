@@ -580,7 +580,7 @@ describe("/ai Chat Command & Code Execution", () => {
         expect.objectContaining({
           chatId: "oc_demo_group_2",
           chatName: "示例研发二群",
-          text: "示例同事甲，已修复提交 abc1234，请重试导表。",
+          text: "示例同事甲，已修复提交 abc1234，请重试导表。\n[AI 生成]",
         }),
       );
       expect(rt.storage.getAiCommand(cmds[0].id)?.replySent).toBe(true);

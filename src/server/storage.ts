@@ -2,6 +2,9 @@ import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
+  AiActionPlan,
+  AiActionPlanChange,
+  AiActionRiskLevel,
   AiCommandChangedFile,
   AiCommandCommitMode,
   AiCommandCounts,
@@ -9,7 +12,10 @@ import type {
   AiCommandRecord,
   AiCommandSourceChannel,
   AiCommandStatus,
+  AiCommandTaskMode,
   AiCommandVcsType,
+  ContactProfileKeyMember,
+  ContactProfileMeta,
   ContactProfileRecord,
   CopilotChatType,
   CopilotDigestState,
@@ -19,13 +25,21 @@ import type {
   EventRecord,
   EventStats,
   LocalProjectRecord,
+  MeegoConfidence,
+  MeegoProposalCounts,
+  MeegoProposalEvidence,
+  MeegoProposalRecord,
+  MeegoProposalStatus,
+  MeegoRelation,
   MemoryCategory,
   MemoryRecord,
   MemorySourceType,
   MemoryStats,
   MemoryStatus,
+  ProfileDistillConfidence,
   ProjectFileEntry,
   ReplySampleRecord,
+  ResolvedLinkSummary,
   Urgency,
 } from "../shared/schemas.js";
 
@@ -37,6 +51,93 @@ import {
 
 function escapeSqlLike(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
+}
+
+export function emptyContactProfileMeta(): ContactProfileMeta {
+  return {
+    topics: [],
+    jargon: [],
+    recentFocus: "",
+    suggestedProjects: [],
+  };
+}
+
+export function normalizeContactProfileMeta(raw: unknown): ContactProfileMeta {
+  let obj: Record<string, unknown> = {};
+  if (typeof raw === "string") {
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        obj = parsed as Record<string, unknown>;
+      }
+    } catch {
+      obj = {};
+    }
+  } else if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+
+  const cleanList = (val: unknown, maxItems: number, maxLen: number): string[] => {
+    if (!Array.isArray(val)) return [];
+    const out: string[] = [];
+    const seen = new Set<string>();
+    for (const item of val) {
+      const s = String(item ?? "").replace(/\s+/g, " ").trim().slice(0, maxLen);
+      if (!s) continue;
+      const key = s.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(s);
+      if (out.length >= maxItems) break;
+    }
+    return out;
+  };
+
+  const cleanStr = (val: unknown, maxLen: number): string =>
+    typeof val === "string" ? val.replace(/\s+/g, " ").trim().slice(0, maxLen) : "";
+
+  const rawConf = typeof obj.confidence === "string" ? obj.confidence.trim().toLowerCase() : "";
+  const confidence: ProfileDistillConfidence | undefined =
+    rawConf === "high" || rawConf === "medium" || rawConf === "low" ? rawConf : undefined;
+
+  const keyMembers: ContactProfileKeyMember[] = [];
+  if (Array.isArray(obj.keyMembers)) {
+    const seenMember = new Set<string>();
+    for (const m of obj.keyMembers) {
+      if (!m || typeof m !== "object") continue;
+      const rec = m as Record<string, unknown>;
+      const name = cleanStr(rec.name, 32);
+      const role = cleanStr(rec.role, 48);
+      if (!name || !role) continue;
+      const key = name.toLowerCase();
+      if (seenMember.has(key)) continue;
+      seenMember.add(key);
+      keyMembers.push({ name, role });
+      if (keyMembers.length >= 8) break;
+    }
+  }
+
+  const addressingStyle = cleanStr(obj.addressingStyle, 48);
+  const communicationTips = cleanList(obj.communicationTips, 4, 80);
+  const groupRole = cleanStr(obj.groupRole, 60);
+  const myRoleInGroup = cleanStr(obj.myRoleInGroup, 60);
+  const replyPolicyHint = cleanStr(obj.replyPolicyHint, 100);
+  const recentFocusUpdatedAt = cleanStr(obj.recentFocusUpdatedAt, 24);
+
+  return {
+    topics: cleanList(obj.topics, 6, 36),
+    jargon: cleanList(obj.jargon, 6, 60),
+    recentFocus: cleanStr(obj.recentFocus, 90),
+    ...(recentFocusUpdatedAt ? { recentFocusUpdatedAt } : {}),
+    suggestedProjects: cleanList(obj.suggestedProjects, 3, 48),
+    ...(confidence ? { confidence } : {}),
+    ...(addressingStyle ? { addressingStyle } : {}),
+    ...(communicationTips.length > 0 ? { communicationTips } : {}),
+    ...(groupRole ? { groupRole } : {}),
+    ...(myRoleInGroup ? { myRoleInGroup } : {}),
+    ...(replyPolicyHint ? { replyPolicyHint } : {}),
+    ...(keyMembers.length > 0 ? { keyMembers } : {}),
+  };
 }
 
 const MEMORY_SEARCH_INDEX_VERSION = "v1";
@@ -156,6 +257,28 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_copilot_recalled_msg ON copilot_recalled_reactions(feishu_message_id);
       CREATE INDEX IF NOT EXISTS idx_copilot_recalled_created ON copilot_recalled_reactions(created_at);
 
+      CREATE TABLE IF NOT EXISTS feishu_image_cache (
+        image_key TEXT PRIMARY KEY,
+        description TEXT NOT NULL,
+        mime_type TEXT NOT NULL DEFAULT '',
+        size_bytes INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_feishu_image_cache_created ON feishu_image_cache(created_at);
+
+      CREATE TABLE IF NOT EXISTS feishu_link_cache (
+        normalized_url TEXT PRIMARY KEY,
+        url TEXT NOT NULL,
+        title TEXT NOT NULL DEFAULT '',
+        source_type TEXT NOT NULL DEFAULT '',
+        summary TEXT NOT NULL,
+        key_points TEXT NOT NULL DEFAULT '[]',
+        action_items TEXT NOT NULL DEFAULT '[]',
+        tool_used TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_feishu_link_cache_created ON feishu_link_cache(created_at);
+
       CREATE TABLE IF NOT EXISTS memories (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         category TEXT NOT NULL DEFAULT 'fact',
@@ -198,6 +321,7 @@ export class Storage {
         final_reply TEXT NOT NULL,
         was_edited INTEGER NOT NULL DEFAULT 0,
         draft_id INTEGER NOT NULL DEFAULT 0,
+        source_message_id TEXT NOT NULL DEFAULT '',
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_reply_samples_chat ON reply_samples(chat_id, id DESC);
@@ -208,11 +332,23 @@ export class Storage {
       CREATE TABLE IF NOT EXISTS contact_profiles (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         chat_id TEXT NOT NULL DEFAULT '',
+        open_id TEXT NOT NULL DEFAULT '',
         contact_name TEXT NOT NULL,
         chat_type TEXT NOT NULL DEFAULT 'p2p',
         relationship TEXT NOT NULL DEFAULT '',
         tone_preference TEXT NOT NULL DEFAULT '',
         notes TEXT NOT NULL DEFAULT '',
+        auto_relationship TEXT NOT NULL DEFAULT '',
+        auto_tone_preference TEXT NOT NULL DEFAULT '',
+        auto_summary TEXT NOT NULL DEFAULT '',
+        profile_meta TEXT NOT NULL DEFAULT '{}',
+        auto_distill_enabled INTEGER NOT NULL DEFAULT 1,
+        pinned_for_distill INTEGER NOT NULL DEFAULT 0,
+        last_distilled_at TEXT NOT NULL DEFAULT '',
+        last_distilled_msg_ts INTEGER NOT NULL DEFAULT 0,
+        distill_version INTEGER NOT NULL DEFAULT 0,
+        distill_message_count INTEGER NOT NULL DEFAULT 0,
+        distill_error TEXT NOT NULL DEFAULT '',
         sample_count INTEGER NOT NULL DEFAULT 0,
         last_interaction_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
@@ -265,6 +401,7 @@ export class Storage {
         linked_sender_name TEXT NOT NULL DEFAULT '',
         raw_text TEXT NOT NULL,
         instruction TEXT NOT NULL,
+        task_mode TEXT NOT NULL DEFAULT 'code',
         engine TEXT NOT NULL DEFAULT 'codex_cli',
         commit_mode TEXT NOT NULL DEFAULT 'confirm_before_commit',
         direct_commit_requested INTEGER NOT NULL DEFAULT 0,
@@ -281,6 +418,13 @@ export class Storage {
         suggested_chat_reply TEXT NOT NULL DEFAULT '',
         changed_files TEXT NOT NULL DEFAULT '[]',
         diff_preview TEXT NOT NULL DEFAULT '',
+        action_plan TEXT NOT NULL DEFAULT '',
+        action_executed INTEGER NOT NULL DEFAULT 0,
+        action_user_note TEXT NOT NULL DEFAULT '',
+        action_execution_result TEXT NOT NULL DEFAULT '',
+        agent_session_id TEXT NOT NULL DEFAULT '',
+        turn_count INTEGER NOT NULL DEFAULT 1,
+        progress_log TEXT NOT NULL DEFAULT '',
         commit_hash TEXT NOT NULL DEFAULT '',
         pushed INTEGER NOT NULL DEFAULT 0,
         reply_sent INTEGER NOT NULL DEFAULT 0,
@@ -293,6 +437,45 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_ai_commands_status ON ai_commands(status, id DESC);
       CREATE INDEX IF NOT EXISTS idx_ai_commands_card_msg ON ai_commands(card_message_id);
       CREATE INDEX IF NOT EXISTS idx_ai_commands_created ON ai_commands(id DESC);
+
+      CREATE TABLE IF NOT EXISTS meego_proposals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_key TEXT NOT NULL,
+        project_name TEXT NOT NULL DEFAULT '',
+        project_simple_name TEXT NOT NULL DEFAULT '',
+        work_item_id TEXT NOT NULL,
+        work_item_type TEXT NOT NULL DEFAULT '',
+        work_item_type_name TEXT NOT NULL DEFAULT '',
+        work_item_name TEXT NOT NULL DEFAULT '',
+        work_item_status TEXT NOT NULL DEFAULT '',
+        work_item_url TEXT NOT NULL DEFAULT '',
+        relation TEXT NOT NULL DEFAULT 'assigned',
+        node_names TEXT NOT NULL DEFAULT '[]',
+        priority TEXT NOT NULL DEFAULT '',
+        source_fingerprint TEXT NOT NULL DEFAULT '',
+        confidence TEXT NOT NULL DEFAULT 'low',
+        has_clear_conclusion INTEGER NOT NULL DEFAULT 0,
+        risk_flags TEXT NOT NULL DEFAULT '[]',
+        summary TEXT NOT NULL DEFAULT '',
+        analysis TEXT NOT NULL DEFAULT '',
+        evidences TEXT NOT NULL DEFAULT '[]',
+        suggested_comment TEXT NOT NULL DEFAULT '',
+        edited_comment TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending',
+        card_message_id TEXT NOT NULL DEFAULT '',
+        published_comment_id TEXT NOT NULL DEFAULT '',
+        published_at TEXT DEFAULT NULL,
+        notified_at TEXT DEFAULT NULL,
+        engine_used TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        error_message TEXT NOT NULL DEFAULT '',
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_meego_proposals_status ON meego_proposals(status, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_meego_proposals_work_item ON meego_proposals(project_key, work_item_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_meego_proposals_card_msg ON meego_proposals(card_message_id);
+      CREATE INDEX IF NOT EXISTS idx_meego_proposals_notify ON meego_proposals(status, notified_at, id ASC);
     `);
 
     // Idempotent schema migrations for existing DBs
@@ -316,6 +499,77 @@ export class Storage {
     }
     this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_copilot_drafts_digest ON copilot_drafts(status, digest_state, id ASC);",
+    );
+
+    const aiCmdCols = this.db.prepare("PRAGMA table_info(ai_commands)").all() as Array<{
+      name?: string;
+    }>;
+    if (!aiCmdCols.some((c) => c.name === "task_mode")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN task_mode TEXT NOT NULL DEFAULT 'code';");
+    }
+    if (!aiCmdCols.some((c) => c.name === "action_plan")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN action_plan TEXT NOT NULL DEFAULT '';");
+    }
+    if (!aiCmdCols.some((c) => c.name === "action_executed")) {
+      this.db.exec(
+        "ALTER TABLE ai_commands ADD COLUMN action_executed INTEGER NOT NULL DEFAULT 0;",
+      );
+    }
+    if (!aiCmdCols.some((c) => c.name === "action_user_note")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN action_user_note TEXT NOT NULL DEFAULT '';");
+    }
+    if (!aiCmdCols.some((c) => c.name === "action_execution_result")) {
+      this.db.exec(
+        "ALTER TABLE ai_commands ADD COLUMN action_execution_result TEXT NOT NULL DEFAULT '';",
+      );
+    }
+    if (!aiCmdCols.some((c) => c.name === "agent_session_id")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN agent_session_id TEXT NOT NULL DEFAULT '';");
+    }
+    if (!aiCmdCols.some((c) => c.name === "turn_count")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN turn_count INTEGER NOT NULL DEFAULT 1;");
+    }
+    if (!aiCmdCols.some((c) => c.name === "progress_log")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN progress_log TEXT NOT NULL DEFAULT '';");
+    }
+
+    const replySampleCols = this.db.prepare("PRAGMA table_info(reply_samples)").all() as Array<{
+      name?: string;
+    }>;
+    if (!replySampleCols.some((c) => c.name === "source_message_id")) {
+      this.db.exec(
+        "ALTER TABLE reply_samples ADD COLUMN source_message_id TEXT NOT NULL DEFAULT '';",
+      );
+    }
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_reply_samples_source_msg ON reply_samples(source_message_id);",
+    );
+
+    const profileCols = this.db.prepare("PRAGMA table_info(contact_profiles)").all() as Array<{
+      name?: string;
+    }>;
+    const ensureProfileCol = (name: string, ddl: string) => {
+      if (!profileCols.some((c) => c.name === name)) {
+        this.db.exec(`ALTER TABLE contact_profiles ADD COLUMN ${name} ${ddl};`);
+      }
+    };
+    ensureProfileCol("open_id", "TEXT NOT NULL DEFAULT ''");
+    ensureProfileCol("auto_relationship", "TEXT NOT NULL DEFAULT ''");
+    ensureProfileCol("auto_tone_preference", "TEXT NOT NULL DEFAULT ''");
+    ensureProfileCol("auto_summary", "TEXT NOT NULL DEFAULT ''");
+    ensureProfileCol("profile_meta", "TEXT NOT NULL DEFAULT '{}'");
+    ensureProfileCol("auto_distill_enabled", "INTEGER NOT NULL DEFAULT 1");
+    ensureProfileCol("pinned_for_distill", "INTEGER NOT NULL DEFAULT 0");
+    ensureProfileCol("last_distilled_at", "TEXT NOT NULL DEFAULT ''");
+    ensureProfileCol("last_distilled_msg_ts", "INTEGER NOT NULL DEFAULT 0");
+    ensureProfileCol("distill_version", "INTEGER NOT NULL DEFAULT 0");
+    ensureProfileCol("distill_message_count", "INTEGER NOT NULL DEFAULT 0");
+    ensureProfileCol("distill_error", "TEXT NOT NULL DEFAULT ''");
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_contact_profiles_open_id ON contact_profiles(open_id);",
+    );
+    this.db.exec(
+      "CREATE INDEX IF NOT EXISTS idx_contact_profiles_pinned ON contact_profiles(pinned_for_distill DESC, last_distilled_at ASC);",
     );
 
     this.ensureMemorySearchIndexBackfilled();
@@ -701,6 +955,7 @@ export class Storage {
     patch: Partial<
       Pick<
         CopilotDraftRecord,
+        | "originalText"
         | "urgency"
         | "aiSummary"
         | "aiReason"
@@ -730,6 +985,7 @@ export class Storage {
       .prepare(
         `
         UPDATE copilot_drafts SET
+          original_text = ?,
           urgency = ?,
           ai_summary = ?,
           ai_reason = ?,
@@ -747,6 +1003,7 @@ export class Storage {
         `,
       )
       .run(
+        next.originalText,
         next.urgency,
         next.aiSummary,
         next.aiReason,
@@ -891,6 +1148,194 @@ export class Storage {
         deletedDrafts: Number(delRes.changes ?? 0),
         prunedSeen: Number(seenRes.changes ?? 0),
       };
+    });
+  }
+
+  // ---- Feishu chat image recognition cache ----
+
+  getCachedImageDescription(imageKey: string): string | null {
+    const key = imageKey.trim();
+    if (!key) return null;
+    const row = this.db
+      .prepare("SELECT description FROM feishu_image_cache WHERE image_key = ? LIMIT 1")
+      .get(key) as { description?: string } | undefined;
+    const desc = String(row?.description ?? "").trim();
+    return desc || null;
+  }
+
+  setCachedImageDescription(
+    imageKey: string,
+    description: string,
+    meta: { mimeType?: string; sizeBytes?: number } = {},
+  ): void {
+    const key = imageKey.trim();
+    const desc = description.trim();
+    if (!key || !desc) return;
+    const now = new Date().toISOString();
+    this.db
+      .prepare(
+        `
+        INSERT INTO feishu_image_cache (image_key, description, mime_type, size_bytes, created_at)
+        VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(image_key) DO UPDATE SET
+          description = excluded.description,
+          mime_type = excluded.mime_type,
+          size_bytes = excluded.size_bytes,
+          created_at = excluded.created_at
+        `,
+      )
+      .run(key, desc, meta.mimeType ?? "", meta.sizeBytes ?? 0, now);
+  }
+
+  pruneOldImageCache(retentionHours = 168, maxRows = 1000): number {
+    const safeHours = Math.max(1, Math.floor(retentionHours));
+    const safeMax = Math.max(50, Math.floor(maxRows));
+    const cutoffIso = new Date(Date.now() - safeHours * 3600_000).toISOString();
+
+    return this.transaction(() => {
+      let deleted = 0;
+      const ageRes = this.db
+        .prepare("DELETE FROM feishu_image_cache WHERE created_at < ?")
+        .run(cutoffIso);
+      deleted += Number(ageRes.changes ?? 0);
+
+      const threshold = this.db
+        .prepare(
+          "SELECT created_at FROM feishu_image_cache ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+        )
+        .get(safeMax - 1) as { created_at?: string } | undefined;
+      if (threshold?.created_at) {
+        const capRes = this.db
+          .prepare("DELETE FROM feishu_image_cache WHERE created_at < ?")
+          .run(threshold.created_at);
+        deleted += Number(capRes.changes ?? 0);
+      }
+      return deleted;
+    });
+  }
+
+  // ---- Feishu link resolution cache ----
+
+  getCachedLinkSummary(
+    normalizedUrl: string,
+    maxAgeMinutes = 90,
+  ): ResolvedLinkSummary | null {
+    const key = normalizedUrl.trim();
+    if (!key) return null;
+    const row = this.db
+      .prepare(
+        `
+        SELECT normalized_url, url, title, source_type, summary, key_points, action_items, tool_used, created_at
+        FROM feishu_link_cache
+        WHERE normalized_url = ?
+        LIMIT 1
+        `,
+      )
+      .get(key) as Record<string, unknown> | undefined;
+    if (!row) return null;
+
+    const createdAt = String(row.created_at ?? "");
+    const createdMs = Date.parse(createdAt);
+    if (
+      maxAgeMinutes > 0 &&
+      Number.isFinite(createdMs) &&
+      Date.now() - createdMs > maxAgeMinutes * 60_000
+    ) {
+      return null;
+    }
+
+    const parseJsonList = (raw: unknown): string[] => {
+      try {
+        const arr = JSON.parse(String(raw ?? "[]"));
+        return Array.isArray(arr)
+          ? arr.map((x) => String(x ?? "").trim()).filter(Boolean)
+          : [];
+      } catch {
+        return [];
+      }
+    };
+
+    const summary = String(row.summary ?? "").trim();
+    const title = String(row.title ?? "").trim();
+    if (!summary && !title) return null;
+
+    return {
+      url: String(row.url ?? key),
+      normalizedUrl: String(row.normalized_url ?? key),
+      title,
+      sourceType: String(row.source_type ?? ""),
+      summary,
+      keyPoints: parseJsonList(row.key_points),
+      actionItems: parseJsonList(row.action_items),
+      toolUsed: String(row.tool_used ?? ""),
+      engine: "cache",
+      cached: true,
+      ok: true,
+      resolvedAt: createdAt || new Date().toISOString(),
+    };
+  }
+
+  setCachedLinkSummary(entry: ResolvedLinkSummary): void {
+    const key = entry.normalizedUrl.trim();
+    const url = entry.url.trim();
+    if (!key || !url || !entry.ok) return;
+    if (!entry.summary.trim() && !entry.title.trim()) return;
+    const now = entry.resolvedAt || new Date().toISOString();
+    this.db
+      .prepare(
+        `
+        INSERT INTO feishu_link_cache (
+          normalized_url, url, title, source_type, summary, key_points, action_items, tool_used, created_at
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(normalized_url) DO UPDATE SET
+          url = excluded.url,
+          title = excluded.title,
+          source_type = excluded.source_type,
+          summary = excluded.summary,
+          key_points = excluded.key_points,
+          action_items = excluded.action_items,
+          tool_used = excluded.tool_used,
+          created_at = excluded.created_at
+        `,
+      )
+      .run(
+        key,
+        url,
+        entry.title.trim(),
+        entry.sourceType.trim(),
+        entry.summary.trim(),
+        JSON.stringify(entry.keyPoints ?? []),
+        JSON.stringify(entry.actionItems ?? []),
+        entry.toolUsed.trim(),
+        now,
+      );
+  }
+
+  pruneOldLinkCache(retentionDays = 7, maxRows = 500): number {
+    const safeDays = Math.max(1, Math.floor(retentionDays));
+    const safeMax = Math.max(50, Math.floor(maxRows));
+    const cutoffIso = new Date(Date.now() - safeDays * 86_400_000).toISOString();
+
+    return this.transaction(() => {
+      let deleted = 0;
+      const ageRes = this.db
+        .prepare("DELETE FROM feishu_link_cache WHERE created_at < ?")
+        .run(cutoffIso);
+      deleted += Number(ageRes.changes ?? 0);
+
+      const threshold = this.db
+        .prepare(
+          "SELECT created_at FROM feishu_link_cache ORDER BY created_at DESC LIMIT 1 OFFSET ?",
+        )
+        .get(safeMax - 1) as { created_at?: string } | undefined;
+      if (threshold?.created_at) {
+        const capRes = this.db
+          .prepare("DELETE FROM feishu_link_cache WHERE created_at < ?")
+          .run(threshold.created_at);
+        deleted += Number(capRes.changes ?? 0);
+      }
+      return deleted;
     });
   }
 
@@ -1437,6 +1882,7 @@ export class Storage {
   // ---- Reply Style Samples ----
 
   private mapReplySampleRow(r: Record<string, unknown>): ReplySampleRecord {
+    const sourceMessageId = String(r.source_message_id ?? "");
     return {
       id: Number(r.id),
       chatId: String(r.chat_id ?? ""),
@@ -1448,6 +1894,7 @@ export class Storage {
       finalReply: String(r.final_reply ?? ""),
       wasEdited: Number(r.was_edited ?? 0) === 1,
       draftId: Number(r.draft_id ?? 0),
+      ...(sourceMessageId ? { sourceMessageId } : {}),
       createdAt: String(r.created_at ?? ""),
     };
   }
@@ -1460,17 +1907,27 @@ export class Storage {
     return Boolean(row);
   }
 
+  hasReplySampleBySourceMessageId(sourceMessageId: string): boolean {
+    const clean = sourceMessageId.trim();
+    if (!clean) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS hit FROM reply_samples WHERE source_message_id = ? LIMIT 1")
+      .get(clean);
+    return Boolean(row);
+  }
+
   insertReplySample(
     sample: Omit<ReplySampleRecord, "id" | "createdAt"> & { createdAt?: string },
   ): ReplySampleRecord {
     const createdAt = sample.createdAt || new Date().toISOString();
+    const sourceMessageId = (sample.sourceMessageId ?? "").trim();
     const res = this.db
       .prepare(
         `
         INSERT INTO reply_samples (
           chat_id, chat_name, chat_type, contact_name,
-          incoming_text, ai_draft, final_reply, was_edited, draft_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          incoming_text, ai_draft, final_reply, was_edited, draft_id, source_message_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
@@ -1483,13 +1940,42 @@ export class Storage {
         sample.finalReply.trim(),
         sample.wasEdited ? 1 : 0,
         sample.draftId || 0,
+        sourceMessageId,
         createdAt,
       );
     return {
       ...sample,
+      ...(sourceMessageId ? { sourceMessageId } : {}),
       createdAt,
       id: Number(res.lastInsertRowid ?? 0),
     };
+  }
+
+  listReplySamplesForChat(opts: {
+    chatId?: string;
+    contactName?: string;
+    limit?: number;
+  }): ReplySampleRecord[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 12, 50));
+    const chatId = (opts.chatId ?? "").trim();
+    const contactName = (opts.contactName ?? "").trim();
+    if (chatId) {
+      const rows = this.db
+        .prepare(
+          "SELECT * FROM reply_samples WHERE chat_id = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
+        )
+        .all(chatId, limit) as Array<Record<string, unknown>>;
+      if (rows.length > 0) return rows.map((r) => this.mapReplySampleRow(r));
+    }
+    if (contactName) {
+      const rows = this.db
+        .prepare(
+          "SELECT * FROM reply_samples WHERE contact_name = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
+        )
+        .all(contactName, limit) as Array<Record<string, unknown>>;
+      return rows.map((r) => this.mapReplySampleRow(r));
+    }
+    return [];
   }
 
   listReplySamples(opts: { limit?: number; contactName?: string } = {}): ReplySampleRecord[] {
@@ -1525,18 +2011,34 @@ export class Storage {
     contactName?: string;
     chatType?: CopilotChatType;
     limit?: number;
+    commandPrefix?: string;
   }): ReplySampleRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 4, 10));
+    const cmdPrefix = (opts.commandPrefix ?? "/ai").trim().toLowerCase();
     const picked: ReplySampleRecord[] = [];
     const seen = new Set<number>();
+    const seenReplyText = new Set<string>();
 
-    const pushRows = (rows: Array<Record<string, unknown>>) => {
+    const isCommandNoise = (reply: string): boolean => {
+      const clean = reply.trim().toLowerCase();
+      if (!clean) return true;
+      if (cmdPrefix && (clean === cmdPrefix || clean.startsWith(`${cmdPrefix} `) || clean.startsWith(`${cmdPrefix}\n`))) {
+        return true;
+      }
+      return false;
+    };
+
+    const pushRows = (rows: Array<Record<string, unknown>>, cap = limit) => {
       for (const r of rows) {
         const mapped = this.mapReplySampleRow(r);
         if (seen.has(mapped.id)) continue;
+        if (isCommandNoise(mapped.finalReply)) continue;
+        const replyNorm = mapped.finalReply.replace(/\s+/g, " ").trim().toLowerCase();
+        if (seenReplyText.has(replyNorm)) continue;
         seen.add(mapped.id);
+        seenReplyText.add(replyNorm);
         picked.push(mapped);
-        if (picked.length >= limit) break;
+        if (picked.length >= cap) break;
       }
     };
 
@@ -1546,7 +2048,7 @@ export class Storage {
           .prepare(
             "SELECT * FROM reply_samples WHERE chat_id = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
           )
-          .all(opts.chatId.trim(), limit) as Array<Record<string, unknown>>,
+          .all(opts.chatId.trim(), limit * 2) as Array<Record<string, unknown>>,
       );
     }
     if (picked.length < limit && opts.contactName?.trim()) {
@@ -1555,23 +2057,33 @@ export class Storage {
           .prepare(
             "SELECT * FROM reply_samples WHERE contact_name = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
           )
-          .all(opts.contactName.trim(), limit) as Array<Record<string, unknown>>,
+          .all(opts.contactName.trim(), limit * 2) as Array<Record<string, unknown>>,
       );
     }
-    if (picked.length < limit && opts.chatType) {
+
+    // Once we already have >= 2 direct samples for this exact chat/contact, avoid polluting
+    // with samples from unrelated groups/contacts (prevents cross-chat name/link leakage).
+    if (picked.length >= 2) {
+      return picked.slice(0, limit);
+    }
+
+    const fallbackCap = Math.min(limit, 3);
+    if (picked.length < fallbackCap && opts.chatType) {
       pushRows(
         this.db
           .prepare(
             "SELECT * FROM reply_samples WHERE chat_type = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
           )
-          .all(opts.chatType, limit) as Array<Record<string, unknown>>,
+          .all(opts.chatType, fallbackCap * 3) as Array<Record<string, unknown>>,
+        fallbackCap,
       );
     }
-    if (picked.length < limit) {
+    if (picked.length < fallbackCap) {
       pushRows(
         this.db
           .prepare("SELECT * FROM reply_samples ORDER BY was_edited DESC, id DESC LIMIT ?")
-          .all(limit) as Array<Record<string, unknown>>,
+          .all(fallbackCap * 3) as Array<Record<string, unknown>>,
+        fallbackCap,
       );
     }
     return picked;
@@ -1588,73 +2100,122 @@ export class Storage {
     return {
       id: Number(r.id),
       chatId: String(r.chat_id ?? ""),
+      openId: String(r.open_id ?? ""),
       contactName: String(r.contact_name ?? ""),
       chatType: (String(r.chat_type ?? "p2p") === "group" ? "group" : "p2p") as CopilotChatType,
       relationship: String(r.relationship ?? ""),
       tonePreference: String(r.tone_preference ?? ""),
       notes: String(r.notes ?? ""),
+      autoRelationship: String(r.auto_relationship ?? ""),
+      autoTonePreference: String(r.auto_tone_preference ?? ""),
+      autoSummary: String(r.auto_summary ?? ""),
+      profileMeta: normalizeContactProfileMeta(r.profile_meta),
+      autoDistillEnabled: Number(r.auto_distill_enabled ?? 1) !== 0,
+      pinnedForDistill: Number(r.pinned_for_distill ?? 0) === 1,
+      lastDistilledAt: String(r.last_distilled_at ?? ""),
+      lastDistilledMsgTs: Number(r.last_distilled_msg_ts ?? 0),
+      distillVersion: Number(r.distill_version ?? 0),
+      distillMessageCount: Number(r.distill_message_count ?? 0),
+      distillError: String(r.distill_error ?? ""),
       sampleCount: Number(r.sample_count ?? 0),
       lastInteractionAt: String(r.last_interaction_at ?? ""),
       updatedAt: String(r.updated_at ?? ""),
     };
   }
 
+  private findExistingContactRowForUpsert(
+    chatId: string,
+    contactName: string,
+    openId = "",
+  ): { row: Record<string, unknown>; adoptedChatId: string } | null {
+    const exact = this.db
+      .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? AND contact_name = ? LIMIT 1")
+      .get(chatId, contactName) as Record<string, unknown> | undefined;
+    if (exact) return { row: exact, adoptedChatId: chatId };
+
+    // If a Feishu group/contact was renamed while retaining the same chat_id, reuse that row
+    if (chatId) {
+      const byChat = this.db
+        .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? ORDER BY updated_at DESC LIMIT 1")
+        .get(chatId) as Record<string, unknown> | undefined;
+      if (byChat) return { row: byChat, adoptedChatId: chatId };
+
+      // Adopt manually-created profile (`chat_id = ''`) when a real chatId arrives
+      const blankChat = this.db
+        .prepare("SELECT * FROM contact_profiles WHERE chat_id = '' AND contact_name = ? LIMIT 1")
+        .get(contactName) as Record<string, unknown> | undefined;
+      if (blankChat) return { row: blankChat, adoptedChatId: chatId };
+
+      if (openId) {
+        const byOpen = this.db
+          .prepare("SELECT * FROM contact_profiles WHERE open_id = ? ORDER BY updated_at DESC LIMIT 1")
+          .get(openId) as Record<string, unknown> | undefined;
+        if (byOpen) return { row: byOpen, adoptedChatId: chatId };
+      }
+      return null;
+    }
+
+    // If user edits/creates a profile by name in UI and a chat-bound row already exists, enrich it directly
+    const byName = this.db
+      .prepare("SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1")
+      .get(contactName) as Record<string, unknown> | undefined;
+    if (byName) {
+      return { row: byName, adoptedChatId: String(byName.chat_id ?? "") };
+    }
+    return null;
+  }
+
   upsertContactProfile(input: {
     chatId?: string;
+    openId?: string;
     contactName: string;
     chatType?: CopilotChatType;
     relationship?: string;
     tonePreference?: string;
     notes?: string;
+    autoDistillEnabled?: boolean;
+    pinnedForDistill?: boolean;
     incrementSamples?: number;
     lastInteractionAt?: string;
   }): ContactProfileRecord {
     const chatId = (input.chatId ?? "").trim();
+    const openId = (input.openId ?? "").trim();
     const contactName = input.contactName.trim();
     const chatType: CopilotChatType = input.chatType === "group" ? "group" : "p2p";
     const now = new Date().toISOString();
     const lastInteractionAt = input.lastInteractionAt || now;
     const inc = input.incrementSamples ?? 0;
 
-    let existing = this.db
-      .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? AND contact_name = ? LIMIT 1")
-      .get(chatId, contactName) as Record<string, unknown> | undefined;
+    const matched = this.findExistingContactRowForUpsert(chatId, contactName, openId);
 
-    // Adopt manually-created profile (`chat_id = ''`) when a real reply arrives with a concrete `chatId`,
-    // so auto-created blank rows NEVER shadow user-configured persona preferences!
-    let adoptedChatId = chatId;
-    if (!existing && chatId) {
-      existing = this.db
-        .prepare("SELECT * FROM contact_profiles WHERE chat_id = '' AND contact_name = ? LIMIT 1")
-        .get(contactName) as Record<string, unknown> | undefined;
-    } else if (!existing && !chatId) {
-      // If user edits/creates a profile by name in UI and a chat-bound row already exists, enrich it directly
-      const byName = this.db
-        .prepare("SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1")
-        .get(contactName) as Record<string, unknown> | undefined;
-      if (byName) {
-        existing = byName;
-        adoptedChatId = String(byName.chat_id ?? "");
-      }
-    }
-
-    if (existing) {
-      const cur = this.mapContactProfileRow(existing);
-      const nextChatId = adoptedChatId || cur.chatId;
+    if (matched) {
+      const cur = this.mapContactProfileRow(matched.row);
+      const nextChatId = matched.adoptedChatId || cur.chatId;
+      const nextOpenId = openId || cur.openId;
+      const isGenericName = contactName === "单聊" || contactName === "(未命名群聊)";
+      const nextContactName = !isGenericName && contactName ? contactName : cur.contactName;
       const nextRel = input.relationship !== undefined ? input.relationship.trim() : cur.relationship;
       const nextTone =
         input.tonePreference !== undefined ? input.tonePreference.trim() : cur.tonePreference;
       const nextNotes = input.notes !== undefined ? input.notes.trim() : cur.notes;
+      const nextAutoDistill =
+        input.autoDistillEnabled !== undefined ? input.autoDistillEnabled : cur.autoDistillEnabled;
+      const nextPinned =
+        input.pinnedForDistill !== undefined ? input.pinnedForDistill : cur.pinnedForDistill;
       const nextSamples = Math.max(0, cur.sampleCount + inc);
       this.db
         .prepare(
           `
           UPDATE contact_profiles SET
             chat_id = ?,
+            open_id = ?,
+            contact_name = ?,
             chat_type = ?,
             relationship = ?,
             tone_preference = ?,
             notes = ?,
+            auto_distill_enabled = ?,
+            pinned_for_distill = ?,
             sample_count = ?,
             last_interaction_at = ?,
             updated_at = ?
@@ -1663,10 +2224,14 @@ export class Storage {
         )
         .run(
           nextChatId,
+          nextOpenId,
+          nextContactName,
           chatType,
           nextRel,
           nextTone,
           nextNotes,
+          nextAutoDistill ? 1 : 0,
+          nextPinned ? 1 : 0,
           nextSamples,
           lastInteractionAt,
           now,
@@ -1675,32 +2240,41 @@ export class Storage {
       return {
         ...cur,
         chatId: nextChatId,
+        openId: nextOpenId,
+        contactName: nextContactName,
         chatType,
         relationship: nextRel,
         tonePreference: nextTone,
         notes: nextNotes,
+        autoDistillEnabled: nextAutoDistill,
+        pinnedForDistill: nextPinned,
         sampleCount: nextSamples,
         lastInteractionAt,
         updatedAt: now,
       };
     }
 
+    const autoDistillEnabled = input.autoDistillEnabled !== false;
+    const pinnedForDistill = Boolean(input.pinnedForDistill);
     const res = this.db
       .prepare(
         `
         INSERT INTO contact_profiles (
-          chat_id, contact_name, chat_type, relationship, tone_preference,
-          notes, sample_count, last_interaction_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+          chat_id, open_id, contact_name, chat_type, relationship, tone_preference,
+          notes, auto_distill_enabled, pinned_for_distill, sample_count, last_interaction_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
         chatId,
+        openId,
         contactName,
         chatType,
         (input.relationship ?? "").trim(),
         (input.tonePreference ?? "").trim(),
         (input.notes ?? "").trim(),
+        autoDistillEnabled ? 1 : 0,
+        pinnedForDistill ? 1 : 0,
         Math.max(0, inc),
         lastInteractionAt,
         now,
@@ -1708,13 +2282,155 @@ export class Storage {
     return {
       id: Number(res.lastInsertRowid ?? 0),
       chatId,
+      openId,
       contactName,
       chatType,
       relationship: (input.relationship ?? "").trim(),
       tonePreference: (input.tonePreference ?? "").trim(),
       notes: (input.notes ?? "").trim(),
+      autoRelationship: "",
+      autoTonePreference: "",
+      autoSummary: "",
+      profileMeta: emptyContactProfileMeta(),
+      autoDistillEnabled,
+      pinnedForDistill,
+      lastDistilledAt: "",
+      lastDistilledMsgTs: 0,
+      distillVersion: 0,
+      distillMessageCount: 0,
+      distillError: "",
       sampleCount: Math.max(0, inc),
       lastInteractionAt,
+      updatedAt: now,
+    };
+  }
+
+  /**
+   * Persist AI-distilled profile fields & incremental cursor WITHOUT overwriting
+   * any user-authored manual fields (`relationship`, `tone_preference`, `notes`).
+   */
+  saveDistilledContactProfile(input: {
+    chatId: string;
+    contactName: string;
+    chatType: CopilotChatType;
+    openId?: string;
+    autoRelationship: string;
+    autoTonePreference: string;
+    autoSummary: string;
+    profileMeta: ContactProfileMeta;
+    updateAutoFields?: boolean;
+    pinForDistill?: boolean;
+    lastDistilledAt?: string;
+    lastDistilledMsgTs: number;
+    analyzedMessageCount: number;
+    incrementSamples?: number;
+    lastInteractionAt?: string;
+  }): ContactProfileRecord {
+    const chatId = input.chatId.trim();
+    const openId = (input.openId ?? "").trim();
+    const contactName = input.contactName.trim() || chatId || "未命名会话";
+    const chatType: CopilotChatType = input.chatType === "group" ? "group" : "p2p";
+    const now = new Date().toISOString();
+    const distilledAt = input.lastDistilledAt || now;
+    const updateAuto = input.updateAutoFields !== false;
+    const normMeta = normalizeContactProfileMeta(input.profileMeta);
+    const incSamples = Math.max(0, Math.floor(input.incrementSamples ?? 0));
+
+    // Ensure a row exists first while preserving manual fields
+    const base = this.upsertContactProfile({
+      chatId,
+      openId,
+      contactName,
+      chatType,
+      incrementSamples: incSamples,
+      lastInteractionAt: input.lastInteractionAt || now,
+      ...(input.pinForDistill === true ? { pinnedForDistill: true } : {}),
+    });
+
+    const nextAutoRel = updateAuto ? input.autoRelationship.trim().slice(0, 60) : base.autoRelationship;
+    const nextAutoTone = updateAuto
+      ? input.autoTonePreference.trim().slice(0, 140)
+      : base.autoTonePreference;
+    const nextAutoSummary = updateAuto ? input.autoSummary.trim().slice(0, 260) : base.autoSummary;
+    const nextMeta = updateAuto ? normMeta : base.profileMeta;
+    const nextMsgTs = Math.max(base.lastDistilledMsgTs, Math.max(0, Math.floor(input.lastDistilledMsgTs)));
+    const nextVersion = updateAuto ? base.distillVersion + 1 : base.distillVersion;
+    const nextMsgCount = Math.max(0, Math.floor(input.analyzedMessageCount));
+    const nextPinned = input.pinForDistill === true ? true : base.pinnedForDistill;
+    const nextOpenId = openId || base.openId;
+
+    this.db
+      .prepare(
+        `
+        UPDATE contact_profiles SET
+          open_id = ?,
+          auto_relationship = ?,
+          auto_tone_preference = ?,
+          auto_summary = ?,
+          profile_meta = ?,
+          pinned_for_distill = ?,
+          last_distilled_at = ?,
+          last_distilled_msg_ts = ?,
+          distill_version = ?,
+          distill_message_count = ?,
+          distill_error = '',
+          updated_at = ?
+        WHERE id = ?
+        `,
+      )
+      .run(
+        nextOpenId,
+        nextAutoRel,
+        nextAutoTone,
+        nextAutoSummary,
+        JSON.stringify(nextMeta),
+        nextPinned ? 1 : 0,
+        distilledAt,
+        nextMsgTs,
+        nextVersion,
+        nextMsgCount,
+        now,
+        base.id,
+      );
+
+    return {
+      ...base,
+      openId: nextOpenId,
+      autoRelationship: nextAutoRel,
+      autoTonePreference: nextAutoTone,
+      autoSummary: nextAutoSummary,
+      profileMeta: nextMeta,
+      pinnedForDistill: nextPinned,
+      lastDistilledAt: distilledAt,
+      lastDistilledMsgTs: nextMsgTs,
+      distillVersion: nextVersion,
+      distillMessageCount: nextMsgCount,
+      distillError: "",
+      updatedAt: now,
+    };
+  }
+
+  recordContactProfileDistillError(input: {
+    chatId: string;
+    contactName: string;
+    chatType: CopilotChatType;
+    openId?: string;
+    errorMessage: string;
+  }): ContactProfileRecord {
+    const base = this.upsertContactProfile({
+      chatId: input.chatId,
+      openId: input.openId,
+      contactName: input.contactName || input.chatId || "未命名会话",
+      chatType: input.chatType,
+    });
+    const now = new Date().toISOString();
+    const errText = input.errorMessage.trim().slice(0, 220);
+    this.db
+      .prepare("UPDATE contact_profiles SET distill_error = ?, updated_at = ? WHERE id = ?")
+      .run(errText, now, base.id);
+    return {
+      ...base,
+      distillError: errText,
       updatedAt: now,
     };
   }
@@ -1726,72 +2442,192 @@ export class Storage {
     return row ? this.mapContactProfileRow(row) : null;
   }
 
-  findContactProfile(opts: { chatId?: string; contactName?: string }): ContactProfileRecord | null {
-    const byChatRow = opts.chatId?.trim()
+  findContactProfile(opts: {
+    chatId?: string;
+    contactName?: string;
+    openId?: string;
+    chatType?: CopilotChatType;
+  }): ContactProfileRecord | null {
+    const chatId = opts.chatId?.trim() ?? "";
+    const contactName = opts.contactName?.trim() ?? "";
+    const openId = opts.openId?.trim() ?? "";
+    const typeFilter = opts.chatType ? " AND chat_type = ?" : "";
+
+    const byChatRow = chatId
       ? (this.db
           .prepare("SELECT * FROM contact_profiles WHERE chat_id = ? ORDER BY updated_at DESC LIMIT 1")
-          .get(opts.chatId.trim()) as Record<string, unknown> | undefined)
+          .get(chatId) as Record<string, unknown> | undefined)
       : undefined;
-    const byNameRow = opts.contactName?.trim()
+    const byOpenRow =
+      !byChatRow && openId
+        ? (this.db
+            .prepare(
+              `SELECT * FROM contact_profiles WHERE open_id = ?${typeFilter} ORDER BY updated_at DESC LIMIT 1`,
+            )
+            .get(...(opts.chatType ? [openId, opts.chatType] : [openId])) as
+            | Record<string, unknown>
+            | undefined)
+        : undefined;
+    const byNameRow = contactName
       ? (this.db
           .prepare(
-            "SELECT * FROM contact_profiles WHERE contact_name = ? ORDER BY updated_at DESC LIMIT 1",
+            `SELECT * FROM contact_profiles WHERE contact_name = ?${typeFilter} ORDER BY updated_at DESC LIMIT 1`,
           )
-          .get(opts.contactName.trim()) as Record<string, unknown> | undefined)
+          .get(...(opts.chatType ? [contactName, opts.chatType] : [contactName])) as
+          | Record<string, unknown>
+          | undefined)
       : undefined;
 
-    const byChat = byChatRow ? this.mapContactProfileRow(byChatRow) : null;
+    const primary = byChatRow
+      ? this.mapContactProfileRow(byChatRow)
+      : byOpenRow
+        ? this.mapContactProfileRow(byOpenRow)
+        : null;
     const byName = byNameRow ? this.mapContactProfileRow(byNameRow) : null;
 
-    if (byChat && byName && byChat.id !== byName.id) {
+    if (primary && byName && primary.id !== byName.id) {
       return {
-        ...byChat,
-        relationship: byChat.relationship || byName.relationship,
-        tonePreference: byChat.tonePreference || byName.tonePreference,
-        notes: byChat.notes || byName.notes,
+        ...primary,
+        openId: primary.openId || byName.openId,
+        relationship: primary.relationship || byName.relationship,
+        tonePreference: primary.tonePreference || byName.tonePreference,
+        notes: primary.notes || byName.notes,
+        autoRelationship: primary.autoRelationship || byName.autoRelationship,
+        autoTonePreference: primary.autoTonePreference || byName.autoTonePreference,
+        autoSummary: primary.autoSummary || byName.autoSummary,
+        profileMeta:
+          primary.autoSummary || primary.autoRelationship || primary.profileMeta.topics.length > 0
+            ? primary.profileMeta
+            : byName.profileMeta,
       };
     }
-    return byChat ?? byName;
+    return primary ?? byName;
   }
 
-  listContactProfiles(opts: { limit?: number; search?: string } = {}): ContactProfileRecord[] {
+  /**
+   * Look up a personal (P2P) contact profile for a group-chat speaker using `open_id` first,
+   * then falling back to exact `contact_name` match on `chat_type = 'p2p'`.
+   */
+  findSpeakerProfile(opts: { senderId?: string; senderName?: string }): ContactProfileRecord | null {
+    const senderId = (opts.senderId ?? "").trim();
+    const senderName = (opts.senderName ?? "").trim();
+    if (!senderId && !senderName) return null;
+
+    if (senderId) {
+      const byOpen = this.db
+        .prepare(
+          "SELECT * FROM contact_profiles WHERE chat_type = 'p2p' AND open_id = ? ORDER BY updated_at DESC LIMIT 1",
+        )
+        .get(senderId) as Record<string, unknown> | undefined;
+      if (byOpen) return this.mapContactProfileRow(byOpen);
+    }
+
+    if (senderName) {
+      const byName = this.db
+        .prepare(
+          "SELECT * FROM contact_profiles WHERE chat_type = 'p2p' AND contact_name = ? ORDER BY updated_at DESC LIMIT 1",
+        )
+        .get(senderName) as Record<string, unknown> | undefined;
+      if (byName) return this.mapContactProfileRow(byName);
+    }
+    return null;
+  }
+
+  listContactProfiles(opts: {
+    limit?: number;
+    search?: string;
+    chatType?: CopilotChatType | "all";
+    pinnedOnly?: boolean;
+    distilledOnly?: boolean;
+  } = {}): ContactProfileRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 100, 300));
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+
+    if (opts.chatType && opts.chatType !== "all") {
+      clauses.push("chat_type = ?");
+      params.push(opts.chatType);
+    }
+    if (opts.pinnedOnly) {
+      clauses.push("pinned_for_distill = 1");
+    }
+    if (opts.distilledOnly) {
+      clauses.push("(auto_relationship != '' OR auto_tone_preference != '' OR auto_summary != '')");
+    }
     if (opts.search?.trim()) {
       const like = `%${escapeSqlLike(opts.search.trim())}%`;
-      const rows = this.db
-        .prepare(
-          `
-          SELECT * FROM contact_profiles
-          WHERE contact_name LIKE ? ESCAPE '\\' OR relationship LIKE ? ESCAPE '\\' OR tone_preference LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\'
-          ORDER BY sample_count DESC, last_interaction_at DESC
-          LIMIT ?
-          `,
-        )
-        .all(like, like, like, like, limit) as Array<Record<string, unknown>>;
-      return rows.map((r) => this.mapContactProfileRow(r));
+      clauses.push(
+        "(contact_name LIKE ? ESCAPE '\\' OR relationship LIKE ? ESCAPE '\\' OR tone_preference LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\' OR auto_relationship LIKE ? ESCAPE '\\' OR auto_tone_preference LIKE ? ESCAPE '\\' OR auto_summary LIKE ? ESCAPE '\\' OR profile_meta LIKE ? ESCAPE '\\')",
+      );
+      params.push(like, like, like, like, like, like, like, like);
     }
+
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    params.push(limit);
+
     const rows = this.db
       .prepare(
-        "SELECT * FROM contact_profiles ORDER BY sample_count DESC, last_interaction_at DESC LIMIT ?",
+        `
+        SELECT * FROM contact_profiles
+        ${where}
+        ORDER BY pinned_for_distill DESC,
+                 CASE WHEN auto_summary != '' OR auto_relationship != '' OR auto_tone_preference != '' THEN 1 ELSE 0 END DESC,
+                 sample_count DESC,
+                 last_interaction_at DESC
+        LIMIT ?
+        `,
       )
-      .all(limit) as Array<Record<string, unknown>>;
+      .all(...params) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapContactProfileRow(r));
   }
 
   updateContactProfile(
     id: number,
-    patch: Partial<Pick<ContactProfileRecord, "contactName" | "chatType" | "relationship" | "tonePreference" | "notes">>,
+    patch: Partial<
+      Pick<
+        ContactProfileRecord,
+        | "contactName"
+        | "chatType"
+        | "openId"
+        | "relationship"
+        | "tonePreference"
+        | "notes"
+        | "autoDistillEnabled"
+        | "pinnedForDistill"
+      >
+    > & { clearAutoProfile?: boolean },
   ): ContactProfileRecord | null {
     const cur = this.getContactProfile(id);
     if (!cur) return null;
     const now = new Date().toISOString();
+    const clearAuto = Boolean(patch.clearAutoProfile);
     const next: ContactProfileRecord = {
       ...cur,
       ...(patch.contactName !== undefined ? { contactName: patch.contactName.trim() } : {}),
       ...(patch.chatType !== undefined ? { chatType: patch.chatType } : {}),
+      ...(patch.openId !== undefined ? { openId: patch.openId.trim() } : {}),
       ...(patch.relationship !== undefined ? { relationship: patch.relationship.trim() } : {}),
       ...(patch.tonePreference !== undefined ? { tonePreference: patch.tonePreference.trim() } : {}),
       ...(patch.notes !== undefined ? { notes: patch.notes.trim() } : {}),
+      ...(patch.autoDistillEnabled !== undefined
+        ? { autoDistillEnabled: Boolean(patch.autoDistillEnabled) }
+        : {}),
+      ...(patch.pinnedForDistill !== undefined
+        ? { pinnedForDistill: Boolean(patch.pinnedForDistill) }
+        : {}),
+      ...(clearAuto
+        ? {
+            autoRelationship: "",
+            autoTonePreference: "",
+            autoSummary: "",
+            profileMeta: emptyContactProfileMeta(),
+            lastDistilledAt: "",
+            lastDistilledMsgTs: 0,
+            distillVersion: 0,
+            distillMessageCount: 0,
+            distillError: "",
+          }
+        : {}),
       updatedAt: now,
     };
     this.db
@@ -1800,9 +2636,21 @@ export class Storage {
         UPDATE contact_profiles SET
           contact_name = ?,
           chat_type = ?,
+          open_id = ?,
           relationship = ?,
           tone_preference = ?,
           notes = ?,
+          auto_relationship = ?,
+          auto_tone_preference = ?,
+          auto_summary = ?,
+          profile_meta = ?,
+          auto_distill_enabled = ?,
+          pinned_for_distill = ?,
+          last_distilled_at = ?,
+          last_distilled_msg_ts = ?,
+          distill_version = ?,
+          distill_message_count = ?,
+          distill_error = ?,
           updated_at = ?
         WHERE id = ?
         `,
@@ -1810,9 +2658,21 @@ export class Storage {
       .run(
         next.contactName,
         next.chatType,
+        next.openId,
         next.relationship,
         next.tonePreference,
         next.notes,
+        next.autoRelationship,
+        next.autoTonePreference,
+        next.autoSummary,
+        JSON.stringify(next.profileMeta),
+        next.autoDistillEnabled ? 1 : 0,
+        next.pinnedForDistill ? 1 : 0,
+        next.lastDistilledAt,
+        next.lastDistilledMsgTs,
+        next.distillVersion,
+        next.distillMessageCount,
+        next.distillError,
         next.updatedAt,
         id,
       );
@@ -1822,6 +2682,60 @@ export class Storage {
   deleteContactProfile(id: number): boolean {
     const res = this.db.prepare("DELETE FROM contact_profiles WHERE id = ?").run(id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  /**
+   * Cross-session team jargon lookup: matches domain terms/abbreviations distilled across
+   * all profiles against incoming text so shorthand (e.g. GA, DS, PIE, udpping, online)
+   * is understood even in chats where the term was not explicitly defined yet.
+   */
+  recallRelevantJargonFromProfiles(
+    text: string,
+    opts: { excludeChatId?: string; excludeTerms?: string[]; limit?: number } = {},
+  ): string[] {
+    const cleanText = text.trim();
+    if (!cleanText) return [];
+    const textL = cleanText.toLowerCase();
+    const limit = Math.max(1, Math.min(opts.limit ?? 4, 8));
+    const excludeChatId = (opts.excludeChatId ?? "").trim();
+    const seenTerms = new Set(
+      (opts.excludeTerms ?? [])
+        .map((t) => t.split(/[=:：]/)[0]?.trim().toLowerCase() ?? "")
+        .filter(Boolean),
+    );
+
+    const rows = this.db
+      .prepare(
+        "SELECT chat_id, profile_meta FROM contact_profiles WHERE profile_meta != '{}' AND profile_meta != '' ORDER BY pinned_for_distill DESC, updated_at DESC LIMIT 120",
+      )
+      .all() as Array<{ chat_id?: string; profile_meta?: string }>;
+
+    const matched: string[] = [];
+    for (const row of rows) {
+      if (excludeChatId && String(row.chat_id ?? "") === excludeChatId) continue;
+      const meta = normalizeContactProfileMeta(row.profile_meta);
+      for (const entry of meta.jargon) {
+        const sepIdx = entry.search(/[=:：]/);
+        if (sepIdx <= 0) continue;
+        const rawTerm = entry.slice(0, sepIdx).trim();
+        const termL = rawTerm.toLowerCase();
+        if (termL.length < 2 || seenTerms.has(termL)) continue;
+
+        const isShortAscii = /^[a-z0-9_-]{2,5}$/i.test(rawTerm);
+        const hit = isShortAscii
+          ? new RegExp(
+              `(?:^|[^a-z0-9_])${rawTerm.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:$|[^a-z0-9_])`,
+              "i",
+            ).test(cleanText)
+          : textL.includes(termL);
+        if (!hit) continue;
+
+        seenTerms.add(termL);
+        matched.push(entry);
+        if (matched.length >= limit) return matched;
+      }
+    }
+    return matched;
   }
 
   getMemoryStats(): MemoryStats {
@@ -1844,6 +2758,18 @@ export class Storage {
     )?.cnt ?? 0;
     const totalContacts = (
       this.db.prepare("SELECT COUNT(*) AS cnt FROM contact_profiles").get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const distilledContacts = (
+      this.db
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM contact_profiles WHERE auto_relationship != '' OR auto_tone_preference != '' OR auto_summary != ''",
+        )
+        .get() as { cnt?: number }
+    )?.cnt ?? 0;
+    const pinnedContacts = (
+      this.db
+        .prepare("SELECT COUNT(*) AS cnt FROM contact_profiles WHERE pinned_for_distill = 1")
+        .get() as { cnt?: number }
     )?.cnt ?? 0;
     const totalSamples = (
       this.db.prepare("SELECT COUNT(*) AS cnt FROM reply_samples").get() as { cnt?: number }
@@ -1868,6 +2794,8 @@ export class Storage {
       openCommitments: Number(openComm),
       doneCommitments: Number(doneComm),
       totalContacts: Number(totalContacts),
+      distilledContacts: Number(distilledContacts),
+      pinnedContacts: Number(pinnedContacts),
       totalSamples: Number(totalSamples),
       totalProjects: Number(totalProjects),
       todayMemories: Number(todayMem),
@@ -2162,6 +3090,52 @@ export class Storage {
 
   // ---- /ai Chat Commands ----
 
+  private parseActionPlanJson(raw: unknown): AiActionPlan | null {
+    const str = String(raw ?? "").trim();
+    if (!str) return null;
+    try {
+      const obj = JSON.parse(str) as Record<string, unknown>;
+      if (!obj || typeof obj !== "object" || Array.isArray(obj)) return null;
+      const riskRaw = String(obj.riskLevel ?? "medium").toLowerCase();
+      const riskLevel: AiActionRiskLevel =
+        riskRaw === "low" || riskRaw === "high" ? riskRaw : "medium";
+      const changes: AiActionPlanChange[] = Array.isArray(obj.changes)
+        ? obj.changes
+            .filter((c): c is Record<string, unknown> => Boolean(c && typeof c === "object"))
+            .map((c) => ({
+              item: String(c.item ?? "").trim(),
+              ...(c.before ? { before: String(c.before).trim() } : {}),
+              after: String(c.after ?? "").trim(),
+              ...(c.reason ? { reason: String(c.reason).trim() } : {}),
+            }))
+            .filter((c) => Boolean(c.item || c.after))
+        : [];
+      const executionSteps = Array.isArray(obj.executionSteps)
+        ? obj.executionSteps.map((s) => String(s ?? "").trim()).filter(Boolean)
+        : [];
+      const warnings = Array.isArray(obj.warnings)
+        ? obj.warnings.map((w) => String(w ?? "").trim()).filter(Boolean)
+        : [];
+      const title = String(obj.title ?? "").trim();
+      const targetSummary = String(obj.targetSummary ?? "").trim();
+      const toolHint = String(obj.toolHint ?? "").trim();
+      if (!title && !targetSummary && changes.length === 0 && executionSteps.length === 0) {
+        return null;
+      }
+      return {
+        title: title || "拟执行外部写操作",
+        targetSummary,
+        riskLevel,
+        toolHint,
+        changes,
+        executionSteps,
+        warnings,
+      };
+    } catch {
+      return null;
+    }
+  }
+
   private mapAiCommandRow(r: Record<string, unknown>): AiCommandRecord {
     let changedFiles: AiCommandChangedFile[] = [];
     try {
@@ -2180,6 +3154,9 @@ export class Storage {
       changedFiles = [];
     }
 
+    const rawMode = String(r.task_mode ?? "code");
+    const taskMode: AiCommandTaskMode = rawMode === "action" ? "action" : "code";
+
     return {
       id: Number(r.id),
       feishuMessageId: String(r.feishu_message_id ?? ""),
@@ -2196,6 +3173,7 @@ export class Storage {
       linkedSenderName: String(r.linked_sender_name ?? ""),
       rawText: String(r.raw_text ?? ""),
       instruction: String(r.instruction ?? ""),
+      taskMode,
       engine: String(r.engine ?? "codex_cli") as AiCommandEngine,
       commitMode: String(r.commit_mode ?? "confirm_before_commit") as AiCommandCommitMode,
       directCommitRequested: Boolean(Number(r.direct_commit_requested ?? 0)),
@@ -2212,6 +3190,13 @@ export class Storage {
       suggestedChatReply: String(r.suggested_chat_reply ?? ""),
       changedFiles,
       diffPreview: String(r.diff_preview ?? ""),
+      actionPlan: this.parseActionPlanJson(r.action_plan),
+      actionExecuted: Boolean(Number(r.action_executed ?? 0)),
+      actionUserNote: String(r.action_user_note ?? ""),
+      actionExecutionResult: String(r.action_execution_result ?? ""),
+      agentSessionId: String(r.agent_session_id ?? ""),
+      turnCount: Math.max(1, Number(r.turn_count ?? 1)),
+      progressLog: String(r.progress_log ?? ""),
       commitHash: String(r.commit_hash ?? ""),
       pushed: Boolean(Number(r.pushed ?? 0)),
       replySent: Boolean(Number(r.reply_sent ?? 0)),
@@ -2232,7 +3217,28 @@ export class Storage {
   }
 
   insertAiCommand(
-    input: Omit<AiCommandRecord, "id" | "createdAt" | "updatedAt"> & {
+    input: Omit<
+      AiCommandRecord,
+      | "id"
+      | "createdAt"
+      | "updatedAt"
+      | "taskMode"
+      | "actionPlan"
+      | "actionExecuted"
+      | "actionUserNote"
+      | "actionExecutionResult"
+      | "agentSessionId"
+      | "turnCount"
+      | "progressLog"
+    > & {
+      taskMode?: AiCommandTaskMode;
+      actionPlan?: AiActionPlan | null;
+      actionExecuted?: boolean;
+      actionUserNote?: string;
+      actionExecutionResult?: string;
+      agentSessionId?: string;
+      turnCount?: number;
+      progressLog?: string;
       createdAt?: string;
       updatedAt?: string;
     },
@@ -2240,24 +3246,36 @@ export class Storage {
     const now = new Date().toISOString();
     const createdAt = input.createdAt || now;
     const updatedAt = input.updatedAt || now;
+    const taskMode: AiCommandTaskMode = input.taskMode === "action" ? "action" : "code";
+    const actionPlan = input.actionPlan ?? null;
+    const actionExecuted = Boolean(input.actionExecuted);
+    const actionUserNote = input.actionUserNote ?? "";
+    const actionExecutionResult = input.actionExecutionResult ?? "";
+    const agentSessionId = input.agentSessionId ?? "";
+    const turnCount = Math.max(1, Math.floor(input.turnCount ?? 1));
+    const progressLog = input.progressLog ?? "";
     const res = this.db
       .prepare(
         `
         INSERT INTO ai_commands (
           feishu_message_id, source_channel, chat_id, chat_name, chat_type, is_bot_dm,
           parent_message_id, linked_draft_id, linked_chat_id, linked_chat_name, linked_chat_type, linked_sender_name,
-          raw_text, instruction, engine, commit_mode, direct_commit_requested,
+          raw_text, instruction, task_mode, engine, commit_mode, direct_commit_requested,
           project_id, project_name, project_root_path, vcs_type, vcs_branch,
           status, summary, analysis, verification, commit_message, suggested_chat_reply,
-          changed_files, diff_preview, commit_hash, pushed, reply_sent, card_message_id,
+          changed_files, diff_preview, action_plan, action_executed, action_user_note, action_execution_result,
+          agent_session_id, turn_count, progress_log,
+          commit_hash, pushed, reply_sent, card_message_id,
           error_message, duration_ms, created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
-          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
+          ?, ?, ?,
+          ?, ?, ?, ?,
           ?, ?, ?, ?
         )
         `,
@@ -2277,6 +3295,7 @@ export class Storage {
         input.linkedSenderName,
         input.rawText,
         input.instruction,
+        taskMode,
         input.engine,
         input.commitMode,
         input.directCommitRequested ? 1 : 0,
@@ -2293,6 +3312,13 @@ export class Storage {
         input.suggestedChatReply,
         JSON.stringify(input.changedFiles ?? []),
         input.diffPreview,
+        actionPlan ? JSON.stringify(actionPlan) : "",
+        actionExecuted ? 1 : 0,
+        actionUserNote,
+        actionExecutionResult,
+        agentSessionId,
+        turnCount,
+        progressLog,
         input.commitHash,
         input.pushed ? 1 : 0,
         input.replySent ? 1 : 0,
@@ -2304,6 +3330,14 @@ export class Storage {
       );
     return {
       ...input,
+      taskMode,
+      actionPlan,
+      actionExecuted,
+      actionUserNote,
+      actionExecutionResult,
+      agentSessionId,
+      turnCount,
+      progressLog,
       id: Number(res.lastInsertRowid ?? 0),
       createdAt,
       updatedAt,
@@ -2330,6 +3364,7 @@ export class Storage {
     patch: Partial<
       Pick<
         AiCommandRecord,
+        | "taskMode"
         | "engine"
         | "commitMode"
         | "projectId"
@@ -2345,6 +3380,13 @@ export class Storage {
         | "suggestedChatReply"
         | "changedFiles"
         | "diffPreview"
+        | "actionPlan"
+        | "actionExecuted"
+        | "actionUserNote"
+        | "actionExecutionResult"
+        | "agentSessionId"
+        | "turnCount"
+        | "progressLog"
         | "commitHash"
         | "pushed"
         | "replySent"
@@ -2366,6 +3408,7 @@ export class Storage {
       .prepare(
         `
         UPDATE ai_commands SET
+          task_mode = ?,
           engine = ?,
           commit_mode = ?,
           project_id = ?,
@@ -2381,6 +3424,13 @@ export class Storage {
           suggested_chat_reply = ?,
           changed_files = ?,
           diff_preview = ?,
+          action_plan = ?,
+          action_executed = ?,
+          action_user_note = ?,
+          action_execution_result = ?,
+          agent_session_id = ?,
+          turn_count = ?,
+          progress_log = ?,
           commit_hash = ?,
           pushed = ?,
           reply_sent = ?,
@@ -2392,6 +3442,7 @@ export class Storage {
         `,
       )
       .run(
+        next.taskMode,
         next.engine,
         next.commitMode,
         next.projectId,
@@ -2407,6 +3458,13 @@ export class Storage {
         next.suggestedChatReply,
         JSON.stringify(next.changedFiles ?? []),
         next.diffPreview,
+        next.actionPlan ? JSON.stringify(next.actionPlan) : "",
+        next.actionExecuted ? 1 : 0,
+        next.actionUserNote,
+        next.actionExecutionResult,
+        next.agentSessionId,
+        next.turnCount,
+        next.progressLog,
         next.commitHash,
         next.pushed ? 1 : 0,
         next.replySent ? 1 : 0,
@@ -2431,10 +3489,10 @@ export class Storage {
     }
     if (opts.search && opts.search.trim()) {
       clauses.push(
-        "(instruction LIKE ? ESCAPE '\\' OR project_name LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR analysis LIKE ? ESCAPE '\\' OR commit_message LIKE ? ESCAPE '\\' OR linked_chat_name LIKE ? ESCAPE '\\')",
+        "(instruction LIKE ? ESCAPE '\\' OR project_name LIKE ? ESCAPE '\\' OR summary LIKE ? ESCAPE '\\' OR analysis LIKE ? ESCAPE '\\' OR commit_message LIKE ? ESCAPE '\\' OR linked_chat_name LIKE ? ESCAPE '\\' OR action_plan LIKE ? ESCAPE '\\' OR action_execution_result LIKE ? ESCAPE '\\')",
       );
       const like = `%${escapeSqlLike(opts.search.trim())}%`;
-      params.push(like, like, like, like, like, like);
+      params.push(like, like, like, like, like, like, like, like);
     }
 
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -2452,7 +3510,8 @@ export class Storage {
       .prepare("SELECT status, COUNT(*) AS cnt FROM ai_commands GROUP BY status")
       .all() as Array<{ status: string; cnt: number }>;
     const map = Object.fromEntries(rows.map((r) => [r.status, Number(r.cnt)]));
-    const running = (map.queued ?? 0) + (map.running ?? 0) + (map.committing ?? 0);
+    const running =
+      (map.queued ?? 0) + (map.running ?? 0) + (map.committing ?? 0) + (map.executing ?? 0);
     const awaitingConfirm = map.awaiting_confirm ?? 0;
     const committed = map.committed ?? 0;
     const completed = (map.completed ?? 0) + (map.reverted ?? 0);
@@ -2601,14 +3660,28 @@ export class Storage {
       const contactUpsert = this.db.prepare(
         `
         INSERT INTO contact_profiles (
-          chat_id, contact_name, chat_type, relationship, tone_preference, notes,
+          chat_id, open_id, contact_name, chat_type, relationship, tone_preference, notes,
+          auto_relationship, auto_tone_preference, auto_summary, profile_meta,
+          auto_distill_enabled, pinned_for_distill, last_distilled_at, last_distilled_msg_ts,
+          distill_version, distill_message_count, distill_error,
           sample_count, last_interaction_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(chat_id, contact_name) DO UPDATE SET
+          open_id = CASE WHEN excluded.open_id != '' THEN excluded.open_id ELSE contact_profiles.open_id END,
           chat_type = excluded.chat_type,
           relationship = CASE WHEN excluded.relationship != '' THEN excluded.relationship ELSE contact_profiles.relationship END,
           tone_preference = CASE WHEN excluded.tone_preference != '' THEN excluded.tone_preference ELSE contact_profiles.tone_preference END,
           notes = CASE WHEN excluded.notes != '' THEN excluded.notes ELSE contact_profiles.notes END,
+          auto_relationship = CASE WHEN excluded.auto_relationship != '' THEN excluded.auto_relationship ELSE contact_profiles.auto_relationship END,
+          auto_tone_preference = CASE WHEN excluded.auto_tone_preference != '' THEN excluded.auto_tone_preference ELSE contact_profiles.auto_tone_preference END,
+          auto_summary = CASE WHEN excluded.auto_summary != '' THEN excluded.auto_summary ELSE contact_profiles.auto_summary END,
+          profile_meta = CASE WHEN excluded.profile_meta != '{}' THEN excluded.profile_meta ELSE contact_profiles.profile_meta END,
+          auto_distill_enabled = excluded.auto_distill_enabled,
+          pinned_for_distill = MAX(contact_profiles.pinned_for_distill, excluded.pinned_for_distill),
+          last_distilled_at = MAX(contact_profiles.last_distilled_at, excluded.last_distilled_at),
+          last_distilled_msg_ts = MAX(contact_profiles.last_distilled_msg_ts, excluded.last_distilled_msg_ts),
+          distill_version = MAX(contact_profiles.distill_version, excluded.distill_version),
+          distill_message_count = MAX(contact_profiles.distill_message_count, excluded.distill_message_count),
           sample_count = MAX(contact_profiles.sample_count, excluded.sample_count),
           last_interaction_at = MAX(contact_profiles.last_interaction_at, excluded.last_interaction_at),
           updated_at = excluded.updated_at
@@ -2618,13 +3691,26 @@ export class Storage {
         const contactName = String(c.contactName ?? "").trim();
         if (!contactName) continue;
         const now = new Date().toISOString();
+        const metaStr = c.profileMeta ? JSON.stringify(normalizeContactProfileMeta(c.profileMeta)) : "{}";
         contactUpsert.run(
           String(c.chatId ?? "").trim(),
+          String(c.openId ?? "").trim(),
           contactName,
           c.chatType === "group" ? "group" : "p2p",
           String(c.relationship ?? "").trim(),
           String(c.tonePreference ?? "").trim(),
           String(c.notes ?? "").trim(),
+          String(c.autoRelationship ?? "").trim(),
+          String(c.autoTonePreference ?? "").trim(),
+          String(c.autoSummary ?? "").trim(),
+          metaStr,
+          c.autoDistillEnabled === false ? 0 : 1,
+          c.pinnedForDistill ? 1 : 0,
+          String(c.lastDistilledAt ?? "").trim(),
+          Math.max(0, Math.floor(Number(c.lastDistilledMsgTs ?? 0) || 0)),
+          Math.max(0, Math.floor(Number(c.distillVersion ?? 0) || 0)),
+          Math.max(0, Math.floor(Number(c.distillMessageCount ?? 0) || 0)),
+          String(c.distillError ?? "").trim(),
           Math.max(0, Math.floor(Number(c.sampleCount ?? 0) || 0)),
           String(c.lastInteractionAt || now),
           String(c.updatedAt || now),
@@ -2648,8 +3734,8 @@ export class Storage {
         `
         INSERT INTO reply_samples (
           chat_id, chat_name, chat_type, contact_name,
-          incoming_text, ai_draft, final_reply, was_edited, draft_id, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          incoming_text, ai_draft, final_reply, was_edited, draft_id, source_message_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
       for (const s of (input.replySamples ?? []).slice(0, 5000)) {
@@ -2671,6 +3757,7 @@ export class Storage {
           finalReply,
           s.wasEdited ? 1 : 0,
           Math.max(0, Math.floor(Number(s.draftId ?? 0) || 0)),
+          String(s.sourceMessageId ?? "").trim(),
           createdAt,
         );
         importedSamples += 1;
@@ -2707,6 +3794,392 @@ export class Storage {
       if (threshold?.id !== undefined) {
         const capRes = this.db
           .prepare(`DELETE FROM ai_commands WHERE ${terminalFilter} AND id < ?`)
+          .run(Number(threshold.id));
+        deleted += Number(capRes.changes ?? 0);
+      }
+      return deleted;
+    });
+  }
+
+  // ==================== Meego Proactive Agent Proposals ====================
+
+  private rowToMeegoProposal(row: Record<string, unknown>): MeegoProposalRecord {
+    const parseStrArray = (raw: unknown): string[] => {
+      if (typeof raw !== "string" || !raw.trim()) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        return Array.isArray(parsed) ? parsed.map((v) => String(v)) : [];
+      } catch {
+        return [];
+      }
+    };
+    const parseEvidences = (raw: unknown): MeegoProposalEvidence[] => {
+      if (typeof raw !== "string" || !raw.trim()) return [];
+      try {
+        const parsed = JSON.parse(raw);
+        if (!Array.isArray(parsed)) return [];
+        const out: MeegoProposalEvidence[] = [];
+        for (const item of parsed) {
+          if (!item || typeof item !== "object") continue;
+          const rec = item as Record<string, unknown>;
+          const kindRaw = String(rec.kind ?? "field");
+          const kind: MeegoProposalEvidence["kind"] =
+            kindRaw === "code" ||
+            kindRaw === "vcs" ||
+            kindRaw === "doc" ||
+            kindRaw === "comment" ||
+            kindRaw === "field"
+              ? kindRaw
+              : "field";
+          const summary = String(rec.summary ?? "").trim();
+          if (!summary) continue;
+          const ref = String(rec.ref ?? "").trim();
+          out.push(ref ? { kind, summary, ref } : { kind, summary });
+        }
+        return out;
+      } catch {
+        return [];
+      }
+    };
+
+    const relRaw = String(row.relation ?? "assigned");
+    const relation: MeegoRelation =
+      relRaw === "watched" || relRaw === "both" ? relRaw : "assigned";
+    const confRaw = String(row.confidence ?? "low");
+    const confidence: MeegoConfidence =
+      confRaw === "high" || confRaw === "medium" ? confRaw : "low";
+    const stRaw = String(row.status ?? "pending");
+    const status: MeegoProposalStatus =
+      stRaw === "publishing" ||
+      stRaw === "published" ||
+      stRaw === "dismissed" ||
+      stRaw === "skipped" ||
+      stRaw === "failed"
+        ? stRaw
+        : "pending";
+
+    return {
+      id: Number(row.id ?? 0),
+      projectKey: String(row.project_key ?? ""),
+      projectName: String(row.project_name ?? ""),
+      projectSimpleName: String(row.project_simple_name ?? ""),
+      workItemId: String(row.work_item_id ?? ""),
+      workItemType: String(row.work_item_type ?? ""),
+      workItemTypeName: String(row.work_item_type_name ?? ""),
+      workItemName: String(row.work_item_name ?? ""),
+      workItemStatus: String(row.work_item_status ?? ""),
+      workItemUrl: String(row.work_item_url ?? ""),
+      relation,
+      nodeNames: parseStrArray(row.node_names),
+      priority: String(row.priority ?? ""),
+      sourceFingerprint: String(row.source_fingerprint ?? ""),
+      confidence,
+      hasClearConclusion: Number(row.has_clear_conclusion ?? 0) === 1,
+      riskFlags: parseStrArray(row.risk_flags),
+      summary: String(row.summary ?? ""),
+      analysis: String(row.analysis ?? ""),
+      evidences: parseEvidences(row.evidences),
+      suggestedComment: String(row.suggested_comment ?? ""),
+      editedComment: String(row.edited_comment ?? ""),
+      status,
+      cardMessageId: String(row.card_message_id ?? ""),
+      publishedCommentId: String(row.published_comment_id ?? ""),
+      publishedAt: row.published_at ? String(row.published_at) : null,
+      notifiedAt: row.notified_at ? String(row.notified_at) : null,
+      engineUsed: String(row.engine_used ?? ""),
+      durationMs: Number(row.duration_ms ?? 0),
+      errorMessage: String(row.error_message ?? ""),
+      createdAt: String(row.created_at ?? ""),
+      updatedAt: String(row.updated_at ?? ""),
+    };
+  }
+
+  insertMeegoProposal(
+    input: Omit<MeegoProposalRecord, "id" | "createdAt" | "updatedAt"> & {
+      createdAt?: string;
+      updatedAt?: string;
+    },
+  ): MeegoProposalRecord {
+    const now = new Date().toISOString();
+    const createdAt = input.createdAt ?? now;
+    const updatedAt = input.updatedAt ?? now;
+    const res = this.db
+      .prepare(
+        `
+        INSERT INTO meego_proposals (
+          project_key, project_name, project_simple_name, work_item_id,
+          work_item_type, work_item_type_name, work_item_name, work_item_status,
+          work_item_url, relation, node_names, priority, source_fingerprint,
+          confidence, has_clear_conclusion, risk_flags, summary, analysis,
+          evidences, suggested_comment, edited_comment, status,
+          card_message_id, published_comment_id, published_at, notified_at,
+          engine_used, duration_ms, error_message, created_at, updated_at
+        ) VALUES (
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?
+        )
+        `,
+      )
+      .run(
+        input.projectKey,
+        input.projectName,
+        input.projectSimpleName,
+        input.workItemId,
+        input.workItemType,
+        input.workItemTypeName,
+        input.workItemName,
+        input.workItemStatus,
+        input.workItemUrl,
+        input.relation,
+        JSON.stringify(input.nodeNames ?? []),
+        input.priority,
+        input.sourceFingerprint,
+        input.confidence,
+        input.hasClearConclusion ? 1 : 0,
+        JSON.stringify(input.riskFlags ?? []),
+        input.summary,
+        input.analysis,
+        JSON.stringify(input.evidences ?? []),
+        input.suggestedComment,
+        input.editedComment,
+        input.status,
+        input.cardMessageId,
+        input.publishedCommentId,
+        input.publishedAt,
+        input.notifiedAt,
+        input.engineUsed,
+        Math.max(0, Math.floor(input.durationMs ?? 0)),
+        input.errorMessage,
+        createdAt,
+        updatedAt,
+      );
+    return this.getMeegoProposalById(Number(res.lastInsertRowid))!;
+  }
+
+  getMeegoProposalById(id: number): MeegoProposalRecord | null {
+    const row = this.db
+      .prepare("SELECT * FROM meego_proposals WHERE id = ?")
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.rowToMeegoProposal(row) : null;
+  }
+
+  getMeegoProposalByCardMessageId(cardMessageId: string): MeegoProposalRecord | null {
+    if (!cardMessageId) return null;
+    const row = this.db
+      .prepare("SELECT * FROM meego_proposals WHERE card_message_id = ? ORDER BY id DESC LIMIT 1")
+      .get(cardMessageId) as Record<string, unknown> | undefined;
+    return row ? this.rowToMeegoProposal(row) : null;
+  }
+
+  getLatestMeegoProposalForWorkItem(
+    projectKey: string,
+    workItemId: string,
+  ): MeegoProposalRecord | null {
+    const row = this.db
+      .prepare(
+        "SELECT * FROM meego_proposals WHERE project_key = ? AND work_item_id = ? ORDER BY id DESC LIMIT 1",
+      )
+      .get(projectKey, workItemId) as Record<string, unknown> | undefined;
+    return row ? this.rowToMeegoProposal(row) : null;
+  }
+
+  listMeegoProposals(
+    opts: { status?: string; relation?: string; limit?: number } = {},
+  ): MeegoProposalRecord[] {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (opts.status && opts.status !== "all") {
+      clauses.push("status = ?");
+      params.push(opts.status);
+    }
+    if (opts.relation && opts.relation !== "all") {
+      clauses.push("relation = ?");
+      params.push(opts.relation);
+    }
+    const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+    const limit = Math.min(200, Math.max(1, Math.floor(opts.limit ?? 50)));
+    params.push(limit);
+    const rows = this.db
+      .prepare(`SELECT * FROM meego_proposals ${where} ORDER BY id DESC LIMIT ?`)
+      .all(...params) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToMeegoProposal(r));
+  }
+
+  listUnnotifiedPendingMeegoProposals(limit = 10): MeegoProposalRecord[] {
+    const capped = Math.min(50, Math.max(1, Math.floor(limit)));
+    const rows = this.db
+      .prepare(
+        `
+        SELECT * FROM meego_proposals
+        WHERE status = 'pending' AND has_clear_conclusion = 1 AND (notified_at IS NULL OR notified_at = '')
+        ORDER BY
+          CASE confidence WHEN 'high' THEN 0 WHEN 'medium' THEN 1 ELSE 2 END ASC,
+          id ASC
+        LIMIT ?
+        `,
+      )
+      .all(capped) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.rowToMeegoProposal(r));
+  }
+
+  updateMeegoProposal(
+    id: number,
+    patch: Partial<{
+      workItemName: string;
+      workItemStatus: string;
+      workItemUrl: string;
+      relation: MeegoRelation;
+      nodeNames: string[];
+      priority: string;
+      sourceFingerprint: string;
+      confidence: MeegoConfidence;
+      hasClearConclusion: boolean;
+      riskFlags: string[];
+      summary: string;
+      analysis: string;
+      evidences: MeegoProposalEvidence[];
+      suggestedComment: string;
+      editedComment: string;
+      status: MeegoProposalStatus;
+      cardMessageId: string;
+      publishedCommentId: string;
+      publishedAt: string | null;
+      notifiedAt: string | null;
+      engineUsed: string;
+      durationMs: number;
+      errorMessage: string;
+    }>,
+  ): MeegoProposalRecord | null {
+    const sets: string[] = [];
+    const params: Array<string | number | null> = [];
+    const push = (col: string, val: string | number | null) => {
+      sets.push(`${col} = ?`);
+      params.push(val);
+    };
+
+    if (patch.workItemName !== undefined) push("work_item_name", patch.workItemName);
+    if (patch.workItemStatus !== undefined) push("work_item_status", patch.workItemStatus);
+    if (patch.workItemUrl !== undefined) push("work_item_url", patch.workItemUrl);
+    if (patch.relation !== undefined) push("relation", patch.relation);
+    if (patch.nodeNames !== undefined) push("node_names", JSON.stringify(patch.nodeNames));
+    if (patch.priority !== undefined) push("priority", patch.priority);
+    if (patch.sourceFingerprint !== undefined) push("source_fingerprint", patch.sourceFingerprint);
+    if (patch.confidence !== undefined) push("confidence", patch.confidence);
+    if (patch.hasClearConclusion !== undefined) {
+      push("has_clear_conclusion", patch.hasClearConclusion ? 1 : 0);
+    }
+    if (patch.riskFlags !== undefined) push("risk_flags", JSON.stringify(patch.riskFlags));
+    if (patch.summary !== undefined) push("summary", patch.summary);
+    if (patch.analysis !== undefined) push("analysis", patch.analysis);
+    if (patch.evidences !== undefined) push("evidences", JSON.stringify(patch.evidences));
+    if (patch.suggestedComment !== undefined) push("suggested_comment", patch.suggestedComment);
+    if (patch.editedComment !== undefined) push("edited_comment", patch.editedComment);
+    if (patch.status !== undefined) push("status", patch.status);
+    if (patch.cardMessageId !== undefined) push("card_message_id", patch.cardMessageId);
+    if (patch.publishedCommentId !== undefined) {
+      push("published_comment_id", patch.publishedCommentId);
+    }
+    if (patch.publishedAt !== undefined) push("published_at", patch.publishedAt);
+    if (patch.notifiedAt !== undefined) push("notified_at", patch.notifiedAt);
+    if (patch.engineUsed !== undefined) push("engine_used", patch.engineUsed);
+    if (patch.durationMs !== undefined) {
+      push("duration_ms", Math.max(0, Math.floor(patch.durationMs)));
+    }
+    if (patch.errorMessage !== undefined) push("error_message", patch.errorMessage);
+
+    if (sets.length === 0) return this.getMeegoProposalById(id);
+
+    push("updated_at", new Date().toISOString());
+    params.push(id);
+    this.db.prepare(`UPDATE meego_proposals SET ${sets.join(", ")} WHERE id = ?`).run(...params);
+    return this.getMeegoProposalById(id);
+  }
+
+  claimMeegoProposalForPublish(id: number): boolean {
+    const now = new Date().toISOString();
+    const res = this.db
+      .prepare(
+        `
+        UPDATE meego_proposals
+        SET status = 'publishing', error_message = '', updated_at = ?
+        WHERE id = ? AND status IN ('pending', 'failed')
+        `,
+      )
+      .run(now, id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  getMeegoProposalCounts(): MeegoProposalCounts {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) as cnt FROM meego_proposals GROUP BY status")
+      .all() as Array<{ status?: string; cnt?: number }>;
+    const counts: MeegoProposalCounts = {
+      total: 0,
+      pending: 0,
+      published: 0,
+      dismissed: 0,
+      skipped: 0,
+      failed: 0,
+    };
+    for (const r of rows) {
+      const c = Number(r.cnt ?? 0);
+      counts.total += c;
+      if (r.status === "pending" || r.status === "publishing") counts.pending += c;
+      else if (r.status === "published") counts.published += c;
+      else if (r.status === "dismissed") counts.dismissed += c;
+      else if (r.status === "skipped") counts.skipped += c;
+      else if (r.status === "failed") counts.failed += c;
+    }
+    return counts;
+  }
+
+  countMeegoProposalsSince(sinceIso: string): number {
+    const row = this.db
+      .prepare("SELECT COUNT(*) as cnt FROM meego_proposals WHERE created_at >= ?")
+      .get(sinceIso) as { cnt?: number } | undefined;
+    return Number(row?.cnt ?? 0);
+  }
+
+  deleteMeegoProposal(id: number): boolean {
+    const res = this.db.prepare("DELETE FROM meego_proposals WHERE id = ?").run(id);
+    return Number(res.changes ?? 0) > 0;
+  }
+
+  clearMeegoProposals(opts: { status?: string } = {}): number {
+    if (opts.status && opts.status !== "all") {
+      const res = this.db.prepare("DELETE FROM meego_proposals WHERE status = ?").run(opts.status);
+      return Number(res.changes ?? 0);
+    }
+    const res = this.db.prepare("DELETE FROM meego_proposals").run();
+    return Number(res.changes ?? 0);
+  }
+
+  pruneOldMeegoProposals(opts: { maxRows?: number; retentionDays?: number } = {}): number {
+    const maxRows = Math.max(50, Math.floor(opts.maxRows ?? 500));
+    const retentionDays = Math.max(1, Math.floor(opts.retentionDays ?? 60));
+    const cutoffIso = new Date(Date.now() - retentionDays * 86_400_000).toISOString();
+    const terminalFilter = "status IN ('published', 'dismissed', 'skipped', 'failed')";
+
+    return this.transaction(() => {
+      let deleted = 0;
+      const ageRes = this.db
+        .prepare(`DELETE FROM meego_proposals WHERE ${terminalFilter} AND updated_at < ?`)
+        .run(cutoffIso);
+      deleted += Number(ageRes.changes ?? 0);
+
+      const threshold = this.db
+        .prepare(
+          `SELECT id FROM meego_proposals WHERE ${terminalFilter} ORDER BY id DESC LIMIT 1 OFFSET ?`,
+        )
+        .get(maxRows - 1) as { id?: number } | undefined;
+      if (threshold?.id !== undefined) {
+        const capRes = this.db
+          .prepare(`DELETE FROM meego_proposals WHERE ${terminalFilter} AND id < ?`)
           .run(Number(threshold.id));
         deleted += Number(capRes.changes ?? 0);
       }

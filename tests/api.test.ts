@@ -30,7 +30,7 @@ describe("CyberStar Hono API end-to-end", () => {
       const ovRes = await app.request("/api/overview");
       expect(ovRes.status).toBe(200);
       const ov = (await ovRes.json()) as { plugins: Array<{ id: string }>; stats: { total: number } };
-      expect(ov.plugins.map((p) => p.id)).toEqual(["mac_wechat", "feishu_copilot"]);
+      expect(ov.plugins.map((p) => p.id)).toEqual(["mac_wechat", "feishu_copilot", "meego_agent"]);
       expect(ov.stats.total).toBe(0);
 
       // 2. Save secret and confirm redaction + preservation

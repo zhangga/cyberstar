@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { DEFAULT_AI_GENERATED_TAG } from "./replyTag.js";
 
 export const ReceiveIdTypeSchema = z.enum(["open_id", "chat_id", "user_id", "email"]);
 export const FeishuDomainSchema = z.enum(["feishu", "lark"]);
@@ -12,6 +13,7 @@ export const CopilotRewriteStyleSchema = z.enum(["concise", "polite", "defer"]);
 export const CopilotChatTypeSchema = z.enum(["p2p", "group"]);
 export const ReplyDeliveryModeSchema = z.enum(["web_browser", "openapi", "auto"]);
 export const WebBrowserChannelSchema = z.enum(["auto", "chrome", "msedge"]);
+export const NetworkProbeKindSchema = z.enum(["ping", "dns", "http"]);
 export const AIProviderSchema = z.enum(["openai", "agy_cli", "codex_cli"]);
 export const ReasoningEffortSchema = z.enum([
   "default",
@@ -40,11 +42,15 @@ export const AiCommandCommitModeSchema = z.enum([
   "auto_local_commit",
   "auto_commit_and_push",
 ]);
+export const AiCommandTaskModeSchema = z.enum(["code", "action"]);
+export const AiCommandExecutionPolicySchema = z.enum(["confirm_before_write", "autonomous"]);
+export const AiActionRiskLevelSchema = z.enum(["low", "medium", "high"]);
 export const AiCommandStatusSchema = z.enum([
   "queued",
   "running",
   "awaiting_confirm",
   "committing",
+  "executing",
   "committed",
   "completed",
   "reverted",
@@ -57,6 +63,20 @@ export const AiCommandSourceChannelSchema = z.enum([
   "ws_event",
   "console",
   "draft_card",
+]);
+export const MeegoProviderSchema = z.enum(["bytedcli"]);
+export const MeegoTodoScopeSchema = z.enum(["in_progress", "all", "not_started"]);
+export const MeegoScheduleModeSchema = z.enum(["idle_window", "manual_only"]);
+export const MeegoNotifyModeSchema = z.enum(["morning_digest", "immediate", "both"]);
+export const MeegoRelationSchema = z.enum(["assigned", "watched", "both"]);
+export const MeegoConfidenceSchema = z.enum(["high", "medium", "low"]);
+export const MeegoProposalStatusSchema = z.enum([
+  "pending",
+  "publishing",
+  "published",
+  "dismissed",
+  "skipped",
+  "failed",
 ]);
 
 /**
@@ -90,6 +110,13 @@ export {
   type FeishuReactionPreset,
 } from "./reactions.js";
 
+export {
+  DEFAULT_AI_GENERATED_TAG,
+  applyAiGeneratedTag,
+  resolveAiGeneratedTagText,
+  stripAiGeneratedTag,
+} from "./replyTag.js";
+
 export const DEFAULT_AI_SYSTEM_PROMPT =
   "你是用户的个人消息过滤副驾。用户希望在工作时不错过重要的微信消息，同时避免被无意义的闲聊、广告或群水消息打扰。\n" +
   "请根据发送人与消息内容判断是否需要立刻提醒用户，并严格返回 JSON 对象（不要包含 Markdown 代码块）：\n" +
@@ -97,9 +124,16 @@ export const DEFAULT_AI_SYSTEM_PROMPT =
 
 export const DEFAULT_COPILOT_SYSTEM_PROMPT =
   "你是用户的飞书消息 AI 副驾。用户希望在不打断专注工作的前提下，快速掌握未读飞书单聊/群聊消息的重点，并获得可以直接以本人身份发出的自然、得体、简短的中文回复草稿。\n" +
-  "如果对方消息属于简单同步、结果通知、致谢、已办告知、寒暄或只需简短表态（如“收到/好的/赞/在看/感谢/恭喜”），无需长篇文字回复，请在 suggested_reaction 中推荐一个最贴切的飞书官方表情代码（仅限：Get、THUMBSUP、OK、OnIt、DONE、THANKS、LGTM、JIAYI、APPLAUSE、HEART、OneSecond、SALUTE、PARTY、SMILE）；如果需要具体文字答复则将 suggested_reaction 设为空字符串 \"\"。\n" +
-  "请结合会话类型（单聊/群聊）、发送人、最近上下文和最新消息判断重要度，并严格返回 JSON 对象（不要包含 Markdown 代码块）：\n" +
-  '{"should_notify": true/false, "urgency": "high"|"normal"|"low", "summary": "不超过50字的中文要点摘要", "suggested_reply": "可直接以本人身份发出的自然简短中文回复草稿（若用表情即可也可保留一句简短备选文字）", "suggested_reaction": "官方表情代码或空字符串", "reason": "一句话说明判断依据"}';
+  "核心策略：\n" +
+  "1. 静默不回复原则：如果对方不是明确问用户本人（例如群聊中未 @本人、未点名本人、未引用本人的消息，或 @的是其他人、普通闲聊/泛问），并且你基于当前上下文、工程 AGENTS.md、记忆、历史消息或日程也没有明确、有把握的答案，则不需要回复——请将 should_notify 设为 false、has_clear_answer 设为 false、suggested_reply 设为 \"\"、suggested_reaction 设为 \"\"，绝不要硬凑“收到，我先看一下/不太清楚/我来跟进”等敷衍草稿。\n" +
+  "2. 工程指南优先：若上下文中提供了关联工程的 AGENTS.md 指南，回答该工程相关问题时请优先依据并严格遵循其中的架构、规范、流程、口径与约定。\n" +
+  "3. 画像、术语与风格遵循：若上下文中提供了【常用群画像】【当前发言人画像】【联系人画像】【团队常用术语参考】或【真实回复风格样本】，请：\n" +
+  "   - 在群聊中结合「群定位」「我的职责」「参与与静默策略」和「核心成员分工」判断是否需要本人介入或建议转交对应负责人；\n" +
+  "   - 借助「高频术语」「团队常用术语参考」「近期关注」准确理解短消息缩写和协作背景；\n" +
+  "   - 严格贴合「偏好语气」「称呼习惯」「沟通要点」与「真实回复风格样本」的句子长度和口吻（手工设定优先；标有通用口吻参考的样本切勿照搬其中人名或链接）。\n" +
+  "4. 表情回复建议：如果对方消息属于简单同步、结果通知、致谢、已办告知或只需简短表态（如“收到/好的/赞/在看/感谢/恭喜”），且确实适合回复，请在 suggested_reaction 中推荐一个最贴切的飞书官方表情代码（仅限：Get、THUMBSUP、OK、OnIt、DONE、THANKS、LGTM、JIAYI、APPLAUSE、HEART、OneSecond、SALUTE、PARTY、SMILE）；需要具体文字答复或无需回复时将 suggested_reaction 设为空字符串 \"\"。\n" +
+  "请结合会话类型（单聊/群聊）、是否明确问我、发送人、最近上下文和最新消息判断重要度，并严格返回 JSON 对象（不要包含 Markdown 代码块）：\n" +
+  '{"should_notify": true/false, "has_clear_answer": true/false, "urgency": "high"|"normal"|"low", "summary": "不超过50字的中文要点摘要", "suggested_reply": "可直接以本人身份发出的自然简短中文回复草稿（无需回复时设为空字符串）", "suggested_reaction": "官方表情代码或空字符串", "reason": "一句话说明判断依据"}';
 
 export const ServerConfigSchema = z.object({
   host: z.string().default("127.0.0.1"),
@@ -162,6 +196,13 @@ export const FeishuCopilotConfigSchema = z.object({
   maxNewDraftsPerScan: z.number().int().min(1).max(20).default(5),
   wsCallbacksEnabled: z.boolean().default(true),
   draftConfirmationRequired: z.boolean().default(true),
+  enableImageRecognition: z.boolean().default(true),
+  enableFileReading: z.boolean().default(true),
+  enableHistorySearch: z.boolean().default(true),
+  enableQuickNetworkProbe: z.boolean().default(true),
+  enableLinkResolution: z.boolean().default(true),
+  autoResolveInternalLinks: z.boolean().default(true),
+  linkResolverDomains: z.array(z.string()).default([]),
   enableEmojiReactions: z.boolean().default(true),
   reactionRecallEnabled: z.boolean().default(true),
   reactionRecallEmoji: z.string().default("Typing"),
@@ -180,6 +221,8 @@ export const FeishuCopilotConfigSchema = z.object({
   webCdpUrl: z.string().default(""),
   webHeadlessSend: z.boolean().default(true),
   webAutoFillOnly: z.boolean().default(false),
+  appendAiGeneratedTag: z.boolean().default(true),
+  aiGeneratedTagText: z.string().default(DEFAULT_AI_GENERATED_TAG),
   ignoredChatIds: z.array(z.string()).default([]),
   systemPrompt: z.string().default(DEFAULT_COPILOT_SYSTEM_PROMPT),
 });
@@ -200,6 +243,14 @@ export const MemoryConfigSchema = z.object({
   morningBriefingTime: z.string().default("09:30"),
   dailyRecapEnabled: z.boolean().default(false),
   dailyRecapTime: z.string().default("18:30"),
+  autoDistillProfiles: z.boolean().default(false),
+  profileDistillIntervalDays: z.number().int().min(1).max(30).default(5),
+  profileDistillTime: z.string().default("23:00"),
+  profileDistillMaxChatsPerRun: z.number().int().min(1).max(20).default(6),
+  profileDistillMinNewMessages: z.number().int().min(3).max(100).default(15),
+  profileDistillLookbackDays: z.number().int().min(1).max(90).default(14),
+  profileDistillIncludeMutedPinned: z.boolean().default(true),
+  profileDistillImportReplySamples: z.boolean().default(true),
 });
 
 export const AiCommandConfigSchema = z.object({
@@ -208,6 +259,10 @@ export const AiCommandConfigSchema = z.object({
   engine: AiCommandEngineSchema.default("codex_cli"),
   commitMode: AiCommandCommitModeSchema.default("confirm_before_commit"),
   allowDirectCommitKeyword: z.boolean().default(false),
+  allowExternalActionExecution: z.boolean().default(true),
+  executionPolicy: AiCommandExecutionPolicySchema.default("confirm_before_write"),
+  enableFullLocalCapabilities: z.boolean().default(true),
+  allowBareBotDm: z.boolean().default(true),
   timeoutSeconds: z.number().int().min(30).max(1800).default(300),
   lookbackMinutes: z.number().int().min(1).max(120).default(15),
   codexModel: z.string().default(""),
@@ -221,6 +276,38 @@ export const UiConfigSchema = z.object({
   mode: UiModeSchema.default("developer"),
 });
 
+export const MeegoAgentConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  provider: MeegoProviderSchema.default("bytedcli"),
+  cliBin: z.string().default("bytedcli"),
+  includeAssigned: z.boolean().default(true),
+  includeWatched: z.boolean().default(true),
+  todoScope: MeegoTodoScopeSchema.default("in_progress"),
+  projectKeys: z.array(z.string()).default([]),
+  workItemTypes: z.array(z.string()).default(["issue", "story"]),
+  watchedLookbackDays: z.number().int().min(1).max(90).default(14),
+  scheduleMode: MeegoScheduleModeSchema.default("idle_window"),
+  windowStart: z.string().default("23:00"),
+  windowEnd: z.string().default("07:30"),
+  checkIntervalMinutes: z.number().int().min(5).max(360).default(60),
+  requireSystemIdle: z.boolean().default(true),
+  minIdleMinutes: z.number().int().min(1).max(240).default(20),
+  maxItemsPerRun: z.number().int().min(1).max(20).default(5),
+  maxDailyAnalyses: z.number().int().min(1).max(100).default(15),
+  maxCandidatesPerRun: z.number().int().min(1).max(100).default(25),
+  maxDeepInvestigationsPerRun: z.number().int().min(0).max(20).default(3),
+  maxPendingProposals: z.number().int().min(1).max(100).default(20),
+  maxCardsPerDeliver: z.number().int().min(1).max(20).default(5),
+  cooldownHoursPerItem: z.number().int().min(1).max(168).default(24),
+  enableProjectInvestigation: z.boolean().default(true),
+  enableLinkResolution: z.boolean().default(true),
+  notifyMode: MeegoNotifyModeSchema.default("morning_digest"),
+  morningDeliverTime: z.string().default("09:00"),
+  appendAiGeneratedTag: z.boolean().default(true),
+  aiGeneratedTagText: z.string().default("[AI 辅助初判 · CyberStar]"),
+  extraGuidance: z.string().default(""),
+});
+
 export const AppConfigSchema = z.object({
   server: ServerConfigSchema.default({}),
   ui: UiConfigSchema.default({}),
@@ -231,6 +318,7 @@ export const AppConfigSchema = z.object({
   feishuCopilot: FeishuCopilotConfigSchema.default({}),
   memory: MemoryConfigSchema.default({}),
   aiCommand: AiCommandConfigSchema.default({}),
+  meegoAgent: MeegoAgentConfigSchema.default({}),
 });
 
 export type ReceiveIdType = z.infer<typeof ReceiveIdTypeSchema>;
@@ -245,6 +333,7 @@ export type CopilotRewriteStyle = z.infer<typeof CopilotRewriteStyleSchema>;
 export type CopilotChatType = z.infer<typeof CopilotChatTypeSchema>;
 export type ReplyDeliveryMode = z.infer<typeof ReplyDeliveryModeSchema>;
 export type WebBrowserChannel = z.infer<typeof WebBrowserChannelSchema>;
+export type NetworkProbeKind = z.infer<typeof NetworkProbeKindSchema>;
 export type AIProvider = z.infer<typeof AIProviderSchema>;
 export type ReasoningEffort = z.infer<typeof ReasoningEffortSchema>;
 export type MemoryCategory = z.infer<typeof MemoryCategorySchema>;
@@ -253,9 +342,19 @@ export type MemorySourceType = z.infer<typeof MemorySourceTypeSchema>;
 export type PreferredEditor = z.infer<typeof PreferredEditorSchema>;
 export type AiCommandEngine = z.infer<typeof AiCommandEngineSchema>;
 export type AiCommandCommitMode = z.infer<typeof AiCommandCommitModeSchema>;
+export type AiCommandTaskMode = z.infer<typeof AiCommandTaskModeSchema>;
+export type AiCommandExecutionPolicy = z.infer<typeof AiCommandExecutionPolicySchema>;
+export type AiActionRiskLevel = z.infer<typeof AiActionRiskLevelSchema>;
 export type AiCommandStatus = z.infer<typeof AiCommandStatusSchema>;
 export type AiCommandVcsType = z.infer<typeof AiCommandVcsTypeSchema>;
 export type AiCommandSourceChannel = z.infer<typeof AiCommandSourceChannelSchema>;
+export type MeegoProvider = z.infer<typeof MeegoProviderSchema>;
+export type MeegoTodoScope = z.infer<typeof MeegoTodoScopeSchema>;
+export type MeegoScheduleMode = z.infer<typeof MeegoScheduleModeSchema>;
+export type MeegoNotifyMode = z.infer<typeof MeegoNotifyModeSchema>;
+export type MeegoRelation = z.infer<typeof MeegoRelationSchema>;
+export type MeegoConfidence = z.infer<typeof MeegoConfidenceSchema>;
+export type MeegoProposalStatus = z.infer<typeof MeegoProposalStatusSchema>;
 
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
 export type UiMode = z.infer<typeof UiModeSchema>;
@@ -267,6 +366,7 @@ export type MacWeChatConfig = z.infer<typeof MacWeChatConfigSchema>;
 export type FeishuCopilotConfig = z.infer<typeof FeishuCopilotConfigSchema>;
 export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
 export type AiCommandConfig = z.infer<typeof AiCommandConfigSchema>;
+export type MeegoAgentConfig = z.infer<typeof MeegoAgentConfigSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
 
 export interface SafeAppConfig extends Omit<AppConfig, "feishu" | "ai"> {
@@ -379,6 +479,7 @@ export interface OverviewResponse {
 
 export interface CopilotDraftResult {
   shouldNotify: boolean;
+  hasClearAnswer?: boolean;
   urgency: Urgency;
   summary: string;
   suggestedReply: string;
@@ -433,6 +534,7 @@ export interface SafeFeishuUserAuthStatus {
   canReactViaOpenApi?: boolean;
   canReadReactionsViaOpenApi?: boolean;
   canReadCalendarViaOpenApi?: boolean;
+  canSearchMessagesViaOpenApi?: boolean;
   expiresAt: string | null;
   refreshExpiresAt: string | null;
   hasRefreshToken: boolean;
@@ -531,20 +633,121 @@ export interface ReplySampleRecord {
   finalReply: string;
   wasEdited: boolean;
   draftId: number;
+  sourceMessageId?: string;
   createdAt: string;
+}
+
+export type ProfileDistillMode = "rebuild" | "incremental";
+export type ProfileDistillConfidence = "high" | "medium" | "low";
+
+export interface ContactProfileKeyMember {
+  name: string;
+  role: string;
+}
+
+export interface ContactProfileMeta {
+  topics: string[];
+  jargon: string[];
+  recentFocus: string;
+  recentFocusUpdatedAt?: string;
+  suggestedProjects: string[];
+  confidence?: ProfileDistillConfidence;
+  addressingStyle?: string;
+  communicationTips?: string[];
+  groupRole?: string;
+  myRoleInGroup?: string;
+  replyPolicyHint?: string;
+  keyMembers?: ContactProfileKeyMember[];
 }
 
 export interface ContactProfileRecord {
   id: number;
   chatId: string;
+  openId: string;
   contactName: string;
   chatType: CopilotChatType;
   relationship: string;
   tonePreference: string;
   notes: string;
+  autoRelationship: string;
+  autoTonePreference: string;
+  autoSummary: string;
+  profileMeta: ContactProfileMeta;
+  autoDistillEnabled: boolean;
+  pinnedForDistill: boolean;
+  lastDistilledAt: string;
+  lastDistilledMsgTs: number;
+  distillVersion: number;
+  distillMessageCount: number;
+  distillError: string;
   sampleCount: number;
   lastInteractionAt: string;
   updatedAt: string;
+}
+
+export interface ProfileDistillCandidateChat {
+  chatId: string;
+  name: string;
+  chatType: CopilotChatType;
+  openId: string;
+  external: boolean;
+  isMuted: boolean;
+  isIgnored: boolean;
+  profileId: number | null;
+  hasAutoProfile: boolean;
+  pinnedForDistill: boolean;
+  autoDistillEnabled: boolean;
+  lastDistilledAt: string;
+  sampleCount: number;
+}
+
+export interface ProfileDistillTargetInput {
+  chatId: string;
+  contactName?: string;
+  chatType: CopilotChatType;
+  openId?: string;
+}
+
+export type ProfileDistillItemStatus =
+  | "pending"
+  | "fetching"
+  | "distilling"
+  | "done"
+  | "skipped"
+  | "failed";
+
+export interface ProfileDistillItemResult {
+  chatId: string;
+  contactName: string;
+  chatType: CopilotChatType;
+  status: ProfileDistillItemStatus;
+  profileId?: number;
+  fetchedMessages: number;
+  validMessages: number;
+  importedSamples: number;
+  confidence?: ProfileDistillConfidence;
+  summaryPreview?: string;
+  reason?: string;
+  error?: string;
+}
+
+export interface ProfileDistillJobView {
+  jobId: string;
+  trigger: "manual_cold_start" | "manual_single" | "manual_scheduled" | "scheduled";
+  mode: ProfileDistillMode;
+  lookbackDays: number;
+  status: "running" | "completed" | "cancelled" | "failed";
+  total: number;
+  completed: number;
+  succeeded: number;
+  skipped: number;
+  failed: number;
+  currentChatName: string;
+  currentStage: "idle" | "fetching" | "distilling";
+  startedAt: string;
+  finishedAt: string | null;
+  message: string;
+  items: ProfileDistillItemResult[];
 }
 
 export interface MemoryStats {
@@ -552,6 +755,8 @@ export interface MemoryStats {
   openCommitments: number;
   doneCommitments: number;
   totalContacts: number;
+  distilledContacts?: number;
+  pinnedContacts?: number;
   totalSamples: number;
   totalProjects: number;
   todayMemories: number;
@@ -627,6 +832,7 @@ export interface ProjectInvestigationResult {
   ok: boolean;
   engineUsed: string;
   projectsInspected: Array<{ id: number; name: string; rootPath: string }>;
+  hasClearAnswer?: boolean;
   summary: string;
   analysis: string;
   locations: ProjectInvestigationLocation[];
@@ -644,6 +850,22 @@ export interface FeishuCalendarEventItem {
   isAllDay: boolean;
   location: string;
   status: string;
+}
+
+export interface NetworkProbeSuggestion {
+  kind: NetworkProbeKind;
+  target: string;
+  label: string;
+}
+
+export interface NetworkProbeResult {
+  ok: boolean;
+  kind: NetworkProbeKind;
+  target: string;
+  summary: string;
+  detail: string;
+  durationMs: number;
+  error?: string;
 }
 
 export interface MorningBriefingPayload {
@@ -672,6 +894,23 @@ export interface AiCommandChangedFile {
   wasPreExistingDirty?: boolean;
 }
 
+export interface AiActionPlanChange {
+  item: string;
+  before?: string;
+  after: string;
+  reason?: string;
+}
+
+export interface AiActionPlan {
+  title: string;
+  targetSummary: string;
+  riskLevel: AiActionRiskLevel;
+  toolHint: string;
+  changes: AiActionPlanChange[];
+  executionSteps: string[];
+  warnings: string[];
+}
+
 export interface AiCommandRecord {
   id: number;
   feishuMessageId: string;
@@ -688,6 +927,7 @@ export interface AiCommandRecord {
   linkedSenderName: string;
   rawText: string;
   instruction: string;
+  taskMode: AiCommandTaskMode;
   engine: AiCommandEngine;
   commitMode: AiCommandCommitMode;
   directCommitRequested: boolean;
@@ -704,6 +944,13 @@ export interface AiCommandRecord {
   suggestedChatReply: string;
   changedFiles: AiCommandChangedFile[];
   diffPreview: string;
+  actionPlan: AiActionPlan | null;
+  actionExecuted: boolean;
+  actionUserNote: string;
+  actionExecutionResult: string;
+  agentSessionId: string;
+  turnCount: number;
+  progressLog: string;
   commitHash: string;
   pushed: boolean;
   replySent: boolean;
@@ -744,4 +991,115 @@ export interface BackupRestoreResult {
   importedContacts: number;
   importedSamples: number;
   configUpdated: boolean;
+}
+
+export interface ResolvedLinkSummary {
+  url: string;
+  normalizedUrl: string;
+  title: string;
+  sourceType: string;
+  summary: string;
+  keyPoints: string[];
+  actionItems: string[];
+  toolUsed: string;
+  engine: "codex_cli" | "agy_cli" | "cache";
+  cached: boolean;
+  ok: boolean;
+  error?: string;
+  resolvedAt: string;
+}
+
+export type DraftRefineMode = "auto" | "investigate" | "resolve_links" | "net_probe" | "rewrite";
+
+export interface DraftRefineResult {
+  draft: CopilotDraftRecord;
+  action: Exclude<DraftRefineMode, "auto">;
+  summaryNote: string;
+  projectsInspected?: string[];
+  error?: string;
+}
+
+export interface MeegoProposalEvidence {
+  kind: "code" | "vcs" | "doc" | "comment" | "field";
+  summary: string;
+  ref?: string;
+}
+
+export interface MeegoProposalRecord {
+  id: number;
+  projectKey: string;
+  projectName: string;
+  projectSimpleName: string;
+  workItemId: string;
+  workItemType: string;
+  workItemTypeName: string;
+  workItemName: string;
+  workItemStatus: string;
+  workItemUrl: string;
+  relation: MeegoRelation;
+  nodeNames: string[];
+  priority: string;
+  sourceFingerprint: string;
+  confidence: MeegoConfidence;
+  hasClearConclusion: boolean;
+  riskFlags: string[];
+  summary: string;
+  analysis: string;
+  evidences: MeegoProposalEvidence[];
+  suggestedComment: string;
+  editedComment: string;
+  status: MeegoProposalStatus;
+  cardMessageId: string;
+  publishedCommentId: string;
+  publishedAt: string | null;
+  notifiedAt: string | null;
+  engineUsed: string;
+  durationMs: number;
+  errorMessage: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface MeegoProposalCounts {
+  total: number;
+  pending: number;
+  published: number;
+  dismissed: number;
+  skipped: number;
+  failed: number;
+}
+
+export interface MeegoStatusResponse {
+  plugin: PluginInfo | null;
+  cliAvailable: boolean;
+  authenticated: boolean;
+  authMessage: string;
+  endpoint: string;
+  userName: string;
+  userKey: string;
+  inScheduleWindow: boolean;
+  systemIdleMinutes: number | null;
+  running: boolean;
+  lastRunAt: string | null;
+  lastRunSummary: string;
+  todayAnalyzed: number;
+  counts: MeegoProposalCounts;
+}
+
+export interface MeegoScanRunResult {
+  ok: boolean;
+  dryRun: boolean;
+  scannedAssigned: number;
+  scannedWatched: number;
+  candidatesTotal: number;
+  inspectedCount: number;
+  analyzedCount: number;
+  deepInvestigatedCount: number;
+  proposalsCreated: number;
+  skippedCount: number;
+  notifiedCount: number;
+  stoppedReason?: string;
+  proposals: MeegoProposalRecord[];
+  message: string;
+  error?: string;
 }

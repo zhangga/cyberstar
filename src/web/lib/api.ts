@@ -13,25 +13,38 @@ import type {
   CyberStarBackupPayload,
   DaemonServiceStatus,
   DeviceAuthSessionView,
+  DraftRefineMode,
+  DraftRefineResult,
   EventRecord,
   EventStats,
   FeishuCalendarEventItem,
   FeishuWebSenderStatus,
   LocalProjectRecord,
+  MeegoProposalCounts,
+  MeegoProposalRecord,
+  MeegoScanRunResult,
+  MeegoStatusResponse,
   MemoryCategory,
   MemoryRecapPayload,
   MemoryRecord,
   MemoryStats,
   MemoryStatus,
   MorningBriefingPayload,
+  NetworkProbeKind,
+  NetworkProbeResult,
   OverviewResponse,
   PluginInfo,
   PreferredEditor,
+  ProfileDistillCandidateChat,
+  ProfileDistillJobView,
+  ProfileDistillMode,
+  ProfileDistillTargetInput,
   ProjectCodeSearchHit,
   ProjectInvestigationEngine,
   ProjectInvestigationResult,
   ProjectMatchHit,
   ReplySampleRecord,
+  ResolvedLinkSummary,
   SafeAppConfig,
   SafeFeishuUserAuthStatus,
   Urgency,
@@ -330,6 +343,41 @@ export const api = {
         body: JSON.stringify(opts),
       },
     ),
+  probeCopilotDraft: (
+    id: number,
+    opts: { kind?: NetworkProbeKind; target?: string } = {},
+  ) =>
+    request<{ ok: boolean; draft: CopilotDraftRecord; probe: NetworkProbeResult }>(
+      `/api/copilot/drafts/${id}/probe`,
+      {
+        method: "POST",
+        body: JSON.stringify(opts),
+      },
+    ),
+  resolveCopilotDraftLinks: (
+    id: number,
+    opts: { forceRefresh?: boolean } = {},
+  ) =>
+    request<{
+      ok: boolean;
+      draft: CopilotDraftRecord;
+      results: ResolvedLinkSummary[];
+      engineUsed: string;
+      resolvedCount: number;
+      fromCacheCount: number;
+      error?: string;
+    }>(`/api/copilot/drafts/${id}/resolve-links`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
+  refineCopilotDraft: (
+    id: number,
+    opts: { instruction?: string; projectIds?: number[]; mode?: DraftRefineMode } = {},
+  ) =>
+    request<{ ok: boolean } & DraftRefineResult>(`/api/copilot/drafts/${id}/refine`, {
+      method: "POST",
+      body: JSON.stringify(opts),
+    }),
 
   getDaemonServiceStatus: () =>
     request<{ ok: boolean; service: DaemonServiceStatus }>("/api/system/service"),
@@ -398,18 +446,35 @@ export const api = {
     request<{ ok: boolean; stats: MemoryStats }>(`/api/memory/items/${id}`, {
       method: "DELETE",
     }),
-  listMemoryContacts: (search = "", opts?: { signal?: AbortSignal }) => {
-    const q = search.trim() ? `?search=${encodeURIComponent(search.trim())}` : "";
-    return request<{ items: ContactProfileRecord[] }>(`/api/memory/contacts${q}`, {
+  listMemoryContacts: (
+    search = "",
+    opts?: {
+      signal?: AbortSignal;
+      chatType?: CopilotChatType | "all";
+      pinnedOnly?: boolean;
+      distilledOnly?: boolean;
+    },
+  ) => {
+    const q = new URLSearchParams();
+    if (search.trim()) q.set("search", search.trim());
+    if (opts?.chatType && opts.chatType !== "all") q.set("chatType", opts.chatType);
+    if (opts?.pinnedOnly) q.set("pinnedOnly", "1");
+    if (opts?.distilledOnly) q.set("distilledOnly", "1");
+    const qs = q.toString();
+    return request<{ items: ContactProfileRecord[] }>(`/api/memory/contacts${qs ? `?${qs}` : ""}`, {
       signal: opts?.signal,
     });
   },
   upsertMemoryContact: (payload: {
+    chatId?: string;
+    openId?: string;
     contactName: string;
     chatType?: CopilotChatType;
     relationship?: string;
     tonePreference?: string;
     notes?: string;
+    autoDistillEnabled?: boolean;
+    pinnedForDistill?: boolean;
   }) =>
     request<{ ok: boolean; item: ContactProfileRecord }>("/api/memory/contacts", {
       method: "POST",
@@ -420,9 +485,13 @@ export const api = {
     patch: Partial<{
       contactName: string;
       chatType: CopilotChatType;
+      openId: string;
       relationship: string;
       tonePreference: string;
       notes: string;
+      autoDistillEnabled: boolean;
+      pinnedForDistill: boolean;
+      clearAutoProfile: boolean;
     }>,
   ) =>
     request<{ ok: boolean; item: ContactProfileRecord }>(`/api/memory/contacts/${id}`, {
@@ -431,6 +500,52 @@ export const api = {
     }),
   deleteMemoryContact: (id: number) =>
     request<{ ok: boolean }>(`/api/memory/contacts/${id}`, { method: "DELETE" }),
+  listProfileDistillCandidates: (
+    params: {
+      types?: CopilotChatType[];
+      query?: string;
+      includeMuted?: boolean;
+    } = {},
+    opts?: { signal?: AbortSignal },
+  ) => {
+    const q = new URLSearchParams();
+    if (params.types && params.types.length > 0) q.set("types", params.types.join(","));
+    if (params.query?.trim()) q.set("query", params.query.trim());
+    if (params.includeMuted === false) q.set("includeMuted", "0");
+    const qs = q.toString();
+    return request<{ ok: boolean; items: ProfileDistillCandidateChat[]; error?: string }>(
+      `/api/memory/profiles/candidates${qs ? `?${qs}` : ""}`,
+      { signal: opts?.signal },
+    );
+  },
+  getProfileDistillStatus: (opts?: { signal?: AbortSignal }) =>
+    request<{ ok: boolean; running: boolean; job: ProfileDistillJobView | null }>(
+      "/api/memory/profiles/distill/status",
+      { signal: opts?.signal },
+    ),
+  startProfileDistill: (payload: {
+    targets: ProfileDistillTargetInput[];
+    mode: ProfileDistillMode;
+    lookbackDays?: number;
+    maxMessages?: number;
+    pinSelected?: boolean;
+    importSamples?: boolean;
+    enableAutoDistill?: boolean;
+  }) =>
+    request<{ ok: boolean; job: ProfileDistillJobView }>("/api/memory/profiles/distill", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  runScheduledProfileDistillNow: () =>
+    request<{ ok: boolean; job: ProfileDistillJobView | null; message: string }>(
+      "/api/memory/profiles/distill/scheduled-now",
+      { method: "POST" },
+    ),
+  cancelProfileDistill: () =>
+    request<{ ok: boolean; cancelled: boolean; job: ProfileDistillJobView | null }>(
+      "/api/memory/profiles/distill/cancel",
+      { method: "POST" },
+    ),
   listMemorySamples: (contactName = "", opts?: { signal?: AbortSignal }) => {
     const q = contactName.trim() ? `?contactName=${encodeURIComponent(contactName.trim())}` : "";
     return request<{ items: ReplySampleRecord[] }>(`/api/memory/samples${q}`, {
@@ -465,15 +580,19 @@ export const api = {
   previewMemoryRecall: (payload: {
     chatName?: string;
     chatType?: CopilotChatType;
+    senderId?: string;
     senderName?: string;
     messageText?: string;
   }) =>
     request<{
       ok: boolean;
       promptBlock: string;
+      projectAgentsContext?: string;
+      agentsGuideProjects?: string[];
       usedSamples: number;
       usedMemories: number;
       contactProfile: ContactProfileRecord | null;
+      speakerProfile: ContactProfileRecord | null;
       matchedProjects: ProjectMatchHit[];
       projectHint: string;
     }>("/api/memory/recall-preview", {
@@ -592,6 +711,7 @@ export const api = {
     rawText: string;
     projectId?: number;
     linkedDraftId?: number;
+    taskMode?: "auto" | "code" | "action";
     chatName?: string;
     sendCard?: boolean;
     dryRun?: boolean;
@@ -599,6 +719,21 @@ export const api = {
     request<{ ok: boolean; item: AiCommandRecord }>("/api/ai-commands/run", {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+  executeAiCommandAction: (id: number, payload: { userNote?: string } = {}) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/execute-action`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  replanAiCommandAction: (id: number, payload: { userNote?: string } = {}) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/replan`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  followupAiCommand: (id: number, message: string) =>
+    request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/followup`, {
+      method: "POST",
+      body: JSON.stringify({ message }),
     }),
   commitAiCommand: (id: number, payload: { commitMessage?: string; push?: boolean } = {}) =>
     request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/commit`, {
@@ -648,4 +783,81 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
+
+  // ---- Meego Proactive Agent ----
+
+  getMeegoStatus: (refresh = false) =>
+    request<MeegoStatusResponse>(`/api/meego/status${refresh ? "?refresh=1" : ""}`),
+
+  listMeegoProposals: (params: { status?: string; relation?: string; limit?: number } = {}) => {
+    const q = new URLSearchParams();
+    if (params.status && params.status !== "all") q.set("status", params.status);
+    if (params.relation && params.relation !== "all") q.set("relation", params.relation);
+    if (params.limit) q.set("limit", String(params.limit));
+    return request<{ items: MeegoProposalRecord[]; counts: MeegoProposalCounts }>(
+      `/api/meego/proposals?${q.toString()}`,
+    );
+  },
+
+  runMeegoScan: (
+    payload: {
+      dryRun?: boolean;
+      notifyNow?: boolean;
+      forceReanalyze?: boolean;
+      maxItems?: number;
+    } = {},
+  ) =>
+    request<MeegoScanRunResult>("/api/meego/scan", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  deliverMeegoDigest: (limit?: number) =>
+    request<{
+      ok: boolean;
+      delivered: number;
+      digestCardMessageId: string;
+      message: string;
+      error?: string;
+    }>("/api/meego/deliver", {
+      method: "POST",
+      body: JSON.stringify({ ...(limit ? { limit } : {}) }),
+    }),
+
+  publishMeegoProposal: (
+    id: number,
+    payload: { comment?: string; dryRun?: boolean } = {},
+  ) =>
+    request<{
+      ok: boolean;
+      proposal: MeegoProposalRecord | null;
+      commentId: string;
+      finalComment: string;
+      error?: string;
+    }>(`/api/meego/proposals/${id}/publish`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  dismissMeegoProposal: (id: number) =>
+    request<{ ok: boolean; proposal: MeegoProposalRecord }>(
+      `/api/meego/proposals/${id}/dismiss`,
+      { method: "POST" },
+    ),
+
+  notifyMeegoProposal: (id: number) =>
+    request<{ ok: boolean; cardMessageId: string; error?: string }>(
+      `/api/meego/proposals/${id}/notify`,
+      { method: "POST" },
+    ),
+
+  deleteMeegoProposal: (id: number) =>
+    request<{ ok: boolean }>(`/api/meego/proposals/${id}`, { method: "DELETE" }),
+
+  clearMeegoProposals: (status?: string) => {
+    const q = status && status !== "all" ? `?status=${encodeURIComponent(status)}` : "";
+    return request<{ ok: boolean; deleted: number }>(`/api/meego/proposals${q}`, {
+      method: "DELETE",
+    });
+  },
 };

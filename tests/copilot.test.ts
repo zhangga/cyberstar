@@ -201,7 +201,7 @@ describe("Feishu Copilot (Phase 2)", () => {
 
       const updated = rt.storage.getCopilotDraft(simJson.draft.id)!;
       expect(updated.status).toBe("sent");
-      expect(updated.editedReply).toBe("收到，10 分钟后给你确认结果！");
+      expect(updated.editedReply).toBe("收到，10 分钟后给你确认结果！\n[AI 生成]");
 
       // Simulate draft #2 and dismiss via card callback
       const sim2 = await rt.copilot.simulateIncomingMessage({
@@ -410,7 +410,7 @@ describe("Feishu Copilot (Phase 2)", () => {
         expect.objectContaining({
           chatId: "oc_p2p_1",
           chatName: "产品小王",
-          text: "马上确认！",
+          text: "马上确认！\n[AI 生成]",
         }),
       );
       expect(sent.status).toBe("sent");

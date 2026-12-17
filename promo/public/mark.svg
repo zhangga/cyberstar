@@ -1,0 +1,72 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+  <title>CyberStar Transparent Emblem Mark (V2 Simplified)</title>
+  <defs>
+    <linearGradient id="csm2-c-grad" x1="16%" y1="12%" x2="84%" y2="88%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="36%" stop-color="#38BDF8" />
+      <stop offset="70%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#7C6BF5" />
+    </linearGradient>
+
+    <linearGradient id="csm2-c-sheen" x1="12%" y1="10%" x2="68%" y2="78%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
+      <stop offset="48%" stop-color="#A5F3FC" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0" />
+    </linearGradient>
+
+    <linearGradient id="csm2-q-tl" x1="15%" y1="15%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="csm2-q-tr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="csm2-q-bl" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    <linearGradient id="csm2-q-br" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+
+    <radialGradient id="csm2-core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88" />
+      <stop offset="55%" stop-color="#BAE6FD" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="csm2-node" cx="32%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#E0F7FF" />
+      <stop offset="36%" stop-color="#22D3EE" />
+      <stop offset="76%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </radialGradient>
+  </defs>
+
+  <!-- 1. Sleek Minimal C-Shaped Orbital Arc -->
+  <path
+    d="M 345.3 133.0 A 152 152 0 1 0 390.2 327.4"
+    stroke="url(#csm2-c-grad)"
+    stroke-width="33"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 336 120 A 164 164 0 0 0 102 310"
+    stroke="url(#csm2-c-sheen)"
+    stroke-width="3.6"
+    stroke-linecap="round"
+  />
+
+  <!-- 2. Pure Concave 4-Point Polar Star -->
+  <path d="M 256 142 C 245 215 215 245 142 256 L 256 256 Z" fill="url(#csm2-q-tl)" />
+  <path d="M 256 142 C 267 215 297 245 370 256 L 256 256 Z" fill="url(#csm2-q-tr)" />
+  <path d="M 142 256 C 215 267 245 297 256 370 L 256 256 Z" fill="url(#csm2-q-bl)" />
+  <path d="M 370 256 C 297 267 267 297 256 370 L 256 256 Z" fill="url(#csm2-q-br)" />
+  <circle cx="256" cy="256" r="32" fill="url(#csm2-core)" />
+
+  <!-- 3. Single Luminous Converging Signal Orb -->
+  <circle cx="406" cy="188" r="21" fill="url(#csm2-node)" />
+  <circle cx="399.5" cy="181.5" r="5.5" fill="#FFFFFF" opacity="0.88" />
+</svg>

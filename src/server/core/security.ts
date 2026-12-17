@@ -320,6 +320,77 @@ export function originsMatch(urlA: string, urlB: string): boolean {
 }
 
 /**
+ * Locate a genuine standalone `node.exe` on Windows when unwrapping npm `.cmd` shims.
+ * Critically, inside packaged Electron (`CyberStar.exe`), `process.execPath` is the Electron GUI app
+ * (which enforces single-instance lock and immediately quits with empty stdout if spawned as Node).
+ */
+export function resolveWindowsNodeBinary(
+  cmdDir: string,
+  opts: {
+    pathEnv?: string;
+    execPath?: string;
+    isElectron?: boolean;
+    existsSync?: (p: string) => boolean;
+    isFileSync?: (p: string) => boolean;
+  } = {},
+): string | null {
+  const checkFile = (candidate: string): boolean => {
+    if (!candidate) return false;
+    try {
+      if (opts.isFileSync) return opts.isFileSync(candidate);
+      if (opts.existsSync) return opts.existsSync(candidate);
+      return fs.existsSync(candidate) && fs.statSync(candidate).isFile();
+    } catch {
+      return false;
+    }
+  };
+
+  // 1) Sibling node.exe next to the `.cmd` shim (mirrors npm's own shim logic)
+  if (cmdDir) {
+    const sibling = path.join(cmdDir, "node.exe");
+    if (checkFile(sibling)) return sibling;
+  }
+
+  // 2) Search PATH for node.exe
+  const pathEnv = opts.pathEnv ?? process.env.PATH ?? "";
+  const pathDirs = pathEnv
+    .split(";")
+    .map((d) => d.trim().replace(/^"|"$/g, ""))
+    .filter(Boolean);
+  for (const dir of pathDirs) {
+    const candidate = path.join(dir, "node.exe");
+    if (checkFile(candidate)) return candidate;
+  }
+
+  // 3) Common Windows Node.js installation paths (in case Electron GUI PATH is minimal)
+  const commonCandidates = [
+    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, "nodejs", "node.exe") : "",
+    process.env["ProgramFiles(x86)"]
+      ? path.join(process.env["ProgramFiles(x86)"], "nodejs", "node.exe")
+      : "",
+    process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, "node.exe") : "",
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, "Volta", "bin", "node.exe")
+      : "",
+    process.env.LOCALAPPDATA
+      ? path.join(process.env.LOCALAPPDATA, "Programs", "nodejs", "node.exe")
+      : "",
+  ];
+  for (const candidate of commonCandidates) {
+    if (candidate && checkFile(candidate)) return candidate;
+  }
+
+  // 4) Use process.execPath ONLY when running under genuine Node.js (never Electron GUI binary)
+  const isElectron = opts.isElectron ?? Boolean("electron" in process.versions);
+  const execPath = opts.execPath ?? process.execPath;
+  if (!isElectron && path.basename(execPath).toLowerCase() === "node.exe" && checkFile(execPath)) {
+    return execPath;
+  }
+
+  return null;
+}
+
+/**
  * On Windows, resolve a command name or `.cmd` shim directly to an `.exe` or
  * `node.exe <entry.js>` when possible so we never invoke `cmd.exe /c` on untrusted args.
  */
@@ -381,11 +452,14 @@ export function resolveWindowsExecutable(command: string): {
       if (jsMatch?.[1]) {
         const entryJs = path.resolve(dir, jsMatch[1]);
         if (fs.existsSync(entryJs)) {
-          return {
-            command: process.execPath,
-            prefixArgs: [entryJs],
-            needsCmdShell: false,
-          };
+          const nodeBin = resolveWindowsNodeBinary(dir);
+          if (nodeBin) {
+            return {
+              command: nodeBin,
+              prefixArgs: [entryJs],
+              needsCmdShell: false,
+            };
+          }
         }
       }
       const exeMatch = content.match(/"%dp0%\\([^"\r\n]+\.exe)"/i);

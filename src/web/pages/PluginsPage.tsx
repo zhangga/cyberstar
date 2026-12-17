@@ -3,15 +3,18 @@ import { RotateCw } from "lucide-react";
 import type { OverviewResponse, SafeAppConfig } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Badge, STATUS_LABELS, Switch } from "../components/Badge";
+import { MeegoAgentPanel } from "../components/MeegoAgentPanel";
 
 export function PluginsPage({
   overview,
   config,
+  meegoSignal = 0,
   onReload,
   onToast,
 }: {
   overview: OverviewResponse | null;
   config: SafeAppConfig | null;
+  meegoSignal?: number;
   onReload: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
@@ -79,11 +82,11 @@ export function PluginsPage({
       <div>
         <h1 className="text-2xl font-bold tracking-tight">插件中心</h1>
         <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          模块化插件注册表：当前包含 Mac 微信通知监听与飞书消息 AI 副驾两个核心插件。
+          模块化插件注册表：包含 Mac 微信通知监听、飞书消息 AI 副驾与 Meego 主动式分析 Agent。
         </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-3">
         {plugins.map((p) => {
           const isPlanned = p.maturity === "planned";
           return (
@@ -149,6 +152,13 @@ export function PluginsPage({
           );
         })}
       </div>
+
+      <MeegoAgentPanel
+        config={config}
+        refreshSignal={meegoSignal}
+        onReload={onReload}
+        onToast={onToast}
+      />
 
       <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
         <h2 className="text-base font-semibold">Mac 微信通知监听参数</h2>
