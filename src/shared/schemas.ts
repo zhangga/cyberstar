@@ -98,9 +98,18 @@ export const COPILOT_OPTIONAL_SEND_SCOPES = [
   "im:message.reactions:write_only",
 ] as const;
 
+export const COPILOT_OPTIONAL_REACTION_SCOPES = [
+  "im:message.reactions:read",
+  "im:message.reactions:write_only",
+] as const;
+
 export const COPILOT_OPTIONAL_CALENDAR_SCOPES = [
   "calendar:calendar:readonly",
   "calendar:calendar.event:read",
+] as const;
+
+export const COPILOT_OPTIONAL_SEARCH_SCOPES = [
+  "search:message",
 ] as const;
 
 export {

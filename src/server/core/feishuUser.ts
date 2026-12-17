@@ -2,6 +2,9 @@ import crypto from "node:crypto";
 import * as lark from "@larksuiteoapi/node-sdk";
 import {
   COPILOT_OPTIONAL_CALENDAR_SCOPES,
+  COPILOT_OPTIONAL_REACTION_SCOPES,
+  COPILOT_OPTIONAL_SEARCH_SCOPES,
+  COPILOT_OPTIONAL_SEND_SCOPES,
   COPILOT_REQUIRED_USER_SCOPES,
   normalizeFeishuEmojiType,
   type AppUpgradeSessionView,
@@ -1450,10 +1453,12 @@ export class FeishuUserClient {
       canSendViaOpenApi: grantedSet.has("im:message.send_as_user"),
       canReactViaOpenApi:
         grantedSet.has("im:message.reactions:write_only") ||
-        grantedSet.has("im:message:write_only"),
+        grantedSet.has("im:message:write_only") ||
+        grantedSet.has("im:message"),
       canReadReactionsViaOpenApi:
         grantedSet.has("im:message.reactions:read") ||
-        grantedSet.has("im:message:readonly"),
+        grantedSet.has("im:message:readonly") ||
+        grantedSet.has("im:message"),
       canReadCalendarViaOpenApi:
         grantedSet.has("calendar:calendar.event:read") ||
         grantedSet.has("calendar:calendar:readonly") ||
@@ -1573,21 +1578,86 @@ export class FeishuUserClient {
     };
 
     this.pruneSessions();
-    // Try requesting core + optional read-only calendar scopes first; gracefully fall back
-    // to core-only scopes if the Feishu app hasn't enabled calendar scopes yet.
-    const desiredScopes = explicitScopes ?? [
-      ...COPILOT_REQUIRED_USER_SCOPES,
-      ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
-    ];
-    let attempt = await requestDevice(desiredScopes);
-    if (
-      !explicitScopes &&
-      (!attempt.resp.ok || !attempt.data.device_code) &&
-      String(attempt.data.error ?? attempt.data.error_description ?? attempt.data.msg ?? "")
+    const dedupe = (list: readonly string[]): string[] => Array.from(new Set(list));
+    const requiredList = dedupe(COPILOT_REQUIRED_USER_SCOPES);
+    const requiredSet = new Set(requiredList);
+    const isScopeError = (a: {
+      resp: Response;
+      data: { device_code?: string; error?: string; error_description?: string; msg?: string };
+    }): boolean =>
+      (!a.resp.ok || !a.data.device_code) &&
+      String(a.data.error ?? a.data.error_description ?? a.data.msg ?? "")
         .toLowerCase()
-        .includes("scope")
-    ) {
-      attempt = await requestDevice([...COPILOT_REQUIRED_USER_SCOPES]);
+        .includes("scope");
+
+    const triedKeys = new Set<string>();
+    const tryScopes = async (reqScopes: string[]) => {
+      const normalized = dedupe(reqScopes);
+      triedKeys.add(normalized.join(" "));
+      return requestDevice(normalized);
+    };
+
+    // Try requesting core + all optional user scopes first; if the Feishu app hasn't enabled
+    // some optional scopes yet, strip mentioned/unsupported optional scopes and gracefully fall back.
+    const desiredScopes = explicitScopes
+      ? dedupe(explicitScopes)
+      : dedupe([
+          ...COPILOT_REQUIRED_USER_SCOPES,
+          ...COPILOT_OPTIONAL_SEND_SCOPES,
+          ...COPILOT_OPTIONAL_REACTION_SCOPES,
+          ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+          ...COPILOT_OPTIONAL_SEARCH_SCOPES,
+        ]);
+
+    let attempt = await tryScopes(desiredScopes);
+
+    if (!explicitScopes && isScopeError(attempt)) {
+      // 1) If Feishu explicitly names rejected optional scopes in the error payload, strip them first.
+      let pruned = [...attempt.reqScopes];
+      while (isScopeError(attempt)) {
+        const errText = String(
+          attempt.data.error_description ?? attempt.data.msg ?? attempt.data.error ?? "",
+        ).toLowerCase();
+        const nextPruned = pruned.filter(
+          (s) => requiredSet.has(s) || !errText.includes(s.toLowerCase()),
+        );
+        if (nextPruned.length === pruned.length) break;
+        pruned = nextPruned;
+        const key = pruned.join(" ");
+        if (triedKeys.has(key)) break;
+        attempt = await tryScopes(pruned);
+      }
+
+      // 2) Ordered fallbacks when Feishu returns a generic invalid_scope without naming specific scopes.
+      if (isScopeError(attempt)) {
+        const fallbackCandidates: string[][] = [
+          dedupe([
+            ...requiredList,
+            ...COPILOT_OPTIONAL_REACTION_SCOPES,
+            ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+            ...COPILOT_OPTIONAL_SEARCH_SCOPES,
+          ]),
+          dedupe([
+            ...requiredList,
+            ...COPILOT_OPTIONAL_REACTION_SCOPES,
+            ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+          ]),
+          dedupe([
+            ...requiredList,
+            ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+            ...COPILOT_OPTIONAL_SEARCH_SCOPES,
+          ]),
+          dedupe([...requiredList, ...COPILOT_OPTIONAL_CALENDAR_SCOPES]),
+          dedupe([...requiredList, ...COPILOT_OPTIONAL_SEARCH_SCOPES]),
+          requiredList,
+        ];
+        for (const candidate of fallbackCandidates) {
+          const key = candidate.join(" ");
+          if (triedKeys.has(key)) continue;
+          attempt = await tryScopes(candidate);
+          if (!isScopeError(attempt)) break;
+        }
+      }
     }
     const { resp, data, reqScopes: scopes } = attempt;
 
@@ -1782,13 +1852,21 @@ export class FeishuUserClient {
           signal: abortController.signal,
           addons: {
             scopes: {
-              tenant: ["im:message", "im:message:send_as_bot", "im:message:readonly"],
-              user: [
-                ...COPILOT_REQUIRED_USER_SCOPES,
-                "im:message.reactions:read",
-                "im:message.reactions:write_only",
-                ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+              tenant: [
+                "im:message",
+                "im:message:send_as_bot",
+                "im:message:readonly",
+                "contact:user.id:readonly",
+                "im:chat:readonly",
               ],
+              user: Array.from(
+                new Set([
+                  ...COPILOT_REQUIRED_USER_SCOPES,
+                  ...COPILOT_OPTIONAL_REACTION_SCOPES,
+                  ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
+                  ...COPILOT_OPTIONAL_SEARCH_SCOPES,
+                ]),
+              ),
             },
             events: {
               items: {

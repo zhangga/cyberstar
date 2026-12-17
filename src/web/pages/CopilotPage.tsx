@@ -1372,7 +1372,7 @@ export function CopilotPage({
                       >
                         {auth.canSearchMessagesViaOpenApi
                           ? "已授权（支持自动翻查既往结论/链接）"
-                          : "未开通（可选：需 search:message 权限）"}
+                          : "未开通（可选：一键补齐 search:message 后重新登录即可）"}
                       </span>
                     </div>
                     <div>
