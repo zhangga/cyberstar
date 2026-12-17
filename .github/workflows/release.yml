@@ -62,11 +62,17 @@ jobs:
           APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          if [[ "${{ github.event_name }}" == "push" ]] || [[ "${{ inputs.publish_release }}" == "true" ]]; then
-            npx electron-builder ${{ matrix.builder_flag }} --publish always
-          else
-            npx electron-builder ${{ matrix.builder_flag }} --publish never
+          extra_args=()
+          if [[ "${{ matrix.platform }}" == "mac" && -z "${CSC_LINK:-}" ]]; then
+            # Fall back to valid ad-hoc signing when no Developer ID certificate is configured,
+            # so Apple Silicon builds have a consistent bundle signature instead of a broken Electron one.
+            extra_args+=(-c.mac.identity=- -c.mac.hardenedRuntime=false)
           fi
+          publish_mode="never"
+          if [[ "${{ github.event_name }}" == "push" ]] || [[ "${{ inputs.publish_release }}" == "true" ]]; then
+            publish_mode="always"
+          fi
+          npx electron-builder ${{ matrix.builder_flag }} ${extra_args[@]+"${extra_args[@]}"} --publish "$publish_mode"
         shell: bash
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
