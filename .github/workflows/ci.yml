@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, codex/public-ready]
   pull_request:
     branches: [main]
 
@@ -11,11 +11,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
-      - run: node scripts/check-public-inputs.mjs
+      - run: node scripts/check-public-inputs.mjs --history
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build

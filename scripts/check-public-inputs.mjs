@@ -1,5 +1,7 @@
+import { execFileSync } from "node:child_process";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { checkPublicText, realIdShape } from "./public-content.mjs";
 
 // Run before npm ci, without third-party dependencies or network access.
 function report(location, problem) {
@@ -9,20 +11,51 @@ function report(location, problem) {
 
 // npm can substitute a configured mirror even for a lockfile pointing to npmjs.org.
 const registry = "https://registry.npmjs.org/";
-const registrySettings = readFileSync(".npmrc", "utf8").split("\n")
-  .map(line => line.trim())
-  .filter(line => /^(?:@[^:\s]+:)?registry\s*=/i.test(line));
-if (registrySettings.length !== 1 || registrySettings[0] !== `registry=${registry}`) {
-  report(".npmrc", "Keep the public npm registry as the only registry");
+function checkRegistry(file, text) {
+  const settings = text.split("\n").map(line => line.trim()).filter(line => line && !/^[#;]/.test(line));
+  if (settings.length !== 1 || settings[0] !== `registry=${registry}`) {
+    report(file, "Keep only the public npm registry in .npmrc");
+  }
 }
 
-for (const file of ["package-lock.json", "promo/package-lock.json"]) {
-  const { packages } = JSON.parse(readFileSync(file, "utf8"));
+function checkLock(file, text) {
+  const { packages } = JSON.parse(text);
   for (const [name, pkg] of Object.entries(packages)) {
     if (!name || (pkg.inBundle && !pkg.resolved)) continue;
     if (!pkg.resolved?.startsWith(registry)) {
-      report(`${file} (${name})`, "Expected an npmjs.org tarball URL");
+      report(file, "Expected an npmjs.org tarball URL");
+      break;
     }
+  }
+}
+
+const inputs = new Map([
+  [".npmrc", checkRegistry],
+  ["package-lock.json", checkLock],
+  ["promo/package-lock.json", checkLock],
+]);
+for (const [file, check] of inputs) check(file, readFileSync(file, "utf8"));
+
+// Walk only the ancestry being published, once per distinct blob. Other local branches
+// may intentionally use a different registry and must not be part of this check.
+if (process.argv.includes("--history")) {
+  const git = (...args) => execFileSync("git", args, { encoding: "utf8", maxBuffer: 16 * 1024 * 1024 });
+  if (git("rev-parse", "--is-shallow-repository").trim() !== "false") {
+    throw new Error("Full history required for --history");
+  }
+  const objects = git("rev-list", "--objects", "--full-history", "HEAD", "--", ...inputs.keys());
+  for (const row of objects.split("\n")) {
+    const [oid, path] = row.split(" ");
+    const check = inputs.get(path);
+    if (check) check(path + " (blob " + oid.slice(0, 10) + ")", git("cat-file", "blob", oid));
+  }
+}
+
+for (const dir of ["src", "public", "promo/src"]) {
+  for (const entry of readdirSync(dir, { recursive: true })) {
+    if (!/\.(?:tsx?|js|json|css|svg|html)$/.test(entry)) continue;
+    const file = join(dir, entry);
+    checkPublicText(file, readFileSync(file, "utf8"));
   }
 }
 
@@ -35,7 +68,6 @@ const fixtureHosts = new Set([
 ]);
 const fixtureDomain = /(?:^|\.)(?:example\.(?:com|net|org)|example|invalid|test)$/;
 const documentationIp = /^(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3}$/;
-const realIdShape = /\bIT\d{6,}\b|\buserKey["']?\s*:\s*["']\d{16,}|\btbl[a-z0-9]{13,}\b|(?:\bbase=|\/(?:base|docx|wiki|sheets)\/)[a-z0-9]{20,}|\/detail\/\d{9,}/i;
 // Chat samples can contain bare names or IP addresses without a URL scheme.
 const hostLiteral = /\bhttps?:\/\/[^\s"'`\\/?#<>()]+|\b(?:[a-z0-9-]+\.)+(?:com|net|org|cn|internal)\b|\b(?:\d{1,3}\.){3}\d{1,3}\b/gi;
 
