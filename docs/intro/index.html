@@ -1,0 +1,830 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#070a15">
+<meta name="description" content="CyberStar 是一个有记忆的开源 AI 个人助理，支持 Windows 和 macOS。了解数字记忆如何帮你安排一天、起草回复和跟进承诺。">
+<title>CyberStar AI 个人助理</title>
+<style>
+:root {
+  color-scheme: light;
+  --ink:#101e38;
+  --copy:#354862;
+  --muted:#566986;
+  --blue:#2855be;
+  --rule:#dce4f0;
+  --mist:#f3f7fd;
+  --night:#070a15;
+  --sky:#9ae7ff;
+  --page:min(1160px,86vw);
+  font-family:"Segoe UI Variable","PingFang SC","Microsoft YaHei",system-ui,sans-serif;
+  color:var(--ink);
+  font-size:17px;
+  scroll-behavior:smooth;
+  text-spacing-trim:space-first;
+  line-break:strict;
+}
+* {box-sizing:border-box}
+body,h1,h2,h3,p,dl,dd,figure,blockquote {margin:0}
+body {line-height:1.82;overflow-wrap:anywhere}
+body:has(dialog[open]) {overflow:hidden}
+button,a {font:inherit;color:inherit;-webkit-tap-highlight-color:transparent}
+button {cursor:pointer;padding:0;border:0;background:transparent;line-height:1.45}
+a {text-decoration-thickness:1px;text-underline-offset:4px;color:var(--blue)}
+a:hover {text-decoration-thickness:2px}
+:focus-visible {outline:3px solid #1a9aea;outline-offset:5px}
+button:focus-visible {border-radius:5px}
+img,video {display:block;max-width:100%;height:auto}
+svg {display:block;flex-shrink:0}
+p,dd {color:var(--copy);text-wrap:pretty}
+strong {color:var(--ink);font-weight:650}
+h1,h2,h3 {text-wrap:balance;line-height:1.38;letter-spacing:-.025em}
+h2 {font-size:clamp(30px,3vw,43px);font-weight:680}
+h3 {font-size:clamp(22px,1.9vw,28px);font-weight:650}
+code {font: .93em ui-monospace,Consolas,monospace}
+.wrap {width:var(--page);margin-inline:auto}
+.hero {isolation:isolate;position:relative;overflow:hidden;background:var(--night);color:white}
+.art {position:absolute;z-index:-1;inset:0;object-fit:contain;object-position:right bottom;width:100%;height:100%;mask-image:linear-gradient(to right,transparent 14%,black 40%)}
+.heroFrame {max-width:1640px;position:relative;margin:auto;min-height:clamp(600px,49vw,765px);display:grid;grid-template-rows:auto 1fr}
+nav,.brand,.links,.git,.primary,.playMark,.heroActions,.close,.filmHead,.filmTools,.chapters,.watch,.foot {display:flex;align-items:center}
+nav {height:92px;justify-content:space-between;gap:20px}
+nav a,.heroActions a,.foot>a {color:inherit;text-decoration:none}
+.brand {gap:3px;line-height:1;font-size:25px;font-weight:700;letter-spacing:-.75px}
+.brand svg {width:51px;height:51px;margin-left:-9px}
+.links {font-size:15px;font-weight:500;gap:clamp(24px,2.8vw,44px)}
+.links a:hover,.heroActions a:hover,.foot a:hover {color:var(--sky)}
+.git {gap:7px}
+.intro {align-self:center;padding-block:34px 84px}
+h1 {font-size:clamp(50px,4.7vw,76px);line-height:1.25;letter-spacing:.01em;font-weight:650}
+.intro p {font-size:clamp(17px,1.32vw,21px);text-wrap:balance;width:min(29em,48%);margin:26px 0 36px;line-height:1.85;color:#d3e5fc}
+.heroActions {gap:28px}
+.primary {gap:10px;padding:13px 22px;border-radius:30px;background:#f0f8ff;color:var(--ink);font-weight:650;font-size:16px;white-space:nowrap;transition:background-color .18s}
+.primary:hover {background:#b4f0ff}
+.playMark {justify-content:center}
+.primary small {color:#435775;font-size:14px;font-weight:500;font-variant-numeric:tabular-nums;padding-left:10px;border-left:1px solid #bdc9db}
+.heroActions a {display:inline-flex;gap:8px;align-items:center;font-size:16px}
+.section {padding-block:clamp(68px,7vw,108px)}
+.opening {max-width:45em;margin-bottom:54px}
+.opening p {margin-top:16px;font-size:18px}
+.opening .note,.note,figcaption {font-size:14px;color:var(--muted);line-height:1.75}
+.opening .note {margin-top:10px}
+.timeline {position:relative}
+.timeline:before {content:"";position:absolute;top:18px;bottom:0;left:7px;width:1px;background:linear-gradient(var(--blue),#9abdef 40%,#9abdef 85%,transparent)}
+.scene,.case {display:grid;grid-template-columns: .89fr 1.18fr;gap:clamp(42px,5vw,82px);align-items:start}
+.scene {position:relative;padding-left:43px}
+.scene+.scene {margin-top:74px}
+.scene:before {content:"";position:absolute;top:8px;left:0;width:15px;height:15px;box-shadow:0 0 0 5px #edf3ff;border-radius:50%;background:#376fe8;border:3px solid #fff;box-sizing:border-box}
+time {color:var(--blue);font-size:17px;font-variant-numeric:tabular-nums;letter-spacing:.03em;font-weight:650}
+.scene h3 {margin-top:7px}
+.prose :is(p,blockquote) {margin-top:16px}
+blockquote {font-weight:550;font-size:18px;color:var(--blue)}
+.prose .note {font-size:15px}
+figure {align-self:center;min-width:0}
+figure button {cursor:zoom-in;display:block;width:100%;border-radius:14px}
+figure img {border-radius:inherit;width:100%}
+figcaption {margin-top:12px;display:flex;align-items:baseline;gap:.65em;justify-content:center}
+figcaption svg {align-self:center}
+.scene figure button {box-shadow:0 18px 46px -18px #19365b32}
+.followup {display:grid;grid-template-columns:1fr 1fr;gap:6vw;margin-top:64px;border-top:1px solid var(--rule);padding-top:38px}
+.followup h3 {font-size:22px;margin-bottom:10px}
+.practice {background:var(--mist)}
+.practice .opening {margin-bottom:44px}
+.practice h3 {margin-bottom:16px}
+.pair {display:grid;grid-template-columns:repeat(2,1fr);gap:32px}
+.pair figure {margin-top:19px}
+.practice figure button {border-radius:8px;box-shadow:0 0 0 1px #dbe3ef;background:#fff;overflow:hidden}
+.pair article {display:flex;flex-direction:column}
+.pair p {flex:1}
+.context {font-size:15px;color:var(--muted);margin-top:25px;max-width:64em}
+.case {grid-template-columns:1fr 1fr;gap:56px;border-top:1px solid #d4dded;margin-top:50px;padding-top:50px}
+.case figure {width:100%}
+.case .context {margin-top:16px}
+.lookup {padding-bottom:0}
+.lookup-head {display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap}
+.watch {gap:9px;color:var(--blue);font-weight:600;font-size:15px}
+.watch:hover {text-decoration:underline;text-underline-offset:4px}
+.lookup-example {display:grid;grid-template-columns: .83fr 1.17fr;align-items:center;gap:clamp(28px,5vw,72px);margin:34px 0 38px}
+.sample-message {background:var(--mist);border:1px solid #e4eaf4;padding:24px 28px;border-radius:6px 20px 20px 20px}
+.sample-message blockquote {margin:10px 0 16px;color:var(--ink);font-weight:550;line-height:1.6;font-size:clamp(18px,1.54vw,22px)}
+.reaction {display:inline-flex;align-items:center;gap:8px;padding:4px 12px 4px 7px;border:1px solid #adc8ff;border-radius:20px;background:#e6efff;color:var(--blue);font-size:14px;line-height:1.3}
+.reaction b {font-weight:600}
+.lookup-example p+p {margin-top:12px}
+.lookup-note {border-top:1px solid var(--rule);padding-top:30px;margin-bottom:26px}
+.lookup h3 {margin-bottom:12px}
+.lookup figure button {border-radius:8px;overflow:hidden;box-shadow:0 0 0 1px var(--rule),0 14px 35px -22px #1e35644d}
+.lookup .case {align-items:center;grid-template-columns:1fr min(40%,435px);gap:clamp(45px,8vw,105px)}
+.lookup .case figure {max-width:435px}
+.lookup .case blockquote {margin:18px 0;border-left:3px solid #4c78d2;padding-left:16px}
+@media (max-width:820px) {
+  .lookup .case,.lookup-example {grid-template-columns:1fr;gap:24px}
+  .sample-message {max-width:500px}
+}
+@media (max-width:700px) {
+  .lookup-example {margin:24px 0 28px}
+  .sample-message {padding:18px 20px}
+  .lookup .case blockquote {font-size:16px}
+  .lookup .pair {gap:32px}
+  .watch {font-size:14px}
+}
+.reading {max-width:970px}
+dl {margin-top:35px}
+dl div {display:grid;grid-template-columns:13em auto;gap:36px;padding-block:22px;border-top:1px solid var(--rule)}
+dt {font-weight:650;font-size:18px}
+.start {padding-top:0}
+.start h2 {margin-bottom:36px}
+ol {padding:0;list-style:none;counter-reset:step;margin:0}
+li {position:relative;counter-increment:step;padding-left:58px}
+li+li {margin-top:30px}
+li:before {content:counter(step);background:#e7effe;color:var(--blue);border-radius:50%;position:absolute;top:1px;left:0;width:36px;line-height:36px;text-align:center;font-size:18px;font-weight:650}
+li h3 {font-size:21px;margin-bottom:7px}
+footer {background:#0b1429;color:white}
+.foot {gap:32px;justify-content:space-between;padding-block:44px}
+.foot p,.foot a {font-size:15px;color:#ceddf4}
+.foot a {color:var(--sky)}
+.foot>a {flex-shrink:0}
+dialog {background:transparent;padding:0;border:0;color:white;max-width:96vw;max-height:98dvh;overscroll-behavior:contain;overflow:auto}
+dialog::backdrop {background:#030714f5}
+.film {width:min(1140px,94vw)}
+.filmHead {justify-content:space-between;gap:18px;margin-bottom:12px}
+.filmHead h2 {font-size:20px}
+.filmHead small {font-size:14px;font-weight:400;color:#c1d2e8;letter-spacing:0;margin-left:.8em}
+.filmTools {gap:20px;font-size:15px}
+.close {gap:7px;justify-content:center;min-width:42px;min-height:42px}
+.filmTools button:hover,.close:hover {color:var(--sky)}
+video {width:100%;max-height:73dvh;margin:auto;background:#030510;object-fit:contain}
+video.vertical {width:auto;max-height:72dvh;aspect-ratio:9/16}
+video::cue {font-size:75%;background:#020a18c9}
+.chapters {justify-content:center;gap:4px 20px;flex-wrap:wrap;margin-top:14px}
+.chapters button {font-size:15px;color:#cddbf0;padding:7px 3px;display:flex;align-items:center;gap:8px}
+.chapters button:hover,.chapters [aria-current] {color:var(--sky);text-decoration:underline;text-underline-offset:6px}
+.chapters small {font-size:13px;font-variant-numeric:tabular-nums}
+#still {width:max-content}
+#still img {max-height:80dvh;max-width:94vw;margin:auto;border-radius:8px;object-fit:contain}
+#still .close {margin-left:auto}
+#still p {margin-top:14px;text-align:center;font-size:15px;color:#edf4ff;max-width:min(92vw,50em);margin-inline:auto}
+.compat {display:block;margin-top:19px;font-size:14px;color:#aec6e4}
+.memory {border-top:1px solid var(--rule)}
+.memory-head {display:flex;justify-content:space-between;align-items:center;gap:16px;margin-bottom:21px}
+.memory-head button {display:flex;align-items:center;gap:8px;color:var(--blue);font-weight:600;font-size:15px}
+.memory-head button:hover {text-decoration:underline;text-underline-offset:4px}
+.memory .opening {max-width:48em;margin-bottom:48px}
+.memory blockquote {font-size:clamp(20px,1.8vw,26px);line-height:1.6;margin:18px 0;font-weight:600}
+.memory-demo {display:grid;grid-template-columns: .84fr 1.25fr;gap:clamp(36px,5vw,78px);align-items:start}
+.memory-demo h3 {font-size:clamp(20px,1.6vw,24px);margin-bottom:8px}
+.memory-demo article+article {margin-top:28px}
+.memory-gallery {position:sticky;top:32px;min-width:0}
+.views {display:flex;justify-content:center;align-items:center;gap:clamp(15px,2.3vw,36px);margin-bottom:24px}
+.views button {font-size:16px;font-weight:560;min-height:42px;color:var(--muted);border-bottom:2px solid transparent}
+.views button[aria-pressed="true"],.views button:hover {color:var(--blue);border-color:currentColor}
+.memory-gallery figure button {box-shadow:0 18px 46px -18px #19365b32}
+.memory-gallery figure {min-height:0}
+.memory-gallery .note {margin-top:14px;text-align:center}
+@media (max-width:970px) {
+  .memory-demo {grid-template-columns:1fr 1.16fr}
+  .links {gap:15px}
+}
+@media (min-width:701px) and (max-width:900px) {
+  .links a[href="#privacy"] {display:none}
+}
+@media (max-width:820px) {
+  .memory-demo {display:flex;flex-direction:column;gap:28px}
+  .memory-gallery {width:100%;position:static}
+  .memory .opening {margin-bottom:32px}
+  .intro {padding:22px 0 52px}
+}
+@media (max-width:700px) {
+  .links a:not(.git):not([href="#start"]):not([href="#memory"]) {display:none}
+  .links a[href="#memory"] {display:inline}
+  .links a.git {display:none}
+  .views button {font-size:15px}
+  .views {gap:22px;margin-bottom:16px}
+  .compat {margin-top:15px;font-size:13px}
+  .memory-head button {font-size:14px}
+  .memory-head {flex-wrap:wrap}
+  .memory-demo article+article {margin-top:21px}
+}
+@media (max-width:360px) {
+  .views {gap:13px}
+}
+@media (min-width:1641px) {
+  .art {mask-image:linear-gradient(to right,transparent 18%,black 35%,black 88%,transparent)}
+}
+@media (max-width:1050px) {
+  :root {--page:89vw;font-size:16px}
+  .art {object-fit:cover;object-position:37% bottom}
+  .links {gap:18px}
+  .scene,.case {gap:36px;grid-template-columns:1fr 1.1fr}
+  .scene {padding-left:32px}
+  .scene+.scene {margin-top:60px}
+  .intro p {width:51%}
+  dl div {gap:12px;grid-template-columns:11.5em auto}
+}
+@media (max-width:820px) {
+  .scene {display:flex;flex-direction:column;gap:24px}
+  .case {grid-template-columns:1fr;gap:20px}
+  .case figure {max-width:607px}
+  .scene figure {width:min(100%,640px);align-self:flex-start}
+  .opening {margin-bottom:34px}
+  .art {object-position:44% bottom}
+  .intro p {width:52%}
+  .heroActions {gap:15px}
+  .heroActions a {font-size:15px}
+  .links {gap:14px}
+  h1 {font-size:5.9vw}
+  .intro {padding-bottom:64px}
+  .pair {gap:24px}
+}
+@media (max-width:700px) {
+  :root {--page:88vw}
+  nav {height:66px}
+  .links {font-size:14px}
+  .brand {font-size:21px}
+  .brand svg {width:44px;height:44px}
+  .heroFrame {min-height:0}
+  .art {height:clamp(306px,85vw,425px);top:29px;object-fit:cover;object-position:100% 50%;mask-image:linear-gradient(transparent,black 16%,black 87%,transparent)}
+  .intro {padding:clamp(266px,74vw,379px) 0 46px;text-align:center}
+  h1 {font-size:clamp(32px,8.3vw,45px);line-height:1.27}
+  h1 br {display:block}
+  .intro p {width:100%;font-size:16px;line-height:1.76;margin:16px auto 24px;max-width:26em;text-align:center;color:#d3e1f4}
+  .heroActions {justify-content:center}
+  .heroActions a {display:none}
+  .primary {padding:12px 20px;font-size:15px}
+  .section {padding-block:48px}
+  .opening p {font-size:16px}
+  h2 {font-size:28px;line-height:1.4}
+  h3 {font-size:21px}
+  .scene+.scene {margin-top:44px}
+  .scene {padding-left:23px}
+  .timeline:before {left:2px}
+  .scene:before {left:-5px}
+  .scene figure {width:var(--page);margin-left:-23px;z-index:1;background:white}
+  .prose .note,.context {font-size:14px}
+  .scene .prose :is(p,blockquote) {margin-top:13px}
+  .practice .opening {margin-bottom:29px}
+  .practice h3 {margin-bottom:10px}
+  .followup {grid-template-columns:1fr;gap:28px;margin-top:38px;padding-top:25px}
+  .pair,dl div {grid-template-columns:1fr}
+  .pair article {gap:0}
+  .case {margin-top:34px;padding-top:34px}
+  figure button {border-radius:9px}
+  figcaption {font-size:13px}
+  .start {padding-top:0}
+  dl {margin-top:22px}
+  dl div {gap:5px;padding:15px 0}
+  li {padding-left:42px}
+  li:before {width:30px;line-height:30px;font-size:16px}
+  li h3 {font-size:19px}
+  .foot {display:block;padding-block:32px}
+  .foot>a {display:inline-block;margin-top:12px}
+  .chapters {gap:0 13px}
+  .chapters button {font-size:13px;gap:5px}
+  .chapters small {font-size:12px}
+  .filmHead h2 {font-size:17px}
+  .filmHead small {display:none}
+  .filmTools {gap:9px;font-size:14px}
+  .close span {display:none}
+  video,video.vertical {max-height:66dvh}
+}
+@media (max-width:360px) {
+  .links a[href="#start"] {display:none}
+}
+@media (prefers-reduced-motion:reduce) {
+  :root {scroll-behavior:auto}
+  * {transition:none!important}
+}
+@media print {
+  :root {--page:100%;font-size:10.5pt}
+  nav,.heroActions,.art,.watch,.memory-head button,.views,dialog,.foot>a,figcaption svg {display:none}
+  .hero,footer,.practice {background:white}
+  .memory-gallery {position:static}
+  .memory-gallery figure[hidden] {display:block!important;margin-top:15pt}
+  .memory-demo {display:grid;gap:26pt}
+  body,body * {color:#112445!important;box-shadow:none!important}
+  .heroFrame {display:block;min-height:0}
+  .intro,.section,.foot {padding:12pt 0}
+  .intro p {width:100%;font-size:12pt;margin:12pt 0 0}
+  h1 {font-size:24pt}
+  h1 br {display:none}
+  h2 {font-size:18pt!important}
+  h3 {font-size:14pt!important}
+  .opening,.practice .opening {margin-bottom:16pt}
+  .opening p,.note,.prose .note,.context,blockquote,dt,figcaption,.foot p,.foot a {font-size:10pt}
+  .scene,.case,.pair {display:grid;grid-template-columns:1fr 1fr;gap:24pt;break-inside:avoid}
+  .scene+.scene,.case {margin-top:22pt}
+  .case {padding-top:18pt}
+  .timeline:before,.scene:before {display:none}
+  .scene,li {padding-left:0}
+  .scene figure {width:100%;margin:0;align-self:center}
+  dl div {grid-template-columns:12em auto;gap:1em;padding:10pt 0}
+  li:before {position:static;line-height:inherit;display:inline;margin-right:.5em}
+  li h3 {display:inline}
+  h2,h3 {break-after:avoid}
+  li,dl div,figure {break-inside:avoid}
+}
+</style>
+</head>
+<body>
+<header class="hero" id="top">
+  <div class="heroFrame">
+    <img class="art" src="media/star.jpg" alt="" fetchpriority="high">
+    <nav class="wrap" aria-label="页面导航">
+      <a class="brand" href="#top"><svg aria-hidden="true" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" fill="none">
+
+  <defs>
+    <linearGradient id="csm2-c-grad" x1="16%" y1="12%" x2="84%" y2="88%">
+      <stop offset="0%" stop-color="#22D3EE" />
+      <stop offset="36%" stop-color="#38BDF8" />
+      <stop offset="70%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#7C6BF5" />
+    </linearGradient>
+
+    <linearGradient id="csm2-c-sheen" x1="12%" y1="10%" x2="68%" y2="78%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
+      <stop offset="48%" stop-color="#A5F3FC" stop-opacity="0.28" />
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0" />
+    </linearGradient>
+
+    <linearGradient id="csm2-q-tl" x1="15%" y1="15%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#67E8F9" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+    <linearGradient id="csm2-q-tr" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#2563EB" />
+    </linearGradient>
+    <linearGradient id="csm2-q-bl" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#60A5FA" />
+      <stop offset="100%" stop-color="#3B82F6" />
+    </linearGradient>
+    <linearGradient id="csm2-q-br" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="100%" stop-color="#4F46E5" />
+    </linearGradient>
+
+    <radialGradient id="csm2-core" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.88" />
+      <stop offset="55%" stop-color="#BAE6FD" stop-opacity="0.32" />
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0" />
+    </radialGradient>
+
+    <radialGradient id="csm2-node" cx="32%" cy="28%" r="72%">
+      <stop offset="0%" stop-color="#E0F7FF" />
+      <stop offset="36%" stop-color="#22D3EE" />
+      <stop offset="76%" stop-color="#3B82F6" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </radialGradient>
+  </defs>
+
+  <!-- 1. Sleek Minimal C-Shaped Orbital Arc -->
+  <path
+    d="M 345.3 133.0 A 152 152 0 1 0 390.2 327.4"
+    stroke="url(#csm2-c-grad)"
+    stroke-width="33"
+    stroke-linecap="round"
+  />
+  <path
+    d="M 336 120 A 164 164 0 0 0 102 310"
+    stroke="url(#csm2-c-sheen)"
+    stroke-width="3.6"
+    stroke-linecap="round"
+  />
+
+  <!-- 2. Pure Concave 4-Point Polar Star -->
+  <path d="M 256 142 C 245 215 215 245 142 256 L 256 256 Z" fill="url(#csm2-q-tl)" />
+  <path d="M 256 142 C 267 215 297 245 370 256 L 256 256 Z" fill="url(#csm2-q-tr)" />
+  <path d="M 142 256 C 215 267 245 297 256 370 L 256 256 Z" fill="url(#csm2-q-bl)" />
+  <path d="M 370 256 C 297 267 267 297 256 370 L 256 256 Z" fill="url(#csm2-q-br)" />
+  <circle cx="256" cy="256" r="32" fill="url(#csm2-core)" />
+
+  <!-- 3. Single Luminous Converging Signal Orb -->
+  <circle cx="406" cy="188" r="21" fill="url(#csm2-node)" />
+  <circle cx="399.5" cy="181.5" r="5.5" fill="#FFFFFF" opacity="0.88" />
+</svg>CyberStar</a>
+      <div class="links">
+        <a href="#day">助理的一天</a>
+        <a href="#memory">数字记忆</a>
+        <a href="#cases">真实案例</a>
+        <a href="#privacy">数据与隐私</a>
+        <a href="#start">开始使用</a>
+        <a class="git" href="https://github.com/zhangga/cyberstar">GitHub <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19 19 5M6 5h13v13"/></svg></a>
+      </div>
+    </nav>
+    <div class="intro wrap">
+      <h1>一个有记忆的<br>AI 个人助理</h1>
+      <p>早上打开 CyberStar 的简报，今天的日程、待办和需要回复的消息一目了然。有人问起进度，它能找出你们上次的约定，按你的语气拟好回复。你确认后，它还能帮你更新表格、给工单补上评论。</p>
+      <div class="heroActions">
+        <button class="primary" data-play="0" aria-haspopup="dialog"><span class="playMark"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.3 21 12 6 20.7Z" fill="currentColor" stroke-linejoin="round" stroke-width="1.5"/></svg></span>播放《点亮你的星》<small>00:56</small></button>
+        <a href="#memory">了解数字记忆 <svg aria-hidden="true" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3v17m-7-7 7 7 7-7"/></svg></a>
+      </div>
+      <small class="compat">记忆保存在本机，支持 Windows 和 macOS</small>
+    </div>
+  </div>
+</header>
+<main>
+  <section id="day" class="wrap section">
+    <div class="opening">
+      <h2>个人助理的一天</h2>
+      <p>林夏约你下午三点参加评审。你在电梯里读完消息，想着到工位再回。等你坐下来，群里已经聊到下一个话题了。</p>
+      <p class="note">下面三张截图来自 CyberStar 桌面界面。人名、会话和时间均为演示数据。</p>
+    </div>
+    <div class="timeline">
+      <article class="scene">
+        <div class="prose">
+          <time>10:15</time>
+          <h3>用「敲键盘」唤回已读消息</h3>
+          <blockquote>林夏问「下午三点的版本评审你可以参加吗？想一起看下新版交互。」</blockquote><p>在飞书里，给<strong>原消息</strong>添加「敲键盘」表情回应。这个表情在原会话里可见。授权并开启「用表情唤回已读消息」后，副驾会在巡检范围内查找你标记的消息，把它带回收件箱。展开「判断依据」，就能看到这条草稿是怎么来的。</p><p>草稿写着「可以，下午三点我参加。新版交互稿也发我一份吧。」你已经在群里找到了置顶的交互稿，可以删去后半句，等核对过日程再发。如果已在电话里答复，点「我已处理」即可，不会再发消息。</p>
+        </div>
+        <figure>
+          <button aria-label="放大查看，飞书副驾显示敲键盘表情捞回、原消息、判断依据和待确认草稿" aria-haspopup="dialog"><img src="media/draft.png" alt="飞书副驾显示敲键盘表情捞回、原消息、判断依据和待确认草稿"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 飞书副驾的待确认草稿</figcaption>
+        </figure>
+      </article>
+      <article class="scene">
+        <div class="prose">
+          <time>10:18</time>
+          <h3>评审在三点，清单两点前就要发</h3>
+          <p>打开工作台，「今日优先」最多列出三件事。确认参会和发评审清单分开显示，各有各的处理按钮。清单发完点「完成待办」，需要回话就点「预览」看原文和草稿。</p><p>飞书副驾可以检查单聊、群聊、话题回复和免打扰群里直接 @你 的消息。要专心准备评审，可以在收件箱开启一小时专注，或从工作台的「标准提醒」切换到「仅高优和 @我」，把普通消息留到定时汇总再看。</p>
+        </div>
+        <figure>
+          <button aria-label="放大查看，工作台将确认评审、今天两点前发清单和待回复的接口文档列在今日优先" aria-haspopup="dialog"><img src="media/workbench.png" alt="工作台将确认评审、今天两点前发清单和待回复的接口文档列在今日优先"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 工作台的今日优先</figcaption>
+        </figure>
+      </article>
+      <article class="scene">
+        <div class="prose">
+          <time>17:20</time>
+          <h3>你说的「明早」，它记住了</h3>
+          <blockquote>评审结束，你回复「新版交互稿我先看一下，明早一起过一遍。」</blockquote><p>开启数字记忆和承诺提取后，CyberStar 可以从已发送的回复和高优先级来信里提取待办。「明早」按发消息的那天计算。第二天再打开，仍然能看到约定的日期、对方和原话。</p><p>在「承诺追踪」里，你可以点回原会话，改日期、顺延或标记完成。时间没说清的事项可以留在「未定日期」。提取可能有遗漏，也可以手动新建待办。</p>
+          <p>下班前，可以在「数字记忆」里预览复盘，看看哪些事已经办完。第二天打开「早间简报」，「和林夏核对新版交互稿」就列在今天的待办里。授权飞书日历后，简报里还能看到日程。简报和复盘的定时推送默认关闭。</p>
+        </div>
+        <figure>
+          <button aria-label="放大查看，承诺追踪把 12 月 17 日的明早识别为 12 月 18 日早上，并保留原会话入口" aria-haspopup="dialog"><img src="media/commitments.png" alt="承诺追踪把 12 月 17 日的明早识别为 12 月 18 日早上，并保留原会话入口"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 数字记忆中的承诺追踪</figcaption>
+        </figure>
+      </article>
+    </div>
+  </section>
+  <section id="memory" class="wrap section memory">
+    <div class="memory-head">
+      <h2>数字记忆</h2>
+      <button data-play="12" aria-haspopup="dialog"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.3 21 12 6 20.7Z" fill="currentColor" stroke-linejoin="round" stroke-width="1.5"/></svg> 从 00:12 看数字记忆</button>
+    </div>
+    <div class="opening">
+      <p>第二天，林夏在产品设计组里问「早，九点一起过新版交互稿，方便吗？」</p>
+      <blockquote>「可以，九点见。我先看群里置顶的那版，意见直接留在稿子里。」</blockquote>
+      <p>这是一条示例草稿。九点是林夏刚提的，哪份稿、在哪儿留意见，都来自你昨天记下的约定。发出之前，你还要确认九点有没有空。</p>
+    </div>
+    <div class="memory-demo">
+      <div>
+        <article>
+          <h3>记下项目里的约定</h3>
+          <p>在「数字记忆」里点「新建记忆或待办」，可以把「评审用群里置顶的那份」记为项目事实，把林夏的分工记为人物备忘，还能写下个人偏好，比如「回复邀请时先说能不能参加」。这些记录和从对话里提取的承诺，都能按联系人或关键词查找。</p>
+        </article>
+        <article>
+          <h3>从你改过的回复里学语气</h3>
+          <p>昨天的草稿有两句，你只发出了「可以，下午三点我参加。」开启回复学习后，助理会参考你通过副驾实际发出的这一句。只填进输入框的草稿、表情回应和模拟演练都不会成为回复样本。</p>
+        </article>
+        <article>
+          <h3>下次起草时，找回相关的记忆</h3>
+          <p>起草时，助理可以根据会话、发言人和来信关键词查找相关记录。在群里回复林夏时，它还能同时参考产品设计组和林夏的沟通习惯。打开「数字记忆 → 回复样本与策略 → 记忆召回透视器」，输入模拟来信，就能预览匹配结果。</p>
+        </article>
+      </div>
+      <div class="memory-gallery">
+        <div class="views" role="group" aria-label="切换数字记忆界面截图">
+          <button aria-pressed="true" aria-controls="view-memory-preview">起草前预览</button>
+          <button aria-pressed="false" aria-controls="view-memories">个人记忆</button>
+          <button aria-pressed="false" aria-controls="view-reply-sample">回复样本</button>
+        </div>
+        <figure id="view-memory-preview">
+          <button aria-label="放大查看，模拟来信匹配到产品设计组与林夏的画像、1 条回复样本和 3 条个人记忆" aria-haspopup="dialog"><img src="media/memory-preview.png" alt="模拟来信匹配到产品设计组与林夏的画像、1 条回复样本和 3 条个人记忆"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 模拟来信匹配到产品设计组与林夏的画像、1 条回复样本和 3 条个人记忆</figcaption>
+        </figure>
+        <figure id="view-memories" hidden>
+          <button aria-label="放大查看，手动记录的人物备忘、项目事实和个人偏好" aria-haspopup="dialog"><img src="media/memories.png" alt="手动记录的人物备忘、项目事实和个人偏好"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 手动记录的人物备忘、项目事实和个人偏好</figcaption>
+        </figure>
+        <figure id="view-reply-sample" hidden>
+          <button aria-label="放大查看，人工改写后的短回复成为风格样本" aria-haspopup="dialog"><img src="media/reply-sample.png" alt="人工改写后的短回复成为风格样本"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 人工改写后的短回复成为风格样本</figcaption>
+        </figure>
+        <p class="note">截图使用演示数据。模拟预览不会发送消息。</p>
+      </div>
+    </div>
+    <div class="followup">
+      <article><h3>记错了，怎么纠正？</h3><p>在「联系人画像」里，可以手动写下对方的角色、沟通语气和注意事项，也可以选定会话和时间段让 AI 总结。手工设置优先。过时的记录可以归档。助理起草时会跳过它们，你仍能在「已归档」里查阅。在「回复样本与策略」里，可以删除单条样本，分别关闭回复学习和起草时的记忆引用。</p></article>
+      <article><h3>哪些消息可以晚点看？</h3><p>如果你经常忽略某个群的普通消息，助理可以把同类消息放进定时汇总。高优先级、直接找你和 @你 的消息仍按原规则提醒。在「个人习惯」里可以查看依据、排除某个群，或暂停习惯学习。</p></article>
+    </div>
+  </section>
+  <section id="cases" class="practice section">
+    <div class="wrap">
+      <div class="opening">
+        <h2>从微信提醒到工单评论</h2>
+        <p class="note">以下是实际使用中的飞书卡片节选。联系人、消息内容和业务数据已遮盖，文中的操作示例使用虚构场景。</p>
+      </div>
+      <h3>在飞书里区分普通和重要的微信提醒</h3>
+      <div class="pair">
+        <article><p>蓝色卡片是普通提醒。比如朋友约你周末看展，先看摘要就知道约的是哪一天。想知道为什么收到提醒，可以看卡片下方的「AI 研判」。</p><figure>
+          <button aria-label="放大查看，蓝色微信提醒卡包含来源、AI 摘要、内容和研判理由" aria-haspopup="dialog"><img src="media/wechat.png" alt="蓝色微信提醒卡包含来源、AI 摘要、内容和研判理由"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 微信普通提醒</figcaption>
+        </figure></article>
+        <article><p>红色卡片提示你优先查看。比如对方临时换了见面地点，消息里又没写清新地址，就可以回到微信问一句，确认后再出门。</p><figure>
+          <button aria-label="放大查看，红色微信提醒卡建议尽快向对方确认情况" aria-haspopup="dialog"><img src="media/wechat-priority.png" alt="红色微信提醒卡建议尽快向对方确认情况"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 微信重要提醒</figcaption>
+        </figure></article>
+      </div>
+      <p class="context">微信通知监听仅支持 <strong>macOS</strong>，插件开关默认开启。授予系统权限前，请先核对接收人。插件只能读取系统通知中心收到的微信通知，消息详情取决于预览设置。你可以按联系人、关键词和免打扰时段筛选提醒，回复仍在微信里完成。Windows 和 macOS 都能用「微信通知模拟器」演练规则。</p>
+      <article class="case">
+        <div><h3>收到填表通知，核对后再写入</h3><p>比如群里请大家登记参加分享会的时间。打开这条消息的草稿，在「更多操作」里选「Agent 拟定代写方案」。核对表格、自己所在的行和要填的时间，确认后再执行。写入后，助理会回读表格，告诉你结果是否符合预期。</p><p class="context">这个流程需要可用的 Codex CLI 或 Antigravity CLI、已登录的相关工具和目标表格的写权限。在研发工程师模式的「AI 任务 → 执行策略」里核对「允许办公动作写入」，保留默认的「写入前确认」。如果改为「自主执行」，任务可能直接写入。</p></div>
+        <figure>
+          <button aria-label="放大查看，表格操作的结果卡显示动作已执行并验收，原指令已隐藏" aria-haspopup="dialog"><img src="media/table-action.png" alt="表格操作的结果卡显示动作已执行并验收，原指令已隐藏"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 飞书表格的执行与验收结果</figcaption>
+        </figure>
+      </article>
+      <article class="case">
+        <div><h3>被 @ 了，这条消息需要回吗？</h3><p>有些自动通知会提到你，只是为了同步进展。先看草稿上方的「研判依据」，再对照原消息，看看对方有没有请你确认时间、补充材料或做决定。</p><p class="context">如果想先查清情况，可以点「重新解析链接」或「查本地工程」。需要回复时，可以直接编辑草稿，也可以点「更简短」或「更委婉」，核对后再发送。</p></div>
+        <figure>
+          <button aria-label="放大查看，飞书副驾卡片保留研判依据和草稿栏，以及改写、查本地工程和确认发送按钮" aria-haspopup="dialog"><img src="media/reply-actions.png" alt="飞书副驾卡片保留研判依据和草稿栏，以及改写、查本地工程和确认发送按钮"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 飞书副驾的判断依据与回复操作</figcaption>
+        </figure>
+      </article>
+      <article class="case">
+        <div><h3>查完工单，再把依据写进评论</h3><p>有相应权限的团队可以让 CyberStar 巡检指派给自己或自己关注的 Meego 工作项。它能结合工作项、相关链接和已登记的工程，整理结论、排查依据和评论草稿。你可以编辑草稿，确认后再追加到工单。</p><p class="context">「已追加评论」表示评论已写入工单。「高置信度」只是模型的判断，提交前仍要核对依据。Meego 是默认关闭的可选企业扩展，使用前需要相应的访问权限和工具配置。</p></div>
+        <figure>
+          <button aria-label="放大查看，工单分析卡列出核心结论和排查依据，状态为已追加评论" aria-haspopup="dialog"><img src="media/meego.png" alt="工单分析卡列出核心结论和排查依据，状态为已追加评论"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 追加评论后的工单分析卡</figcaption>
+        </figure>
+      </article>
+    </div>
+  </section>
+  <section class="wrap section lookup" id="dev">
+    <div class="lookup-head">
+      <h2>在飞书里查代码、找文档</h2>
+      <button class="watch" data-play="8" aria-haspopup="dialog"><svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3.3 21 12 6 20.7Z" fill="currentColor" stroke-linejoin="round" stroke-width="1.5"/></svg> 从 00:08 看「敲键盘」演示</button>
+    </div>
+    <div class="lookup-example">
+      <div class="sample-message">
+        <p class="note">林夏 · 产品设计组（演示）</p>
+        <blockquote>能只导出表格里勾选的行吗？</blockquote>
+        <span class="reaction"><img src="media/typing.png" width="26" height="26" alt="">敲键盘 <b>1</b></span>
+      </div>
+      <div>
+        <p>开启「用表情唤回已读消息」，给这条消息贴上「敲键盘」。下次巡检时，副驾就能找回它，结合上下文起草回复。</p>
+        <p>要核实功能，可以点草稿卡里的「查本地工程」，在已登记的工程中查找代码。消息里有支持解析的文档链接时，还能在权限范围内读取文档，更新草稿。</p>
+      </div>
+    </div>
+    <p class="note lookup-note">以下三张实拍来自单独发起的查询任务。原问题、回复详情和文档内容均已遮盖。</p>
+    <div class="pair">
+      <article>
+        <h3>查看任务进度</h3>
+        <p>蓝色卡片会更新「实时执行进度」。你可以检查关联的工程和消息，发现工程选错了，点「取消任务」就能停止查询。</p>
+        <figure>
+          <button aria-label="放大查看，任务卡显示正在整理结论，并提供取消任务入口" aria-haspopup="dialog"><img src="media/query-progress.png" alt="任务卡显示正在整理结论，并提供取消任务入口"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 任务进行中</figcaption>
+        </figure>
+      </article>
+      <article>
+        <h3>核对结论和出处</h3>
+        <p>卡片变绿后，先看结论，再看「核验说明」。如果附有文档链接，可以打开原文，核对这条结论适用的版本和条件。</p>
+        <figure>
+          <button aria-label="放大查看，完成卡包含结论与核验说明，文档名称和链接已隐藏" aria-haspopup="dialog"><img src="media/query-result.png" alt="完成卡包含结论与核验说明，文档名称和链接已隐藏"></button>
+          <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 结论与核验说明</figcaption>
+        </figure>
+      </article>
+    </div>
+    <article class="case">
+      <div>
+        <h3>把答案带回原会话</h3>
+        <p>如果核实后确认支持这个功能，可以这样回复林夏。</p>
+        <blockquote>可以，勾好后点「导出所选」就行。操作说明也附上了。</blockquote>
+        <p class="context">发送前核对收件人和文档权限。开启「网页版仅填入草稿」后，还要在飞书里手动发送。</p>
+      </div>
+      <figure>
+        <button aria-label="放大查看，飞书会话中的提问和回复，消息内容与文档预览已遮盖" aria-haspopup="dialog"><img src="media/query-chat.png" alt="飞书会话中的提问和回复，消息内容与文档预览已遮盖"></button>
+        <figcaption><svg aria-hidden="true" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="6.8"/><path d="m15 15 6 6M7 10h6m-3-3v6"/></svg> 飞书里的回复与文档卡片（已脱敏）</figcaption>
+      </figure>
+    </article>
+  </section>
+  <section class="wrap section reading" id="privacy">
+    <h2>数据留在哪里，谁能看到？</h2>
+    <dl>
+      <div><dt>本机保存什么</dt><dd>草稿、通知记录、回复样本、联系人画像和待办保存在本机。导出的备份也可能包含私人内容，请妥善保管。</dd></div>
+      <div><dt>哪些内容会交给 AI</dt><dd>启用相关功能后，配置的模型或命令行工具可能处理消息、附件、记忆或代码片段。在本机启动的工具也可能调用远程服务。</dd></div>
+      <div><dt>谁能看见飞书卡片</dt><dd>卡片发往你设置的个人或群聊。群成员可能看到摘要、承诺或任务结果。初次接入建议选择本人。确认发送的回复会回到原会话。</dd></div>
+      <div><dt>微信原文会显示吗</dt><dd>默认可能显示。开启「过滤与隐私 → 隐私脱敏模式」可隐藏卡片正文里的原文。本机仍保留原文，AI 研判仍可能读取原文，摘要和理由也可能包含细节。</dd></div>
+    </dl>
+  </section>
+  <section class="wrap section reading start" id="start">
+    <h2>从第一条草稿开始</h2>
+    <ol>
+      <li><h3>安装或从源码启动</h3><p>在 <a href="https://github.com/zhangga/cyberstar/releases">GitHub Releases</a> 查看可用安装包。Windows x64 选 <code>.exe</code>，Mac 按芯片选 <code>arm64.dmg</code> 或 <code>x64.dmg</code>。桌面版自带运行环境。也可以用 Node.js 22.5 或更高版本按<a href="https://github.com/zhangga/cyberstar#3-分钟源码快速开始开发者">源码启动指南</a>运行。</p></li>
+      <li><h3>把测试卡片发给自己</h3><p>按<a href="https://github.com/zhangga/cyberstar#飞书开放平台配置指南">飞书接入指南</a>准备企业自建应用并启用机器人。在「设置 → 飞书接入」保存凭证和接收目标，发送测试卡片，核对实际收件人。</p></li>
+      <li><h3>选择 AI 和发送方式</h3><p>在「设置 → AI 模型」配置 OpenAI 兼容接口、Codex CLI 或 Antigravity CLI，测试连接，打开「启用 AI 研判和草稿改写」并保存。在「飞书副驾 → 通道与诊断」补齐权限与回调，完成用户授权。想亲手发出文字回复，请把「本人回复通道」设为「飞书网页版」，登录后在「网页版配置」开启「网页版仅填入草稿」，点「保存全部设置」。这个选项不适用于表情回应。</p></li>
+      <li><h3>先演练，再开启巡检</h3><p>用模拟消息检查判断和草稿。确认接收人无误后，设置巡检范围、提醒方式和免打扰时段，开启「后台巡检」并保持应用运行。找一条可以测试的已读消息，贴上「敲键盘」，到收件箱查看草稿。</p></li>
+    </ol>
+  </section>
+</main>
+<footer>
+  <div class="wrap foot">
+    <p>CyberStar 以 <a href="https://github.com/zhangga/cyberstar/blob/main/LICENSE">MIT 许可</a> 开源。欢迎在 <a href="https://github.com/zhangga/cyberstar">GitHub</a> 查看源码或<a href="https://github.com/zhangga/cyberstar/issues">反馈问题</a>。反馈时请隐去真实消息、应用密钥和内部链接。</p>
+    <a href="#top">回到顶部 ↑</a>
+  </div>
+</footer>
+<dialog id="film" aria-labelledby="filmTitle">
+  <div class="film">
+    <div class="filmHead">
+      <h2 id="filmTitle">《点亮你的星》<small>56 秒 CG 情景演示，中文合成旁白</small></h2>
+      <div class="filmTools"><button id="orientation">切换竖屏</button><button class="close" aria-label="关闭"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14M19 5 5 19"/></svg><span>关闭</span></button></div>
+    </div>
+    <video controls playsinline preload="none" aria-label="CyberStar 宣传片，片中对话、改动和测试结果为演示">
+      <track kind="captions" srclang="zh-CN" label="简体中文" default>
+      <a href="media/cyberstar-wide.mp4" id="wide">横屏视频</a>
+      <a href="media/cyberstar-tall.mp4" id="tall">竖屏视频</a>
+    </video>
+    <div class="chapters" role="group" aria-label="跳到指定片段">
+      <button data-time="0"><small>00:00</small> 片头</button>
+      <button data-time="4"><small>00:04</small> 表情唤回</button>
+      <button data-time="12"><small>00:12</small> 回复习惯</button>
+      <button data-time="18"><small>00:18</small> 草稿</button>
+      <button data-time="22"><small>00:22</small> 代码任务</button>
+      <button data-time="26"><small>00:26</small> 承诺</button>
+      <button data-time="30"><small>00:30</small> 插件</button>
+      <button data-time="36"><small>00:36</small> 星系</button>
+    </div>
+  </div>
+</dialog>
+<dialog id="still" aria-label="图片预览">
+  <button class="close" aria-label="关闭"><svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 5l14 14M19 5 5 19"/></svg><span>关闭</span></button>
+  <img alt="">
+  <p></p>
+</dialog>
+<script type="text/vtt" id="captions">
+WEBVTT
+
+1
+00:00:00.310 --> 00:00:01.940
+如果记忆会发光
+
+2
+00:00:02.240 --> 00:00:03.720
+你会是什么模样？
+
+3
+00:00:04.220 --> 00:00:05.660
+飞书消息再多
+
+4
+00:00:05.800 --> 00:00:07.550
+也能一眼看到重点
+
+5
+00:00:08.030 --> 00:00:09.670
+贴个「敲键盘」的表情
+
+6
+00:00:09.960 --> 00:00:11.680
+已读消息也能召回
+
+7
+00:00:12.130 --> 00:00:14.260
+私聊，还是群聊？
+
+8
+00:00:14.920 --> 00:00:17.770
+它从你的回复里，学会你的语气
+
+9
+00:00:18.240 --> 00:00:19.780
+它帮你写好草稿
+
+10
+00:00:19.900 --> 00:00:21.800
+发不发，你决定
+
+11
+00:00:22.160 --> 00:00:24.000
+改代码，跑测试
+
+12
+00:00:24.210 --> 00:00:25.840
+等你确认再提交
+
+13
+00:00:26.240 --> 00:00:27.900
+那句「明早一起过」
+
+14
+00:00:28.140 --> 00:00:29.740
+变成了本地待办
+
+15
+00:00:30.140 --> 00:00:32.650
+从微信通知，到工单分析
+
+16
+00:00:33.000 --> 00:00:35.430
+在插件中心，按需开启
+
+17
+00:00:36.380 --> 00:00:38.770
+每个人，都是自己的
+
+18
+00:00:38.840 --> 00:00:40.390
+Superstar！
+
+19
+00:00:42.460 --> 00:00:44.800
+当每颗星都亮起
+
+20
+00:00:47.280 --> 00:00:50.140
+我们就汇成了一个星系
+
+21
+00:00:52.020 --> 00:00:53.260
+CyberStar
+
+22
+00:00:53.800 --> 00:00:55.610
+点亮你的星
+</script>
+<script>
+const views = document.querySelectorAll('.views button');
+for (const view of views) {
+  view.addEventListener('click', () => {
+    for (const option of views) {
+      const selected = option === view;
+      option.setAttribute('aria-pressed', String(selected));
+      document.getElementById(option.getAttribute('aria-controls')).hidden = !selected;
+    }
+  });
+}
+const film = document.querySelector('#film');
+const player = film.querySelector('video');
+const portrait = film.querySelector('#orientation');
+const chapters = film.querySelectorAll('[data-time]');
+const gallery = document.querySelector('#still');
+const subtitles = document.querySelector('#captions').textContent.trim();
+const track = player.querySelector('track');
+track.src = URL.createObjectURL(new Blob([subtitles], {type:'text/vtt'}));
+let vertical = matchMedia('(max-width:700px) and (orientation:portrait)').matches;
+let hasChosen = false;
+function selectFilm(seconds, shouldPlay) {
+  const variant = vertical ? 'tall' : 'wide';
+  const source = document.getElementById(variant);
+  portrait.textContent = vertical ? '切换横屏' : '切换竖屏';
+  player.classList.toggle('vertical', vertical);
+  if (player.dataset.variant !== variant) {
+    player.preload = 'auto';
+    player.src = source.getAttribute('href');
+    player.load();
+    player.dataset.variant = variant;
+  }
+  player.currentTime = seconds;
+  if (shouldPlay) player.play().catch(() => { /* Native controls remain available. */ });
+}
+document.querySelectorAll('[data-play]').forEach(button => {
+  button.addEventListener('click', () => {
+    if (!hasChosen) vertical = matchMedia('(max-width:700px) and (orientation:portrait)').matches;
+    film.showModal();
+    selectFilm(Number(button.dataset.play),true);
+  });
+});
+portrait.addEventListener('click', () => {
+  hasChosen = true;
+  vertical = !vertical;
+  selectFilm(player.currentTime, !player.paused);
+});
+chapters.forEach(button => button.addEventListener('click', () => selectFilm(Number(button.dataset.time),true)));
+player.addEventListener('timeupdate', () => {
+  const active = Array.from(chapters).findLast(button => player.currentTime >= Number(button.dataset.time));
+  for (const button of chapters) {
+    if (button === active) button.setAttribute('aria-current','true');
+    else button.removeAttribute('aria-current');
+  }
+});
+film.addEventListener('close', () => player.pause());
+document.querySelectorAll('figure button').forEach(button => {
+  button.addEventListener('click', () => {
+    const original = button.querySelector('img');
+    const preview = gallery.querySelector('img');
+    preview.src = original.src;
+    preview.alt = original.alt;
+    gallery.querySelector('p').textContent = original.alt;
+    gallery.showModal();
+  });
+});
+document.querySelectorAll('dialog').forEach(dialog => {
+  dialog.querySelector('.close').addEventListener('click', () => dialog.close());
+  dialog.addEventListener('click', event => {
+    if (event.target === dialog) {
+      const box = dialog.getBoundingClientRect();
+      if (event.clientX < box.left || event.clientX > box.right ||
+          event.clientY < box.top || event.clientY > box.bottom) dialog.close();
+    }
+  });
+});
+</script>
+</body>
+</html>

@@ -4,11 +4,15 @@
 
 # CyberStar
 
-**你的本地优先（Local-First）个人数字助理与数字记忆底座（TypeScript 全栈）。**
+**一个有记忆的 AI 个人助理**
 
-> 每个人都是一颗星星，都会闪闪发亮——持续汇聚个人信号、沉淀数字记忆，点亮属于自己的数字星体。
+早上打开 CyberStar 的简报，今天的日程、待办和需要回复的消息一目了然。有人问起进度，它能找出你们上次的约定，按你的语气拟好回复。你确认后，它还能帮你更新表格、给工单补上评论。
 
-支持 **Windows + macOS 双端运行**，基于 **Node.js 22+ 原生 `node:sqlite`**（零 C++ 原生编译依赖），前后端共享 TypeScript 类型，自带现代 **React 19 + Tailwind CSS v4 管理后台**，所有数据与记忆均保存在你本机 `data/` 目录中。
+CyberStar 支持 Windows 和 macOS。它把[数字记忆](./docs/intro/README.md#数字记忆)保存在本机。你可以记下项目背景和沟通偏好，查看助理起草时会参考哪些内容，也可以删除不再适用的记录。
+
+**[在线体验图文介绍与 56 秒 CG](https://zhangga.github.io/cyberstar/intro/)** · [在 GitHub 阅读](./docs/intro/README.md) · [下载安装包](https://github.com/zhangga/cyberstar/releases) · [安装与配置](#桌面客户端安装推荐普通用户免装-nodejs)
+
+桌面版自带运行环境。源码版使用 Node.js 22.5+ 的 `node:sqlite`、TypeScript、React 19 和 Tailwind CSS v4。记忆和草稿保存在本机，启用外部模型或飞书推送时请先了解[数据去向和接收范围](./docs/intro/README.md#数据留在哪里谁能看到)。
 
 ---
 
@@ -16,11 +20,11 @@
 
 | 模块 | 核心功能 |
 |---|---|
-| **飞书消息 AI 副驾** | 无需拉机器人进群：通过用户态 OAuth（设备码 / 网页授权 + 自动续期）扫描单聊、群聊、话题与免打扰群 `@我` 未读；AI 分级摘要 + 起草回复 + 智能推荐表情回复；`WSClient` 本地出站长连接收 Card 2.0 卡片按钮回调；支持**飞书网页版后台无头静默发送**（适配企业租户未开放 `im:message.send_as_user`）；支持给任意已读消息**贴表情捞回**副驾排查；低优消息自动折叠进定时汇总卡防打扰。 |
-| **数字记忆层（Memory Core）** | 自动学习你发送的真实回复语气与联系人画像、沉淀高优承诺与待办；内置零依赖 **SQLite 原生中英文倒排索引 + IDF/BM25 相关性召回**；支持定时推送「今日星图复盘卡」与记忆召回透视预览。 |
-| **本地工程定位与 AI 排查** | 登记本机 Git / SVN 工程后，飞书遇到技术提问时自动匹配工程与代码文件；支持 **AI 只读目录探索**（OpenAI 工具调用 / 本地只读 Codex CLI / Antigravity CLI）与本机 `ripgrep` 全仓秒搜，并一键跳转到 VS Code / Cursor 对应行号。 |
-| **`/ai` 聊天改代码助手** | 在任意飞书会话发送 `/ai ...` 指令，自动关联副驾定位上下文、调用本地代码引擎（Codex CLI / AGY CLI / OpenAI 工具）改代码并跑编译测试；结果与 Diff 卡片仅**私发给你本人**确认后再执行精确 Commit / Push（支持 Git 与 SVN，并隔离原有脏文件、支持安全回滚）。 |
-| **Mac 微信通知桥接** | 在 macOS 上 WAL 只读解析系统通知中心 SQLite + `bplist`（兼容 macOS 14/15），按规则过滤、隐私脱敏与 AI 研判后转发到飞书，**不注入微信进程、零封号风险**；全平台自带通知模拟器。 |
+| **飞书消息 AI 副驾** | 用户授权后可巡检单聊、群聊、话题和免打扰群里的 @我 消息，分级摘要并起草回复。给巡检范围内的已读消息贴「敲键盘」表情，可重新起草。支持低优先级消息定时汇总、卡片回调、飞书网页版发送或仅填入文字。 |
+| **[数字记忆](./docs/intro/README.md#数字记忆)** | 记录待办与承诺、项目事实、个人偏好和人物备忘。起草时按会话和关键词检索相关记忆，参考群聊与发言人画像、实际发送的回复。输入模拟来信即可预览匹配结果。 |
+| **[本地工程定位与 AI 排查](./docs/intro/README.md#在飞书里查代码找文档)** | 登记本机 Git / SVN 工程后，副驾可以匹配相关工程与代码文件，支持只读目录探索、用 `ripgrep` 搜索和跳转到 VS Code 或 Cursor 核对代码。给已读消息贴上「敲键盘」，在唤回的草稿卡上点「查本地工程」，核实后再回复。 |
+| **办公动作与代码助手** | 办公动作可拟定填表方案，默认在写入前确认。代码任务可用 Codex CLI、Antigravity CLI 或 OpenAI 工具修改本机工程并跑测试，默认在提交前确认。结果卡发往配置的飞书个人或群聊，建议先选择本人。 |
+| **Mac 微信通知桥接** | 在 macOS 上只读访问系统通知中心，按规则和可选的 AI 研判向飞书推送提醒。可隐藏卡片正文中的微信原文。Windows 和 macOS 均可用模拟器演练。 |
 | **后台常驻与自运维** | 一键开启 Windows 无窗口开机自启（免管理员 HKCU 注册表）或 macOS LaunchAgent 常驻；内置每小时自动维护（`cyberstar.log` 大小轮转、过期草稿与历史事件/任务留存裁剪、SQLite WAL checkpoint）。 |
 
 ---
@@ -82,7 +86,7 @@
 
 ## 桌面客户端安装（推荐普通用户，免装 Node.js）
 
-不想安装 Node.js 或操作命令行？直接从 [GitHub Releases](https://github.com/zhangga/cyberstar/releases/latest) 下载对应系统的桌面安装包：
+在 [GitHub Releases](https://github.com/zhangga/cyberstar/releases) 查看对应系统的桌面安装包。如果尚无可用版本，可以按下方[源码启动指南](#3-分钟源码快速开始开发者)运行。
 
 - **Windows**：下载 `CyberStar-Setup-x.y.z.exe` 双击安装（免管理员权限，数据保存在 `%APPDATA%\CyberStar\data`，升级不丢数据）。
 - **macOS**：下载 `CyberStar-x.y.z-arm64.dmg`（Apple Silicon）或 `x64.dmg` 拖入「应用程序」文件夹（数据保存在 `~/Library/Application Support/CyberStar/data`）。
@@ -218,9 +222,9 @@ npm run service:win -- -Action restart    # 重启加载最新构建
 
 ## 安全与隐私设计
 
-- **本地优先**：所有记忆、草稿、联系人画像与凭证均保存在本地 `data/cyberstar.db`（POSIX 自动设置 `0700`/`0600` 权限）；代码搜索不上传完整仓库源码。
+- **本地优先**。记忆、草稿、联系人画像与配置保存在本机。启用 AI 能力后，配置的模型或命令行工具可能处理消息、附件、记忆和相关代码。微信卡片脱敏只隐藏正文里的原文，本地仍会保留原文。请核对飞书接收目标，尤其是群聊。
 - **控制面防护**：本地 HTTP 服务校验 `Host` 与 `Origin`（防 DNS Rebinding 与跨站 CSRF），OAuth 回调页启用严格 HTML 转义与 CSP，飞书卡片回调采用 fail-closed Owner 鉴权并校验 `cardMessageId`。
-- **代码沙箱与防误操作**：`/ai` 代码助手与目录调研使用 `realpath` 校验防符号链接越狱，按完整路径段封禁 `.git`/`.env`/`.ssh`/`.aws` 等敏感目录文件，子进程剥离 `CYBERSTAR_*` 环境变量并脱敏输出；提交/推送、回滚、清空、注销授权与删除操作均配二次确认弹窗。
+- **工具权限**。执行任务前请核对「AI 任务 → 执行策略」。开启「完整本机工具权限」后，任务可调用命令行、浏览器和桌面操作。代码提交前的确认不会阻止本地文件修改。自主执行、自动提交和推送策略可能直接写入目标系统或远端仓库。
 
 ---
 

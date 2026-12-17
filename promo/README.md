@@ -2,16 +2,22 @@
 
 56 秒 CG 宣传片，30 fps，中文合成女声、原创电子配乐与音效。横屏用于项目主页和发布演示，竖屏为手机重新构图。两版共用一份[可选中文字幕](cg/zh-CN.srt)，便于在发布平台单独上传。
 
+**随项目发布的版本**　[横屏 MP4](https://zhangga.github.io/cyberstar/intro/media/cyberstar-wide.mp4) · [竖屏 MP4](https://zhangga.github.io/cyberstar/intro/media/cyberstar-tall.mp4) · [产品介绍与真实案例](../docs/intro/README.md)
+
+下面的 `out/` 路径指向本地渲染产物，克隆仓库后需重新生成。直接观看请使用上面的链接。
+
 | 用途 | 视频 | 封面 |
 | --- | --- | --- |
-| 16∶9 | [横屏成片](out/CyberStar-56/CyberStar-56s-1920x1080.mp4) | [横屏封面](out/CyberStar-56/CyberStar-56s-1920x1080.png) |
-| 9∶16 | [竖屏成片](out/CyberStar-56/CyberStar-56s-1080x1920.mp4) | [竖屏封面](out/CyberStar-56/CyberStar-56s-1080x1920.png) |
+| 16∶9 | `out/CyberStar-56/CyberStar-56s-1920x1080.mp4` | `out/CyberStar-56/CyberStar-56s-1920x1080.png` |
+| 9∶16 | `out/CyberStar-56/CyberStar-56s-1080x1920.mp4` | `out/CyberStar-56/CyberStar-56s-1080x1920.png` |
 
-转发可用 [横屏轻量版](out/CyberStar-56/CyberStar-56s-1280x720.mp4) 或 [竖屏轻量版](out/CyberStar-56/CyberStar-56s-720x1280.mp4)。成片、封面与中间帧均在本地生成。原来的 [44 秒无旁白版](out/CyberStar/) 保留在独立目录。
+转发可用轻量版 `out/CyberStar-56/CyberStar-56s-1280x720.mp4` 或 `out/CyberStar-56/CyberStar-56s-720x1280.mp4`。成片、封面与中间帧均在本地生成。原来的 44 秒无旁白版保留在 `out/CyberStar/`。
 
 ## 发布文案
 
-> 如果记忆会发光，你会是什么模样？
+> CyberStar，一个有记忆的 AI 个人助理。
+>
+> 早上，它帮你理清一天的安排。有人问起进度，它记得你们上次的约定，也会参考你平时的说法。
 >
 > “放心，今晚搞定！”换到项目群，你可能会说“预计今晚完成修复。”
 >
