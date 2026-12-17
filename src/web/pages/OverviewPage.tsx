@@ -76,7 +76,8 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
   }, [Boolean(work)]);
   if (!work || !overview || !config) return <div className="p-10 text-center text-sm text-zinc-500" role="status">正在读取工作台…</div>;
   const dev = config.ui.mode === "developer";
-  const tabs = (Object.keys(kinds) as QueueKind[]).filter(k => dev || k !== "command");
+  const tabs = (Object.keys(kinds) as QueueKind[]).filter(k =>
+    (dev || k !== "command") && (config.extensions.bytedance || k !== "proposal"));
   const total = tabs.reduce((n, k) => n + work.counts[k], 0);
   const now = new Date();
   const hour = now.getHours();
@@ -107,7 +108,7 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
     ["发送通道", work.sender.ready ? (config.feishuCopilot.webAutoFillOnly && work.sender.channel === "web_browser" ? "仅填入" : "已就绪") : "待连接", "/copilot#channels", work.sender.ready],
   ];
   const updates = [
-    ...work.recent.map(item => ({
+    ...work.recent.filter(item => tabs.includes(item.kind)).map(item => ({
       title: activity(item), detail: item.title, time: item.time,
       path: item.kind === "task" ? "/memory#item-" + item.id : itemTarget(item),
     })),

@@ -1,5 +1,5 @@
 import path from "node:path";
-import type { LocalProjectRecord } from "../../shared/schemas.js";
+import type { ExtensionConfig, LocalProjectRecord } from "../../shared/schemas.js";
 import { extractLinksFromText } from "./feishuUser.js";
 import { selectManualResolvableLinks } from "./linkResolver.js";
 import { detectNetworkProbeSuggestion } from "./netProbe.js";
@@ -176,6 +176,7 @@ export function planDraftRefineAction(input: {
   draftAiReason: string;
   projects: LocalProjectRecord[];
   extraLinkDomains?: string[];
+  extensions?: ExtensionConfig;
   enableLinkResolution?: boolean;
   enableQuickNetworkProbe?: boolean;
 }): DraftRefinePlan {
@@ -238,13 +239,15 @@ export function planDraftRefineAction(input: {
           extractLinksFromText(combinedLinkBlob),
           input.extraLinkDomains ?? [],
           3,
+          input.extensions,
         )
       : [];
   const instructionHasNewLink = extractLinksFromText(instruction).length > 0;
   if (
     resolvableLinks.length > 0 &&
     (instructionHasNewLink ||
-      /(?:解析链接|看下链接|读一下?文档|看下文档|查下文档|看下需求|查下需求|查下\s*meego|看下\s*wiki|点开看|lark-cli|bytedcli|打开链接)/i.test(
+      (input.extensions?.bytedance && /查下\s*meego|bytedcli/i.test(instruction)) ||
+      /(?:解析链接|看下链接|读一下?文档|看下文档|查下文档|看下需求|查下需求|看下\s*wiki|点开看|lark-cli|打开链接)/i.test(
         instruction,
       ))
   ) {

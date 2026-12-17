@@ -21,7 +21,6 @@ describe("settings search", () => {
     ["副驾 系统提示词", "/copilot#capabilities/systemPrompt"],
     ["用户 OAuth", "/copilot#channels/auth"],
     ["晨报 时间", "/memory#samples/morningBriefingTime"],
-    ["Meego 指定空间", "/plugins#meego/projectKeys"],
     ["提交策略", "/ai-commands#config/commitMode"],
     ["隐私 脱敏", "/rules#rule-mask"],
     ["巡检策略", "/copilot#strategy"],
@@ -33,6 +32,18 @@ describe("settings search", () => {
     ["微信 模拟演练", "/#simulate"],
   ])("maps %s to a specific field", (term, target) => {
     expect(targets(term)[0]).toBe(target);
+  });
+
+  it.each(["standard", "developer"] as const)("only indexes enabled extensions in %s mode", mode => {
+    expect(searchSettings("Meego", mode)).toEqual([]);
+    expect(searchSettings("bytedcli", mode)).toEqual([]);
+    const all = searchSettings("", mode, true).map(link => link.target);
+    expect(all.some(target => target.startsWith("/plugins#meego/"))).toBe(false);
+    expect(all).not.toContain("/plugins#proposals");
+    expect(searchSettings("企业扩展", mode)[0]?.target).toBe("/settings#general/enterprise-extension");
+    const extensions = { bytedance: true };
+    expect(searchSettings("Meego 指定空间", mode, false, extensions)[0]?.target).toBe("/plugins#meego/projectKeys");
+    expect(searchSettings("", mode, true, extensions).map(link => link.target)).toContain("/plugins#proposals");
   });
 
   it("exposes only distinct, visible links for shortcuts and favorites", () => {

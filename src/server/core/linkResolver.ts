@@ -6,10 +6,12 @@ import { spawn } from "node:child_process";
 import type {
   AIConfig,
   AiCommandConfig,
+  ExtensionConfig,
   ResolvedLinkSummary,
 } from "../../shared/schemas.js";
 import type { Storage } from "../storage.js";
 import { cleanExtractedHttpUrl, type FeishuMessageLinkRef } from "./feishuUser.js";
+import { localToolGuidance } from "./toolGuidance.js";
 import {
   assertSafeWindowsCmdArgs,
   killProcessTree,
@@ -193,6 +195,7 @@ function hostMatchesDomainRule(hostname: string, rule: string): boolean {
 export function classifyResolvableLink(
   ref: Pick<FeishuMessageLinkRef, "url" | "label" | "source">,
   extraDomains: string[] = [],
+  extensions?: ExtensionConfig,
 ): ClassifiedLink | null {
   const checked = validateResolvableLinkUrl(ref.url);
   if (!checked.ok) return null;
@@ -212,23 +215,18 @@ export function classifyResolvableLink(
     host.endsWith(".larksuite.com") ||
     host.endsWith(".feishu.net");
   const isDoubaoDocHost = host === "doubao.com" || host.endsWith(".doubao.com");
-  const isMeegoHost =
-    host === "meego.feishu.cn" ||
-    host === "meego.larkoffice.com" ||
-    host === "project.feishu.cn" ||
-    host === "project.larkoffice.com" ||
-    host.startsWith("meego.");
-
-  if (isMeegoHost) {
+  const isProjectHost = host === "project.feishu.cn" || host === "project.larkoffice.com";
+  const isMeegoHost = host === "meego.feishu.cn" || host === "meego.larkoffice.com";
+  if (isProjectHost || isMeegoHost) {
     return {
       url: checked.url,
       normalizedUrl,
       label: ref.label,
       source: ref.source,
-      category: "meego",
-      categoryLabel: "Meego 需求/工单",
-      isAutoResolvable: true,
-      priority: 100,
+      category: extensions?.bytedance ? "meego" : "feishu_other",
+      categoryLabel: extensions?.bytedance ? "Meego 需求/工单" : "飞书项目",
+      isAutoResolvable: Boolean(extensions?.bytedance || extraHit),
+      priority: extensions?.bytedance ? 100 : 75,
     };
   }
 
@@ -343,15 +341,9 @@ export function classifyResolvableLink(
     }
   }
 
-  const isBytedInternal =
-    host.endsWith(".bytedance.net") ||
-    host === "bytedance.net" ||
-    host.endsWith(".byted.org") ||
-    host === "code.byted.org" ||
-    host.endsWith(".bytedance.com") ||
-    /^(?:bytedoc|bits|tce|argos|guardian|gops|jenkins|cloud|oncall|ticket)\./.test(host);
-
-  if (isBytedInternal) {
+  // Generic service names (cloud.*, jenkins.*, ticket.*) do not identify a tenant.
+  if (extensions?.bytedance && (host.endsWith(".bytedance.net") || host === "bytedance.net" ||
+    host.endsWith(".byted.org") || host.endsWith(".bytedance.com"))) {
     return {
       url: checked.url,
       normalizedUrl,
@@ -399,11 +391,12 @@ export function selectAutoResolvableLinks(
   links: FeishuMessageLinkRef[],
   extraDomains: string[] = [],
   maxLinks = 2,
+  extensions?: ExtensionConfig,
 ): ClassifiedLink[] {
   const seen = new Set<string>();
   const out: ClassifiedLink[] = [];
   for (const ref of links) {
-    const c = classifyResolvableLink(ref, extraDomains);
+    const c = classifyResolvableLink(ref, extraDomains, extensions);
     if (!c || !c.isAutoResolvable || seen.has(c.normalizedUrl)) continue;
     seen.add(c.normalizedUrl);
     out.push(c);
@@ -418,11 +411,12 @@ export function selectManualResolvableLinks(
   links: FeishuMessageLinkRef[],
   extraDomains: string[] = [],
   maxLinks = 3,
+  extensions?: ExtensionConfig,
 ): ClassifiedLink[] {
   const seen = new Set<string>();
   const out: ClassifiedLink[] = [];
   for (const ref of links) {
-    const c = classifyResolvableLink(ref, extraDomains);
+    const c = classifyResolvableLink(ref, extraDomains, extensions);
     if (!c || seen.has(c.normalizedUrl)) continue;
     seen.add(c.normalizedUrl);
     out.push(c);
@@ -644,6 +638,7 @@ function sanitizeStringList(raw: unknown, maxItems: number, maxItemLen: number):
 
 export function buildLinkResolverPrompt(input: {
   links: ClassifiedLink[];
+  extensions?: ExtensionConfig;
   chatName?: string;
   senderName?: string;
   messageSnippet?: string;
@@ -671,14 +666,12 @@ export function buildLinkResolverPrompt(input: {
     "4. 严禁在输出中泄露任何 Token、Cookie、API Key 或敏感凭据。",
     "",
     "【本地工具选择建议】",
-    "- 优先自动查找并使用本机已配置的只读 CLI / Skill（可查看本地 skills 或工具帮助）：",
+    localToolGuidance(input.extensions),
     "  * 飞书云文档/Wiki/电子表格/多维表格/妙记/审批/任务：优先用 `lark-cli` 的只读子命令（如 `docs +fetch`、`wiki`、`sheets`、`base`、`drive`、`minutes`、`approval`、`task` 等）。",
-    "  * 字节内部平台（Meego 需求/工单、ByteDoc、Codebase MR、BITS、TCE、Guardian 等）：优先用 `bytedcli` 或对应本地 skill 的只读命令。",
-    "  * 游戏服/K8s/Jenkins/GOPS：优先用 `gamecli` 只读子命令。",
     "  * 普通公开网页：可用轻量只读抓取（如 curl/python/内置 fetch），无需启动重量级写操作。",
     ...(isWin
       ? [
-          "- Windows 重要提示：在 PowerShell 中直接调用 npm 全局 CLI 可能触发 `.ps1` 执行策略报错，请优先使用 `cmd /c lark-cli ...`、`cmd /c bytedcli ...`、`cmd /c gamecli ...`（或 `.cmd` 后缀）直接执行。",
+          "- Windows 下调用 npm 全局 CLI 时可使用对应的 .cmd 文件，避免 PowerShell 的 .ps1 执行策略限制。",
         ]
       : []),
     "",
@@ -699,11 +692,11 @@ export function buildLinkResolverPrompt(input: {
     '      "url": "原样回填对应目标 URL",',
     '      "ok": true,',
     '      "title": "文档/需求/页面真实标题（不超过60字）",',
-    '      "source_type": "飞书文档|飞书Wiki|飞书表格|多维表格|Meego需求|ByteDoc|代码MR|网页|其他",',
+    '      "source_type": "飞书文档|飞书Wiki|飞书表格|多维表格|需求工单|代码MR|网页|其他",',
     '      "summary": "180字以内中文核心要点摘要（围绕原消息关切的问题提炼）",',
     '      "key_points": ["关键结论/字段/状态/影响面1", "关键结论2"],',
     '      "action_items": ["需要我确认、评审或配合处理的事项（没有则返回空数组）"],',
-    '      "tool_used": "实际使用的工具名（如 lark-cli / bytedcli / gamecli / curl）",',
+    '      "tool_used": "实际使用的工具名（如 lark-cli / curl）",',
     '      "error": ""',
     "    }",
     "  ]",
@@ -810,6 +803,11 @@ export interface LinkResolveBatchResult {
   error?: string;
 }
 
+// Prior versions used unprefixed keys and always supplied enterprise tool hints.
+function scopedLinkKey(url: string, extensions: ExtensionConfig): string {
+  return extensions.bytedance ? url : `public:${url}`;
+}
+
 export class LinkResolverService {
   private activeRuns = 0;
   private readonly waitQueue: Array<() => void> = [];
@@ -819,7 +817,13 @@ export class LinkResolverService {
     private readonly getAiConfig: () => AIConfig,
     private readonly getAiCommandConfig: () => AiCommandConfig,
     private readonly storage: Storage,
+    private readonly getExtensions: () => ExtensionConfig = () => ({ bytedance: false }),
   ) {}
+
+  getCachedSummary(normalizedUrl: string, ttlMinutes = DEFAULT_LINK_CACHE_TTL_MINUTES) {
+    const entry = this.storage.getCachedLinkSummary(scopedLinkKey(normalizedUrl, this.getExtensions()), ttlMinutes);
+    return entry && { ...entry, normalizedUrl };
+  }
 
   getConfiguredEngine(): { engine: LocalResolverEngine; cliBin: string; model: string } | null {
     return resolveLinkAgentEngine(this.getAiConfig(), this.getAiCommandConfig());
@@ -871,20 +875,21 @@ export class LinkResolverService {
       };
     }
 
-    const ttlMinutes = input.cacheTtlMinutes ?? DEFAULT_LINK_CACHE_TTL_MINUTES;
+    const extensions = this.getExtensions();
+    const cacheKey = (url: string) => scopedLinkKey(url, extensions);
     const cachedByNorm = new Map<string, ResolvedLinkSummary>();
     const awaitingExisting = new Map<string, Promise<ResolvedLinkSummary>>();
     const toFetch: ClassifiedLink[] = [];
 
     for (const link of uniqueLinks) {
       if (!input.forceRefresh) {
-        const hit = this.storage.getCachedLinkSummary(link.normalizedUrl, ttlMinutes);
+        const hit = this.getCachedSummary(link.normalizedUrl, input.cacheTtlMinutes);
         if (hit && hit.ok) {
           cachedByNorm.set(link.normalizedUrl, { ...hit, url: link.url, cached: true });
           continue;
         }
       }
-      const inFlight = this.inFlightByUrl.get(link.normalizedUrl);
+      const inFlight = this.inFlightByUrl.get(cacheKey(link.normalizedUrl));
       if (inFlight) {
         awaitingExisting.set(link.normalizedUrl, inFlight);
         continue;
@@ -922,6 +927,7 @@ export class LinkResolverService {
       } else {
         engineUsed = engineSpec.engine;
         const batchPromise = this.runAgentBatch(engineSpec, toFetch, {
+          extensions,
           chatName: input.chatName,
           senderName: input.senderName,
           messageSnippet: input.messageSnippet,
@@ -946,7 +952,7 @@ export class LinkResolverService {
                 resolvedAt: new Date().toISOString(),
               },
           );
-          this.inFlightByUrl.set(link.normalizedUrl, singlePromise);
+          this.inFlightByUrl.set(cacheKey(link.normalizedUrl), singlePromise);
         }
 
         try {
@@ -954,14 +960,14 @@ export class LinkResolverService {
           for (const [norm, res] of batchMap.entries()) {
             fetchedByNorm.set(norm, res);
             if (res.ok) {
-              this.storage.setCachedLinkSummary(res);
+              this.storage.setCachedLinkSummary({ ...res, normalizedUrl: cacheKey(norm) });
             } else if (!batchError && res.error) {
               batchError = res.error;
             }
           }
         } finally {
           for (const link of toFetch) {
-            this.inFlightByUrl.delete(link.normalizedUrl);
+            this.inFlightByUrl.delete(cacheKey(link.normalizedUrl));
           }
         }
       }
@@ -979,6 +985,9 @@ export class LinkResolverService {
       }
     }
 
+    if (extensions.bytedance !== this.getExtensions().bytedance) {
+      throw new Error("企业扩展设置已变化，请重新解析链接");
+    }
     const ordered: ResolvedLinkSummary[] = uniqueLinks.map(
       (l) => cachedByNorm.get(l.normalizedUrl) ?? fetchedByNorm.get(l.normalizedUrl)!,
     );
@@ -999,17 +1008,15 @@ export class LinkResolverService {
   private async runAgentBatch(
     engineSpec: { engine: LocalResolverEngine; cliBin: string; model: string },
     links: ClassifiedLink[],
-    context: { chatName?: string; senderName?: string; messageSnippet?: string },
+    context: { extensions: ExtensionConfig; chatName?: string; senderName?: string; messageSnippet?: string },
   ): Promise<Map<string, ResolvedLinkSummary>> {
     await this.acquireSlot();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-link-"));
     try {
-      const prompt = buildLinkResolverPrompt({
-        links,
-        chatName: context.chatName,
-        senderName: context.senderName,
-        messageSnippet: context.messageSnippet,
-      });
+      if (context.extensions.bytedance !== this.getExtensions().bytedance) {
+        throw new Error("企业扩展设置已变化，请重新解析链接");
+      }
+      const prompt = buildLinkResolverPrompt({ links, ...context });
 
       const rawOutput =
         engineSpec.engine === "codex_cli"

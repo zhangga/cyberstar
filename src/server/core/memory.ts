@@ -926,7 +926,8 @@ export class MemoryCore {
     } = {},
   ): MorningBriefingPayload {
     const now = opts.now ?? new Date();
-    const board = this.storage.getWorkbench(this.configManager.config.ui.mode === "developer", now);
+    const { ui, extensions } = this.configManager.config;
+    const board = this.storage.getWorkbench(ui.mode === "developer", now, extensions.bytedance);
     const openCommitments = this.storage.openCommitments(now).slice(0, 12);
     return {
       helpedIds: this.storage.activity.helpedIds(openCommitments.map(m => m.id)),

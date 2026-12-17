@@ -59,6 +59,14 @@ describe("AI task confirmation and delivery", () => {
     });
   }
 
+  it("keeps manual console planning independent of chat listening and enterprise tool hints", async () => {
+    rt.configManager.updateFromPatch({ aiCommand: { enabled: false, engine: "codex_cli" } });
+    const agent = vi.spyOn(rt.aiCommands, "runLocalCliAgent").mockResolvedValue(plan);
+    expect((await startTask()).status).toBe("awaiting_confirm");
+    expect(agent.mock.calls[0][0]).toMatchObject({ engine: "codex_cli", mode: "plan" });
+    expect(agent.mock.calls[0][0].prompt).not.toMatch(/bytedcli|gamecli/i);
+  });
+
   it("keeps pending clarifications, replans and retries in plan mode after switching to autonomous", async () => {
     const agent = vi.spyOn(rt.aiCommands, "runLocalCliAgent").mockResolvedValue(plan);
     const task = await startTask();

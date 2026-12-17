@@ -107,6 +107,30 @@ describe("backup restore", () => {
     expect((await restore({ ...complete, config: { ai: { timeoutSeconds: -1 } } }, "merge", false)).status).toBe(200);
   });
 
+  it("only migrates a previous local Meego opt-in, and respects an explicit opt-out on restart", () => {
+    expect(config.config.extensions.bytedance).toBe(false);
+    storage.setKv("app_config", { meegoAgent: { enabled: false } });
+    expect(new ConfigManager(storage).config.extensions.bytedance).toBe(false);
+    storage.setKv("app_config", { meegoAgent: { enabled: true, projectKeys: ["demo"] } });
+    const upgraded = new ConfigManager(storage);
+    expect(upgraded.config.extensions.bytedance).toBe(true);
+    upgraded.updateFromPatch({ extensions: { bytedance: false } });
+    expect(new ConfigManager(storage).config).toMatchObject({
+      extensions: { bytedance: false }, meegoAgent: { enabled: true, projectKeys: ["demo"] },
+    });
+  });
+
+  it.each([false, true])("keeps the local enterprise extension choice (%s) when restoring settings", async bytedance => {
+    config.updateFromPatch({ extensions: { bytedance }, meegoAgent: { enabled: !bytedance } });
+    const res = await restore({ ...complete, config: {
+      extensions: { bytedance: !bytedance }, meegoAgent: { enabled: bytedance, projectKeys: ["remote"] },
+    } });
+    expect(res.status).toBe(200);
+    expect(new ConfigManager(storage).config).toMatchObject({
+      extensions: { bytedance }, meegoAgent: { enabled: !bytedance, projectKeys: ["remote"] },
+    });
+  });
+
   it("does not transfer credentials through partial edits or environment fallback", async () => {
     for (const apiKey of ["", "  ", "__KEEP_EXISTING__", undefined]) {
       expect(() => config.updateFromPatch({ ai: { baseUrl: "https://other.invalid", apiKey } })).toThrow(/API Key/);

@@ -72,6 +72,7 @@ export class CyberStarRuntime {
       () => this.configManager.config.ai,
       () => this.configManager.config.aiCommand,
       this.storage,
+      () => this.configManager.config.extensions,
     );
     this.aiCommands = new AiCommandRunner(
       this.configManager,
@@ -180,7 +181,7 @@ export class CyberStarRuntime {
     });
     this.storage.pruneOldImageCache();
     this.storage.pruneOldLinkCache();
-    this.storage.pruneOldMeegoProposals();
+    if (this.meegoAgent.isAvailable()) this.storage.pruneOldMeegoProposals();
     this.storage.activity.prune();
     this.storage.checkpointWal();
 

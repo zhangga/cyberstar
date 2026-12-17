@@ -728,7 +728,7 @@ export class Storage {
 
   /** Only select the fields shown on the dashboard. Keep diffs, message bodies
    * and credentials out of the overview response, regardless of queue size. */
-  getWorkbench(developer: boolean, now = new Date()): Pick<Workbench, "counts" | "today" | "queue" | "recent"> & { briefing: DailyPriorities } {
+  getWorkbench(developer: boolean, now = new Date(), includeMeego = false): Pick<Workbench, "counts" | "today" | "queue" | "recent"> & { briefing: DailyPriorities } {
     const since = startOfLocalDay();
     const count = (sql: string, ...params: string[]) =>
       Number(this.db.prepare(sql).get(...params)?.n ?? 0);
@@ -761,7 +761,7 @@ export class Storage {
       "title", "coalesce(nullif(due_text,''),nullif(contact_name,''),'数字记忆')", "importance");
     if (developer) collect(this.db, "command", "ai_commands", "status='awaiting_confirm'",
       "instruction", "coalesce(nullif(project_name,''),'AI 任务')");
-    collect(this.db, "proposal", "meego_proposals", "status='pending'", "work_item_name", "project_name");
+    if (includeMeego) collect(this.db, "proposal", "meego_proposals", "status='pending'", "work_item_name", "project_name");
     const briefing = prioritizeDay(queue, this.openCommitments(now, true), now);
     recent.sort((a,b) => b.time.localeCompare(a.time));
     return { counts, today, briefing, queue, recent: recent.slice(0,5) };

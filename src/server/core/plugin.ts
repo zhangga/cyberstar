@@ -37,6 +37,10 @@ export abstract class BasePlugin {
   abstract setEnabled(enabled: boolean): void;
   protected abstract runLoop(signal: AbortSignal): Promise<void>;
 
+  isAvailable(): boolean {
+    return true;
+  }
+
   supportsCurrentPlatform(): boolean {
     return this.platforms.includes(currentPlatformName());
   }
@@ -154,16 +158,17 @@ export class PluginManager {
   }
 
   get(pluginId: string): BasePlugin | undefined {
-    return this.plugins.get(pluginId);
+    const plugin = this.plugins.get(pluginId);
+    return plugin?.isAvailable() ? plugin : undefined;
   }
 
   listInfo(): PluginInfo[] {
-    return Array.from(this.plugins.values()).map((p) => p.info());
+    return Array.from(this.plugins.values()).filter((p) => p.isAvailable()).map((p) => p.info());
   }
 
   async startAll(): Promise<void> {
     for (const plugin of this.plugins.values()) {
-      await plugin.start();
+      if (plugin.isAvailable()) await plugin.start();
     }
   }
 
@@ -174,7 +179,7 @@ export class PluginManager {
   }
 
   async toggle(pluginId: string, enabled: boolean): Promise<PluginInfo> {
-    const plugin = this.plugins.get(pluginId);
+    const plugin = this.get(pluginId);
     if (!plugin) {
       throw new Error(`Unknown plugin: ${pluginId}`);
     }
@@ -188,7 +193,7 @@ export class PluginManager {
   }
 
   async restart(pluginId: string): Promise<PluginInfo> {
-    const plugin = this.plugins.get(pluginId);
+    const plugin = this.get(pluginId);
     if (!plugin) {
       throw new Error(`Unknown plugin: ${pluginId}`);
     }

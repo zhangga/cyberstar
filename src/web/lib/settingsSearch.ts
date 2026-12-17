@@ -49,6 +49,7 @@ const catalog = [
     ["data-directory", "本地数据目录", "配置文件 数据库 记忆 路径 位置"],
     ["interface-mode", "界面使用模式", "通用办公模式 研发工程师模式 开发者 切换模式"],
     ["pause-developer", "办公模式下关闭研发能力", "关闭监听 自动排查 工程注入 /ai"],
+    ["enterprise-extension", "字节研发平台扩展", "企业扩展 企业集成"],
     ["export-backup", "导出 JSON 备份", "数字记忆 配置迁移 数据"],
     ["import-backup", "导入备份", "配置迁移 恢复数据"],
     ["restore-mode", "备份导入模式", "合并去重 清空 覆盖恢复"],
@@ -118,7 +119,7 @@ const catalog = [
     ["enableHistorySearch", "查找历史消息", "搜索聊天记录"],
     ["calendarAwareDrafts", "参考飞书日程", "日历 会议 空档"],
     ["enableLinkResolution", "解析消息中的链接", "链接识别 文档 表格"],
-    ["autoResolveInternalLinks", "自动解析内部链接"],
+    ["autoResolveInternalLinks", "自动解析工作链接", "自动解析内部链接"],
     ["linkResolverDomains", "其他自动解析域名", "链接 白名单"],
     ["enableQuickNetworkProbe", "只读网络自检", "网络连通性"],
     ["enableEmojiReactions", "推荐表情回复", "emoji"],
@@ -206,7 +207,7 @@ const catalog = [
     ["appendAiGeneratedTag", "发布评论时附带 AI 初判标识"],
   ]),
   ...fields("插件中心", "/plugins", [
-    ["", "插件开关与重启", "Meego Agent 微信通知监听 飞书副驾"],
+    ["", "插件开关与重启", "微信通知监听 飞书副驾"],
     ["#mac-wechat", "Mac 微信通知监听参数", "macOS 通知数据库路径 应用标识 轮询间隔"],
     ["#proposals", "Meego 评论提案", "待审队列 工单"],
   ]),
@@ -229,7 +230,7 @@ const index = catalog.map(({ title, group, target, aliases, developerOnly }) => 
   search: compact(normalize(title + " " + aliases + " " + group)),
 }));
 
-export function searchSettings(query: string, mode: UiMode, includeAll = false): SettingLink[] {
+export function searchSettings(query: string, mode: UiMode, includeAll = false, extensions?: SafeAppConfig["extensions"]): SettingLink[] {
   const text = normalize(query);
   if (!text && !includeAll) return [];
   const phrase = compact(text);
@@ -241,6 +242,7 @@ export function searchSettings(query: string, mode: UiMode, includeAll = false):
   );
   return index.flatMap(({ link, developerOnly, title, search }) => {
     if (developerOnly && mode !== "developer") return [];
+    if (!extensions?.bytedance && (link.target.startsWith("/plugins#meego/") || link.target === "/plugins#proposals")) return [];
     if (!words.every(word => search.includes(word))) return [];
     const score = !text ? 0 : title === phrase ? 5 : title.endsWith(phrase) ? 4
       : title.startsWith(phrase) ? 3 : title.includes(phrase) ? 2 : search.includes(phrase) ? 1 : 0;

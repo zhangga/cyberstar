@@ -4,6 +4,7 @@ import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ConfigManager } from "../src/server/config.js";
 import { AITriageClient } from "../src/server/core/ai.js";
+import { detectActionableDraftHint, detectAiCommandTaskMode } from "../src/server/core/aiCommandRunner.js";
 import { EventBus } from "../src/server/core/bus.js";
 import { FeishuClient } from "../src/server/core/feishu.js";
 import {
@@ -220,7 +221,7 @@ describe("Link classification, validation, cache key normalization, and engine r
     expect(k1).not.toContain("utm_source");
   });
 
-  it("distinguishes high-signal internal links (auto) from general external web links (manual-only unless domain whitelisted)", () => {
+  it("keeps public Feishu projects manual unless explicitly included, without affecting docs", () => {
     const refs = [
       { url: "https://example.com/blog/post-1", source: "text" as const },
       { url: "https://project.feishu.cn/demo-space/story/detail/1001", source: "text" as const },
@@ -229,14 +230,50 @@ describe("Link classification, validation, cache key normalization, and engine r
     ];
 
     const autoDefault = selectAutoResolvableLinks(refs, [], 3);
-    expect(autoDefault.map((x) => x.category)).toEqual(["meego", "feishu_doc"]);
+    expect(autoDefault.map((x) => x.category)).toEqual(["feishu_doc"]);
 
-    const autoWithExtra = selectAutoResolvableLinks(refs, ["notion.so"], 3);
+    const autoWithExtra = selectAutoResolvableLinks(refs, ["notion.so", "project.feishu.cn"], 3);
     expect(autoWithExtra.map((x) => x.url)).toContain("https://notion.so/team/spec-123");
+    expect(autoWithExtra.find(x => x.url === refs[1].url)?.category).toBe("feishu_other");
 
     const manualAll = selectManualResolvableLinks(refs, [], 4);
     expect(manualAll).toHaveLength(4);
-    expect(manualAll[0].category).toBe("meego");
+    expect(manualAll.find(x => x.url === refs[1].url)).toMatchObject({
+      category: "feishu_other", categoryLabel: "飞书项目", isAutoResolvable: false,
+    });
+    const enterprise = { bytedance: true };
+    expect(selectAutoResolvableLinks(refs, [], 3, enterprise).map(x => x.category)).toEqual(["meego", "feishu_doc"]);
+    expect(selectManualResolvableLinks(refs, [], 4, enterprise)[0].category).toBe("meego");
+    expect(detectActionableDraftHint(refs[1].url).actionable).toBe(false);
+    expect(detectActionableDraftHint(refs[1].url, enterprise).actionable).toBe(true);
+    for (const instruction of [refs[1].url, "bytedcli", "gamecli"]) {
+      expect(detectAiCommandTaskMode({ instruction, hasLocalProjects: true })).toBe("code");
+      expect(detectAiCommandTaskMode({ instruction, hasLocalProjects: true, extensions: enterprise })).toBe("action");
+    }
+  });
+
+  it.each([false, true])("does not infer a tenant from generic host prefixes (enterprise: %s)", bytedance => {
+    const extensions = { bytedance };
+    const prefixes = ["cloud", "ticket", "jenkins", "oncall", "bytedoc", "bits", "tce", "argos", "guardian", "gops", "meego"];
+    for (const prefix of prefixes) {
+      const ref = { url: `https://${prefix}.example.com/tasks/123`, source: "text" as const };
+      expect(classifyResolvableLink(ref, [], extensions)).toMatchObject({ category: "web", isAutoResolvable: false });
+      expect(classifyResolvableLink(ref, ["example.com"], extensions)).toMatchObject({ category: "web", isAutoResolvable: true });
+      expect(detectActionableDraftHint(ref.url, extensions).actionable).toBe(false);
+      expect(detectAiCommandTaskMode({ instruction: ref.url, hasLocalProjects: true, extensions })).toBe("code");
+    }
+    expect(classifyResolvableLink({ url: "https://gitlab.example.com/demo/merge_requests/1", source: "text" }, [], extensions))
+      .toMatchObject({ category: "code_forge", isAutoResolvable: false });
+  });
+
+  it("only suggests enterprise tools for opted-in link resolution", () => {
+    const links = [classifyResolvableLink({ url: "https://acme.feishu.cn/docx/Demo", source: "text" })!];
+    const prompt = buildLinkResolverPrompt({ links });
+    expect(prompt).toContain("lark-cli");
+    expect(prompt).not.toMatch(/bytedcli|gamecli|ByteDoc|Meego/i);
+    const enabled = buildLinkResolverPrompt({ links, extensions: { bytedance: true } });
+    expect(enabled).toContain("bytedcli");
+    expect(enabled).toContain("gamecli");
   });
 
   it("reuses /ai engine configuration (codex_cli / agy_cli) even when main AI provider is openai", () => {
@@ -344,6 +381,20 @@ describe("SQLite link cache, Card 2.0 button, and FeishuCopilotPlugin link resol
     expect(hit?.title).toBe("接口设计评审");
     expect(hit?.keyPoints).toEqual(["新增 request_id 幂等键"]);
 
+    // Old unscoped entries were generated with enterprise guidance.
+    let bytedance = false;
+    const resolver = new LinkResolverService(
+      () => AIConfigSchema.parse({}), () => AiCommandConfigSchema.parse({}), storage, () => ({ bytedance }),
+    );
+    expect(resolver.getCachedSummary(norm)).toBeNull();
+    bytedance = true;
+    expect(resolver.getCachedSummary(norm)).toEqual(hit);
+    bytedance = false;
+    storage.setCachedLinkSummary({ ...entry, normalizedUrl: `public:${norm}`, title: "公开摘要" });
+    expect(resolver.getCachedSummary(norm)).toMatchObject({ normalizedUrl: norm, title: "公开摘要" });
+    bytedance = true;
+    expect(resolver.getCachedSummary(norm)?.title).toBe("接口设计评审");
+
     // Insert an aged entry and ensure TTL + pruning work
     const oldEntry: ResolvedLinkSummary = {
       ...entry,
@@ -396,6 +447,7 @@ describe("SQLite link cache, Card 2.0 button, and FeishuCopilotPlugin link resol
       () => configManager.config.ai,
       () => configManager.config.aiCommand,
       storage,
+      () => configManager.config.extensions,
     );
     const resolveSpy = vi.spyOn(linkResolver, "resolveLinks").mockResolvedValue({
       engineUsed: "codex_cli",
@@ -468,7 +520,19 @@ describe("SQLite link cache, Card 2.0 button, and FeishuCopilotPlugin link resol
       FeishuClient.buildCopilotDraftCard(draft, "feishu", { enableLinkResolution: true }),
     );
     expect(initialCardJson).toContain('"action":"resolve_links"');
-    expect(initialCardJson).toContain("用本地 Agent 解析Meego 需求/工单并更新草稿");
+    expect(initialCardJson).toContain("用本地 Agent 解析飞书项目并更新草稿");
+    expect(initialCardJson).not.toContain('"action":"plan_action"');
+    const publicCard = JSON.stringify(FeishuClient.buildCopilotDraftCard({
+      ...draft, originalText: "https://cloud.example.com/work/1", aiSummary: "普通网页",
+    }, "feishu"));
+    expect(publicCard).not.toMatch(/内部研发平台|plan_action/);
+
+    configManager.updateFromPatch({ extensions: { bytedance: true } });
+    const enterpriseCard = JSON.stringify(FeishuClient.buildCopilotDraftCard(draft, "feishu", {
+      enableLinkResolution: true, extensions: configManager.config.extensions,
+    }));
+    expect(enterpriseCard).toContain("用本地 Agent 解析Meego 需求/工单并更新草稿");
+    expect(enterpriseCard).toContain('"action":"plan_action"');
 
     const disabledCardJson = JSON.stringify(
       FeishuClient.buildCopilotDraftCard(draft, "feishu", { enableLinkResolution: false }),

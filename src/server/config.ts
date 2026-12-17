@@ -144,6 +144,10 @@ export class ConfigManager {
 
     const parsed = AppConfigSchema.safeParse(migrateDraftRetention(saved));
     const merged = parsed.success ? parsed.data : envCfg;
+    // Only a previous local opt-in to Meego implies consent on upgrade.
+    if (parsed.success && saved.extensions === undefined && merged.meegoAgent.enabled) {
+      merged.extensions.bytedance = true;
+    }
     if (!parsed.success) {
       console.warn(
         "[CyberStar] 已保存配置校验失败，已回退为默认/环境配置：",
@@ -209,6 +213,9 @@ export class ConfigManager {
   restoreBackup(raw: unknown, mode: "merge" | "replace", restoreConfig: boolean): BackupRestoreResult {
     const backup = parseBackup(raw, mode, restoreConfig);
     const retained = preservedConnections(this.toSafeConfig(), backup.config);
+    // Restore parameters, but never opt this device into an extension or background scans.
+    delete backup.config?.extensions;
+    delete backup.config?.meegoAgent?.enabled;
     const patch = backup.config && migrateDraftRetention(backup.config);
     if (patch) {
       for (const section of retained) delete patch[section];

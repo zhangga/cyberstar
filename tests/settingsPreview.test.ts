@@ -58,7 +58,7 @@ describe("Feishu settings preview", () => {
 
 describe("Meego deep links", () => {
   it("directly retrieves a proposal independent of its status and list position", async () => {
-    const config = AppConfigSchema.parse({});
+    const config = AppConfigSchema.parse({ extensions: { bytedance: true } });
     const getMeegoProposalById = vi.fn((id: number) => id === 80 ? { id, status: "failed" } : null);
     const app = createApp({
       configManager: { config },

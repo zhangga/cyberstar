@@ -185,8 +185,11 @@ export class MeegoAgentPlugin extends BasePlugin {
     } = {},
   ) {
     super(configManager, storage, bus);
-    this.client =
-      opts.client ?? new BytedcliMeegoClient(() => this.configManager.config.meegoAgent);
+    this.client = opts.client ?? new BytedcliMeegoClient(() => {
+      // Recheck at dispatch, including retries after an extension was switched off.
+      this.requireExtension();
+      return this.getCfg();
+    });
     this.idleMinutesProvider = opts.idleMinutesProvider ?? getSystemIdleMinutes;
     this.nowProvider = opts.nowProvider ?? (() => new Date());
   }
@@ -201,17 +204,28 @@ export class MeegoAgentPlugin extends BasePlugin {
     return `http://${host}:${srv.port}/plugins`;
   }
 
+  override isAvailable(): boolean {
+    return this.configManager.config.extensions.bytedance;
+  }
+
+  private requireExtension(): void {
+    if (!this.isAvailable()) throw new Error("企业扩展未开启");
+  }
+
   override isEnabled(): boolean {
-    return this.getCfg().enabled;
+    return this.isAvailable() && this.getCfg().enabled;
   }
 
   override setEnabled(enabled: boolean): void {
+    this.requireExtension();
     this.configManager.updateFromPatch({ meegoAgent: { enabled } });
   }
 
   async getStatus(opts: { refreshAuth?: boolean } = {}): Promise<MeegoStatusResponse> {
     const cfg = this.getCfg();
-    const auth = await this.client.checkStatus({ forceRefresh: opts.refreshAuth });
+    const auth = this.isAvailable() && (cfg.enabled || opts.refreshAuth)
+      ? await this.client.checkStatus({ forceRefresh: opts.refreshAuth })
+      : null;
     const now = this.nowProvider();
     const inScheduleWindow = isInsideMeegoScheduleWindow(cfg.windowStart, cfg.windowEnd, now);
     const counts = this.storage.getMeegoProposalCounts();
@@ -221,12 +235,13 @@ export class MeegoAgentPlugin extends BasePlugin {
 
     return {
       plugin: this.info(),
-      cliAvailable: auth.cliAvailable,
-      authenticated: auth.authenticated,
-      authMessage: auth.message,
-      endpoint: auth.endpoint,
-      userName: auth.userName,
-      userKey: auth.userKey,
+      authChecked: auth !== null,
+      cliAvailable: auth?.cliAvailable ?? false,
+      authenticated: auth?.authenticated ?? false,
+      authMessage: auth?.message ?? "未检查登录状态",
+      endpoint: auth?.endpoint ?? "",
+      userName: auth?.userName ?? "",
+      userKey: auth?.userKey ?? "",
       inScheduleWindow,
       systemIdleMinutes: this.lastIdleMinutes,
       running: Boolean(this.scanInFlight),
@@ -436,6 +451,7 @@ export class MeegoAgentPlugin extends BasePlugin {
     maxItemsOverride?: number;
     trigger?: "manual" | "scheduled";
   } = {}): Promise<MeegoScanRunResult> {
+    this.requireExtension();
     if (this.scanInFlight) {
       return this.scanInFlight;
     }
@@ -535,6 +551,7 @@ export class MeegoAgentPlugin extends BasePlugin {
     }
 
     const auth = await this.client.checkStatus({ forceRefresh: opts.trigger === "manual" });
+    this.requireExtension();
     if (!auth.cliAvailable || !auth.authenticated) {
       const msg = auth.message || "Meego 认证未就绪";
       this.statusMessage = msg;
@@ -573,6 +590,7 @@ export class MeegoAgentPlugin extends BasePlugin {
     let consecutiveFetchErrors = 0;
 
     for (const candidate of candidates) {
+      this.requireExtension();
       if (!dryRun && todayAnalyzedStart + analyzedCount >= cfg.maxDailyAnalyses) {
         stoppedReason = "max_daily_analyses";
         break;
@@ -670,6 +688,7 @@ export class MeegoAgentPlugin extends BasePlugin {
       });
 
       // Stage 1: Cheap pre-screening
+      this.requireExtension();
       const screening = await this.ai.screenMeegoWorkItem({
         projectName: detail.projectName,
         workItemId: detail.workItemId,
@@ -684,6 +703,7 @@ export class MeegoAgentPlugin extends BasePlugin {
         myUserName: auth.userName,
         matchedProjectNames: matchedProjects.map((m) => m.project.name),
       });
+      this.requireExtension();
 
       if (!screening.shouldAnalyze) {
         skippedCount += 1;
@@ -768,6 +788,7 @@ export class MeegoAgentPlugin extends BasePlugin {
       }
 
       let resolvedLinksContext = "";
+      this.requireExtension();
       if (cfg.enableLinkResolution && screening.needsLinkResolution) {
         try {
           const rawLinks = extractLinksFromText(
@@ -777,6 +798,7 @@ export class MeegoAgentPlugin extends BasePlugin {
             rawLinks,
             this.configManager.config.feishuCopilot.linkResolverDomains,
             2,
+            this.configManager.config.extensions,
           );
           if (targetLinks.length > 0) {
             const batch = await this.linkResolver.resolveLinks({
@@ -801,6 +823,7 @@ export class MeegoAgentPlugin extends BasePlugin {
         }
       }
 
+      this.requireExtension();
       let memoryContext = "";
       if (this.configManager.config.memory.enabled) {
         const memParts: string[] = [];
@@ -852,6 +875,7 @@ export class MeegoAgentPlugin extends BasePlugin {
           extraGuidance: cfg.extraGuidance,
         });
       } catch (err) {
+        this.requireExtension();
         const errMsg = err instanceof Error ? err.message : String(err);
         warnings.push(`分析工单 #${detail.workItemId} 失败：${errMsg}`);
         if (!dryRun) {
@@ -890,6 +914,8 @@ export class MeegoAgentPlugin extends BasePlugin {
         continue;
       }
 
+      // A local model may return after the user has switched the extension off.
+      this.requireExtension();
       // Merge hard verified evidences with AI-reported evidences (dedup by ref/summary)
       const mergedEvidences: MeegoProposalEvidence[] = [...synthesis.evidences];
       for (const he of hardEvidences) {
@@ -1006,6 +1032,7 @@ export class MeegoAgentPlugin extends BasePlugin {
       this.bus.emit({ type: "meego", data: { action: "analyzed", proposal: saved } });
     }
 
+    this.requireExtension();
     const nowIso = this.nowProvider().toISOString();
     const stopLabelMap: Record<string, string> = {
       max_items_per_run: `达到单轮分析上限 ${maxItems}`,
@@ -1051,6 +1078,7 @@ export class MeegoAgentPlugin extends BasePlugin {
   async notifyProposal(
     proposalId: number,
   ): Promise<{ ok: boolean; cardMessageId: string; error?: string }> {
+    this.requireExtension();
     const proposal = this.storage.getMeegoProposalById(proposalId);
     if (!proposal) {
       return { ok: false, cardMessageId: "", error: `未找到提案 #${proposalId}` };
@@ -1086,6 +1114,7 @@ export class MeegoAgentPlugin extends BasePlugin {
     message: string;
     error?: string;
   }> {
+    this.requireExtension();
     if (!this.feishu.canSend()) {
       return {
         ok: false,
@@ -1150,6 +1179,7 @@ export class MeegoAgentPlugin extends BasePlugin {
     finalComment: string;
     error?: string;
   }> {
+    this.requireExtension();
     const existing = this.storage.getMeegoProposalById(proposalId);
     if (!existing) {
       return {
@@ -1295,6 +1325,7 @@ export class MeegoAgentPlugin extends BasePlugin {
    * Dismiss a proposal without posting anything to Meego.
    */
   async dismissProposal(proposalId: number): Promise<MeegoProposalRecord | null> {
+    this.requireExtension();
     const existing = this.storage.getMeegoProposalById(proposalId);
     if (!existing) return null;
     const updated = this.storage.updateMeegoProposal(proposalId, {
@@ -1316,6 +1347,9 @@ export class MeegoAgentPlugin extends BasePlugin {
    * Invoked by FeishuCopilotPlugin's owner-verified card callback router.
    */
   async handleCardAction(ctx: MeegoCardActionContext): Promise<Record<string, unknown>> {
+    if (!this.isAvailable()) {
+      return { toast: { type: "warning", content: "企业扩展已关闭，未处理此提案" } };
+    }
     const rawId = Number(ctx.actionValue.proposalId ?? 0);
     const byCard = ctx.cardMessageId
       ? this.storage.getMeegoProposalByCardMessageId(ctx.cardMessageId)
@@ -1385,7 +1419,7 @@ export class MeegoAgentPlugin extends BasePlugin {
     this.touchHeartbeat();
     this.refreshPluginStats();
 
-    while (!signal.aborted) {
+    while (!signal.aborted && this.isEnabled()) {
       const cfg = this.getCfg();
       const now = this.nowProvider();
       this.touchHeartbeat();
@@ -1423,7 +1457,7 @@ export class MeegoAgentPlugin extends BasePlugin {
                   this.statusMessage = `夜间窗口内，桌面活跃中（空闲 ${this.lastIdleMinutes}m < ${cfg.minIdleMinutes}m），暂缓巡检`;
                 }
               }
-              if (idleReady) {
+              if (idleReady && !signal.aborted && this.isEnabled()) {
                 await this.runScan({ dryRun: false, trigger: "scheduled" });
               }
             } else {

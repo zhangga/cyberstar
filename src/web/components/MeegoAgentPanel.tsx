@@ -350,7 +350,7 @@ export function MeegoAgentPanel({
 
   useEffect(() => {
     void loadMeegoData(false);
-  }, [loadMeegoData, refreshSignal]);
+  }, [loadMeegoData, refreshSignal, cfg?.enabled]);
 
   async function handleRefreshAuth() {
     setRefreshingAuth(true);
@@ -571,9 +571,9 @@ export function MeegoAgentPanel({
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-50 px-3.5 py-2.5 text-xs dark:bg-zinc-950">
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={status?.authenticated ? "running" : cfg?.enabled ? "standby" : "neutral"}>
-              {!status ? "检查登录状态" : status.authenticated ? "Meego 已登录" : "Meego 未登录"}
+              {!status ? "加载中" : !status.authChecked ? "后台巡检已关闭" : status.authenticated ? "Meego 已登录" : "Meego 未登录"}
             </Badge>
-            {status?.inScheduleWindow && <Badge tone="high">夜间窗口中</Badge>}
+            {cfg?.enabled && status?.inScheduleWindow && <Badge tone="high">夜间窗口中</Badge>}
             {status?.running && <Badge tone="standby">巡检中...</Badge>}
             <span className="text-zinc-600 dark:text-zinc-300">
               {status?.authenticated

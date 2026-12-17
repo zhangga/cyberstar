@@ -407,9 +407,87 @@ describe("Meego Proactive Agent End-to-End Flow & Card Callbacks", () => {
     return { client, postedComments };
   }
 
+  it("does not probe the CLI without consent and suspends the plugin without erasing its settings", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    const app = createApp(rt);
+    const { client } = buildMockMeegoClient();
+    const check = vi.spyOn(rt.meegoAgent.client, "checkStatus").mockImplementation(client.checkStatus);
+    const setExtension = async (bytedance: boolean) => {
+      const res = await app.request("/api/config", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ extensions: { bytedance } }),
+      });
+      expect(res.status).toBe(200);
+    };
+    const toggle = () => app.request("/api/plugins/meego_agent/toggle", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ enabled: true }),
+    });
+    try {
+      await rt.start();
+      expect(rt.plugins.get("meego_agent")).toBeUndefined();
+      expect((await toggle()).status).toBe(404);
+      expect((await app.request("/api/plugins/meego_agent/restart", { method: "POST" })).status).toBe(404);
+      expect((await app.request("/api/meego/status?refresh=1")).status).toBe(403);
+      expect((await app.request("/api/meego/scan", { method: "POST" })).status).toBe(403);
+      expect((await rt.meegoAgent.getStatus({ refreshAuth: true })).authChecked).toBe(false);
+      await expect(rt.meegoAgent.runScan()).rejects.toThrow("企业扩展未开启");
+      expect(check).not.toHaveBeenCalled();
+
+      await setExtension(true);
+      expect(rt.plugins.get("meego_agent")).toBe(rt.meegoAgent);
+      expect(await (await app.request("/api/meego/status")).json()).toMatchObject({
+        authChecked: false, plugin: { enabled: false },
+      });
+      expect(check).not.toHaveBeenCalled();
+      expect(await (await app.request("/api/meego/status?refresh=1")).json()).toMatchObject({
+        authChecked: true, authenticated: true,
+      });
+      expect(check).toHaveBeenCalledOnce();
+      rt.configManager.updateFromPatch({ meegoAgent: { scheduleMode: "manual_only", projectKeys: ["demo"] } });
+      expect((await toggle()).status).toBe(200);
+      expect(rt.meegoAgent.isEnabled()).toBe(true);
+      await setExtension(false);
+      expect(rt.meegoAgent.info()).toMatchObject({ enabled: false, state: "stopped" });
+      expect(rt.configManager.config.meegoAgent).toMatchObject({ enabled: true, projectKeys: ["demo"] });
+      expect((await app.request("/api/meego/proposals", { method: "DELETE" })).status).toBe(403);
+      expect((await rt.meegoAgent.getStatus()).authChecked).toBe(false);
+      await setExtension(true);
+      expect(rt.meegoAgent.isEnabled()).toBe(true);
+      expect(check).toHaveBeenCalledOnce();
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("discards an analysis that completes after the extension is switched off", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    rt.configManager.updateFromPatch({ extensions: { bytedance: true } });
+    const { client } = buildMockMeegoClient();
+    const plugin = new MeegoAgentPlugin(
+      rt.configManager, rt.storage, rt.bus, rt.feishu, rt.ai, rt.projects, rt.investigator, rt.linkResolver, { client },
+    );
+    vi.spyOn(rt.ai, "screenMeegoWorkItem").mockResolvedValue({
+      shouldAnalyze: true, needsCodeInvestigation: false, needsLinkResolution: false, riskFlags: [], reason: "demo",
+    });
+    vi.spyOn(rt.ai, "analyzeMeegoWorkItem").mockImplementation(async () => {
+      rt.configManager.updateFromPatch({ extensions: { bytedance: false } });
+      return {
+        hasClearConclusion: true, confidence: "high", summary: "demo", analysis: "demo",
+        evidences: [], suggestedComment: "demo", riskFlags: [],
+      };
+    });
+    try {
+      await expect(plugin.runScan({ notifyNow: true })).rejects.toThrow("企业扩展未开启");
+      expect(rt.storage.listMeegoProposals()).toHaveLength(0);
+    } finally {
+      await rt.stop();
+    }
+  });
+
   it("scans assigned + watched items, defers morning digest, enforces owner/card guards, and publishes with AI marker", async () => {
     const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
     rt.configManager.updateFromPatch({
+      extensions: { bytedance: true },
       feishu: {
         appId: "cli_test",
         appSecret: "sec_test",
@@ -548,6 +626,17 @@ describe("Meego Proactive Agent End-to-End Flow & Card Callbacks", () => {
       expect((mismatchRes.toast as { type?: string }).type).toBe("warning");
       expect(postedComments).toHaveLength(0);
 
+      rt.configManager.updateFromPatch({ extensions: { bytedance: false } });
+      const suspended = await rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner_1" },
+        context: { open_message_id: cardMsgId },
+        action: { value: { action: "meego_publish", proposalId: String(pending[0].id) } },
+      });
+      expect(suspended).toMatchObject({ toast: { type: "warning", content: expect.stringContaining("扩展已关闭") } });
+      expect(postedComments).toHaveLength(0);
+      expect(rt.storage.getMeegoProposalById(pending[0].id)?.status).toBe("pending");
+      rt.configManager.updateFromPatch({ extensions: { bytedance: true } });
+
       // 6. Owner clicks Confirm & Publish with inline edited text -> publishes to Meego with AI tag + saves memory
       const pubRes = await rt.copilot.handleCardAction({
         operator: { open_id: "ou_owner_1" },
@@ -585,6 +674,7 @@ describe("Meego Proactive Agent End-to-End Flow & Card Callbacks", () => {
 
   it("exposes /api/meego/* routes for status, proposals, dismiss, and deletion", async () => {
     const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
+    rt.configManager.updateFromPatch({ extensions: { bytedance: true } });
     await rt.start();
     const app = createApp(rt);
 
@@ -655,6 +745,7 @@ describe("Meego Proactive Agent End-to-End Flow & Card Callbacks", () => {
   it("enforces per-run, daily, candidate, pending-backlog, code-investigation, and delivery caps", async () => {
     const rt = new CyberStarRuntime({ dataDir: makeTmpDir() });
     rt.configManager.updateFromPatch({
+      extensions: { bytedance: true },
       feishu: {
         appId: "cli_cap",
         appSecret: "sec_cap",

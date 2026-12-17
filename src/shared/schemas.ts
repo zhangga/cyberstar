@@ -318,6 +318,7 @@ export const MeegoAgentConfigSchema = z.object({
 });
 
 export const AppConfigSchema = z.object({
+  extensions: z.object({ bytedance: z.boolean().default(false) }).default({}),
   server: ServerConfigSchema.default({}),
   ui: UiConfigSchema.default({}),
   feishu: FeishuConfigSchema.default({}),
@@ -380,6 +381,7 @@ export function replyHabitLearningEnabled(config: MemoryConfig): boolean {
 export type AiCommandConfig = z.infer<typeof AiCommandConfigSchema>;
 export type MeegoAgentConfig = z.infer<typeof MeegoAgentConfigSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
+export type ExtensionConfig = AppConfig["extensions"];
 
 export interface SafeAppConfig extends Omit<AppConfig, "feishu" | "ai"> {
   feishu: FeishuConfig & {
@@ -1100,6 +1102,7 @@ export interface MeegoProposalCounts {
 
 export interface MeegoStatusResponse {
   plugin: PluginInfo | null;
+  authChecked: boolean;
   cliAvailable: boolean;
   authenticated: boolean;
   authMessage: string;

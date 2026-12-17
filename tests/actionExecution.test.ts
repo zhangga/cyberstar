@@ -211,6 +211,7 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
       // Must NOT leak CyberStar's app-scoped open_id into lark-cli action prompts (prevents cross-app open_id mismatch!)
       expect(cliSpy.mock.calls[0]?.[0].prompt).not.toContain("ou_owner_1");
       expect(cliSpy.mock.calls[0]?.[0].prompt).toContain("lark-cli whoami");
+      expect(cliSpy.mock.calls[0]?.[0].prompt).not.toMatch(/bytedcli|gamecli|ByteDoc|Meego/i);
 
       const planned = rt.storage.getAiCommand(created!.id)!;
       expect(planned.status).toBe("awaiting_confirm");
@@ -284,6 +285,7 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
       expect(cliSpy.mock.calls[1]?.[0].resumeSessionId).toBe("thr_phase1_asset_001");
       expect(cliSpy.mock.calls[1]?.[0].prompt).toContain("DEMO-002 改成计划归还，其余继续使用");
       expect(cliSpy.mock.calls[1]?.[0].prompt).toContain("tblDemo01");
+      expect(cliSpy.mock.calls[1]?.[0].prompt).not.toMatch(/bytedcli|gamecli|ByteDoc|Meego/i);
 
       const done = rt.storage.getAiCommand(planned.id)!;
       expect(done.actionExecuted).toBe(true);
@@ -495,6 +497,17 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
         }),
       );
       expect(draftCardJson).toContain('"action":"plan_action"');
+
+      const oldCard = rt.storage.insertCopilotDraft({
+        ...draft, feishuMessageId: "om_project", cardMessageId: "om_project_card",
+        originalText: "https://project.feishu.cn/demo/story/detail/123",
+      });
+      const stale = await rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner_1" }, context: { open_message_id: oldCard.cardMessageId },
+        action: { value: { action: "plan_action", draftId: String(oldCard.id) } },
+      });
+      expect(stale.toast).toMatchObject({ type: "warning", content: expect.stringContaining("不再支持") });
+      expect(rt.storage.listAiCommands()).toHaveLength(1);
 
       const planBtnResp = (await rt.copilot.handleCardAction({
         operator: { open_id: "ou_owner_1" },
@@ -806,10 +819,12 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
       expect(first.turnCount).toBe(1);
       expect(first.progressLog).toContain("lark-cli calendar +agenda");
       expect(cliSpy.mock.calls[0]?.[0].mode).toBe("autonomous");
+      expect(cliSpy.mock.calls[0]?.[0].prompt).not.toMatch(/bytedcli|gamecli|ByteDoc|Meego/i);
       // Temp image file must be cleaned up after turn finishes
       expect(fs.existsSync(seenImages[0][0])).toBe(false);
 
       // 2) Bot DM quote-reply on completed card resumes SAME session (turn 2)
+      rt.configManager.updateFromPatch({ extensions: { bytedance: true } });
       await rt.copilot.handleWsMessageReceive({
         sender: { sender_id: { open_id: "ou_owner_1" }, sender_type: "user" },
         message: {
@@ -826,8 +841,11 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
       const afterTurn2 = rt.storage.getAiCommand(first.id)!;
       expect(afterTurn2.turnCount).toBe(2);
       expect(afterTurn2.summary).toContain("追加完成第二项");
+      expect(cliSpy.mock.calls[1]?.[0].prompt).toContain("bytedcli");
+      expect(cliSpy.mock.calls[1]?.[0].prompt).toContain("gamecli");
 
       // 3) REST API POST /api/ai-commands/:id/followup resumes SAME session (turn 3)
+      rt.configManager.updateFromPatch({ extensions: { bytedance: false } });
       const followupRes = await app.request(`/api/ai-commands/${first.id}/followup`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -839,6 +857,7 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
       const afterTurn3 = rt.storage.getAiCommand(first.id)!;
       expect(afterTurn3.turnCount).toBe(3);
       expect(afterTurn3.summary).toContain("第 3 轮追问执行完成");
+      expect(cliSpy.mock.calls[2]?.[0].prompt).not.toMatch(/bytedcli|gamecli|ByteDoc|Meego/i);
 
       // Card renders multi-turn badge & quote-reply hint
       const cardJson = JSON.stringify(FeishuClient.buildAiCommandCard(afterTurn3, "feishu"));

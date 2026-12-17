@@ -42,10 +42,12 @@ const recipientNames: Record<ReceiveIdType, string> = {
 };
 const recipientHints = { open_id: "ou_xxx", chat_id: "oc_xxx", email: "name@example.com", user_id: "企业内用户 ID" };
 
-function SettingsSearch({ mode, navigate }: { mode: UiMode; navigate: (target: string) => void }) {
+function SettingsSearch({ mode, extensions, navigate }: {
+  mode: UiMode; extensions: SafeAppConfig["extensions"]; navigate: (target: string) => void;
+}) {
   const [query, setQuery] = useState("");
   const [selected, setSelected] = useState(0);
-  const matches = searchSettings(query, mode);
+  const matches = searchSettings(query, mode, false, extensions);
   const open = !!query.trim();
   const list = useRef<HTMLDivElement>(null);
   useEffect(() => {
@@ -310,6 +312,19 @@ export function SettingsPage({
     }
   }
 
+  async function handleEnterpriseChange(bytedance: boolean) {
+    setBusy("enterprise");
+    try {
+      await api.updateConfig({ extensions: { bytedance } });
+      await refreshAfterWrite("企业扩展设置已保存");
+      onToast(bytedance ? "已开启企业扩展" : "已关闭企业扩展，原配置和提案已保留", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleExportBackup() {
     setBusy("backup-export");
     try {
@@ -525,7 +540,7 @@ export function SettingsPage({
           <h1 className="text-2xl font-bold tracking-tight">设置</h1>
           <p className={hint}>管理飞书、AI 模型和这台设备的本地数据。</p>
         </div>
-        <SettingsSearch mode={uiMode} navigate={navigate} />
+        <SettingsSearch mode={uiMode} extensions={config.extensions} navigate={navigate} />
       </header>
 
       <nav aria-label="设置分区" className="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800">
@@ -833,10 +848,27 @@ export function SettingsPage({
               <button type="button" className={uiMode === "developer" ? primary : secondary} aria-pressed={uiMode === "developer"}
                 disabled={locked || uiMode === "developer"} onClick={() => void handleSwitchUiMode("developer")}>研发工程师模式</button>
             </div>
+            <div className="mt-5 flex items-start justify-between gap-4 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+              <div className="min-w-0">
+                <h3 className="text-sm font-medium">企业扩展 · 字节研发平台</h3>
+                <p className={`${hint} mt-1`}>仅适用于有平台权限的团队。关闭后暂停工单巡检，移除专用工具提示，保留原配置与提案。</p>
+                {!config.extensions.bytedance && config.meegoAgent.enabled && (
+                  <p className="mt-1 text-sm text-amber-700 dark:text-amber-300">重新开启后将恢复原有的后台巡检。</p>
+                )}
+                {config.extensions.bytedance && (
+                  <button type="button" className="mt-2 inline-flex items-center gap-1 text-sm text-blue-600 dark:text-blue-400"
+                    onClick={() => navigate("/plugins#meego/projectKeys")}>
+                    管理 Meego 巡检<ArrowUpRight className="size-4" />
+                  </button>
+                )}
+              </div>
+              <Switch id="enterprise-extension" label="字节研发平台扩展" checked={config.extensions.bytedance}
+                disabled={locked} onChange={next => void handleEnterpriseChange(next)} />
+            </div>
           </section>
           <section className={panel}>
             <h2 className="text-base font-semibold">数字记忆与配置迁移</h2>
-            <p className={`${hint} mt-1`}>备份包含记忆、联系人画像、回复样本和配置，请妥善保管。飞书密钥、AI API Key 和授权令牌不会导出或被恢复覆盖。</p>
+            <p className={`${hint} mt-1`}>备份包含记忆、联系人画像、回复样本和配置，请妥善保管。飞书密钥、AI API Key 和授权令牌不会导出或被恢复覆盖。恢复时保留本机的企业扩展和工单巡检开关。</p>
             {changed && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">备份只包含已保存的配置。导入前请先保存或撤销其他分区的修改。</p>}
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <button type="button" disabled={locked} className={primary} id="export-backup" onClick={() => void handleExportBackup()}>

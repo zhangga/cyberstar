@@ -161,8 +161,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   app.get("/api/workbench", (c) => {
     const { auth, webSender, lastScanAt, focus, wsState } = rt.copilot.getStatus("");
     const channel = rt.copilot.resolveDeliveryChannel();
+    const { ui, extensions } = rt.configManager.config;
     return c.json({
-      ...rt.storage.getWorkbench(rt.configManager.config.ui.mode === "developer"),
+      ...rt.storage.getWorkbench(ui.mode === "developer", new Date(), extensions.bytedance),
       valueReport: rt.storage.activity.report(),
       account: { name: auth.userName, valid: auth.authorized && auth.tokenValid, missing: auth.missingScopes.length },
       scan: { last: lastScanAt, muted: Boolean(focus?.active), connection: wsState },
@@ -207,8 +208,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       if ("macWechat" in patch) {
         await rt.plugins.restart("mac_wechat");
       }
-      if ("meegoAgent" in patch) {
-        await rt.plugins.restart("meego_agent");
+      if ("extensions" in patch || "meegoAgent" in patch) {
+        if (rt.meegoAgent.isAvailable()) await rt.plugins.restart("meego_agent");
+        else await rt.meegoAgent.stop();
       }
       if ("feishuCopilot" in patch || "feishu" in patch || "aiCommand" in patch) {
         if (rt.copilot.isEnabled()) {
@@ -1993,6 +1995,13 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   });
 
   // ==================== Meego Proactive Agent Routes ====================
+
+  app.use("/api/meego/*", async (c, next) => {
+    if (!rt.configManager.config.extensions.bytedance) {
+      return c.json({ ok: false, error: "企业扩展未开启" }, 403);
+    }
+    await next();
+  });
 
   app.get("/api/meego/status", async (c) => {
     try {

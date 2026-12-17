@@ -3,7 +3,7 @@ import {
   Blocks, Bot, Brain, History, House, Menu, Moon, PanelLeftClose,
   PanelLeftOpen, Search, Settings2, ShieldCheck, Sun, SquareTerminal, X, ArrowUpRight, Star,
 } from "lucide-react";
-import type { UiMode } from "../../shared/schemas.js";
+import type { ExtensionConfig, UiMode } from "../../shared/schemas.js";
 import type { Workbench } from "../../shared/workbench.js";
 import { BrandIcon } from "./BrandIcon";
 import { searchSettings } from "../lib/settingsSearch";
@@ -25,7 +25,7 @@ const shortcuts = [
   ["记忆与回复策略", "/memory#samples"], ["巡检策略", "/copilot#strategy"],
   ["AI 能力与提示词", "/copilot#capabilities"], ["授权与发送通道", "/copilot#channels"],
   ["飞书应用与接收人", "/settings#feishu"], ["AI 模型与 API Key", "/settings#ai"],
-  ["模式与数据备份", "/settings#general"], ["Meego 评论提案", "/plugins#proposals"],
+  ["模式与数据备份", "/settings#general"],
   ["微信通知模拟器", "/#simulate"],
 ];
 const pathFor = (id: NavTab) => id === "overview" ? "/" : "/" + id;
@@ -38,8 +38,9 @@ function readFavorites(): string[] {
   } catch { return []; }
 }
 
-export function Sidebar({ activeTab, onNavigate, uiMode, platform, version, hostname, sseConnected, dark, onToggleDark, work }: {
+export function Sidebar({ activeTab, onNavigate, uiMode, extensions, platform, version, hostname, sseConnected, dark, onToggleDark, work }: {
   activeTab: NavTab; onNavigate: (target: string) => void; uiMode: UiMode;
+  extensions?: ExtensionConfig;
   platform: string; version: string; hostname: string; sseConnected: boolean;
   dark: boolean; onToggleDark: () => void; work: Workbench | null;
 }) {
@@ -60,15 +61,17 @@ export function Sidebar({ activeTab, onNavigate, uiMode, platform, version, host
   const developer = uiMode === "developer";
   const items = navItems.filter(([id]) => developer || id !== "ai-commands");
   const counts: Partial<Record<NavTab, number>> = {
-    copilot: work?.counts.reply, memory: work?.counts.task, "ai-commands": work?.counts.command, plugins: work?.counts.proposal,
+    copilot: work?.counts.reply, memory: work?.counts.task, "ai-commands": work?.counts.command,
+    plugins: extensions?.bytedance ? work?.counts.proposal : 0,
   };
   const pages: Destination[] = items.map(([id, title]) => ({ title, target: pathFor(id), group: "页面" }));
   const actions: Destination[] = [
     ...shortcuts,
+    ...(extensions?.bytedance ? [["Meego 评论提案", "/plugins#proposals"]] : []),
     ...(developer ? [["本地代码工程", "/memory#projects"], ["新建 /ai 任务", "/ai-commands#new"], ["配置 /ai 策略", "/ai-commands#config"]] : []),
   ].map(([title, target]) => ({ title, target, group: "快捷入口" }));
   // Resolve only static routes visible in the current mode. Never store search text or queue content.
-  const fields = useMemo(() => searchSettings("", uiMode, true), [uiMode]);
+  const fields = useMemo(() => searchSettings("", uiMode, true, extensions), [uiMode, extensions]);
   const available = new Map([...fields, ...actions, ...pages].map(item => [item.target, item]));
   const pinned = favorites.flatMap(target => available.get(target) ?? []);
   const keyword = query.trim().toLowerCase();
@@ -76,13 +79,13 @@ export function Sidebar({ activeTab, onNavigate, uiMode, platform, version, host
   const favoritesOnly = ["收藏", "星标", "常用", "常用入口", "我的收藏"].includes(exactName);
   const destinations: Destination[] = [
     ...pages, ...actions,
-    ...(work?.queue ?? []).map(item => ({
+    ...(work?.queue ?? []).filter(item => item.kind !== "proposal" || extensions?.bytedance).map(item => ({
       title: item.title + " · " + item.detail, target: itemTarget(item), group: "待处理", transient: true,
     })),
   ];
   const candidates: Destination[] = favoritesOnly ? pinned : keyword ? [
     ...[...pages, ...actions].filter(item => item.title.toLowerCase().replace(/\s/g, "") === exactName),
-    ...searchSettings(keyword, uiMode),
+    ...searchSettings(keyword, uiMode, false, extensions),
     ...destinations.filter(item => item.title.toLowerCase().includes(keyword)),
   ] : [...pinned, ...destinations];
   const results = new Map<string, Destination>();

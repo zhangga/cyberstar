@@ -35,7 +35,7 @@ import {
   detectSchedulingIntent,
   formatCalendarPromptBlock,
 } from "../core/calendarHelper.js";
-import { FeishuAPIError, FeishuClient } from "../core/feishu.js";
+import { draftCardLinks, FeishuAPIError, FeishuClient } from "../core/feishu.js";
 import {
   extractFeishuMessageImageKeys,
   extractLinksFromText,
@@ -707,6 +707,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           .map((p) => ({ id: p.id, name: p.name }))
       : undefined;
     return FeishuClient.buildCopilotDraftCard(draft, this.configManager.config.feishu.domain, {
+      extensions: this.configManager.config.extensions,
       webFillOnly: cfg.webAutoFillOnly && this.resolveDeliveryChannel() === "web_browser",
       enableQuickNetworkProbe: cfg.enableQuickNetworkProbe,
       enableLinkResolution: cfg.enableLinkResolution,
@@ -750,13 +751,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
       this.collectMessageLinks(text, extraLinks),
       cfg.linkResolverDomains,
       3,
+      this.configManager.config.extensions,
     );
     if (candidates.length === 0) {
       return { promptBlock: "", hits: [] };
     }
     const hits: ResolvedLinkSummary[] = [];
     for (const link of candidates) {
-      const cached = this.storage.getCachedLinkSummary(link.normalizedUrl);
+      const cached = this.linkResolver?.getCachedSummary(link.normalizedUrl);
       if (cached && cached.ok) {
         hits.push({ ...cached, url: link.url, cached: true });
       }
@@ -790,13 +792,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
       this.collectMessageLinks(draft.originalText, opts.extraLinks),
       cfg.linkResolverDomains,
       2,
+      this.configManager.config.extensions,
     );
     if (candidates.length === 0) {
       return;
     }
-    const hasUncached = candidates.some(
-      (c) => !this.storage.getCachedLinkSummary(c.normalizedUrl),
-    );
+    const hasUncached = candidates.some((c) => !this.linkResolver?.getCachedSummary(c.normalizedUrl));
     if (!hasUncached) {
       return;
     }
@@ -1971,6 +1972,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
           toast: { type: "warning", content: "当前配置已关闭「确认后执行外部动作」" },
         };
       }
+      if (!draftCardLinks(draft.originalText, this.configManager.config.extensions).actionLabel) {
+        return { toast: { type: "warning", content: "当前设置下该草稿不再支持拟定执行方案" } };
+      }
       const prefixStr = this.configManager.config.aiCommand.prefix || "/ai";
       const created = await this.aiCommands.enqueueCommand({
         feishuMessageId: `draft_action_${draft.id}_${Date.now()}`,
@@ -2888,10 +2892,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const cfg = this.configManager.config.feishuCopilot;
     const allLinks = this.collectMessageLinks(draft.originalText, opts.extraLinks);
+    const { extensions } = this.configManager.config;
     const targets =
       mode === "auto"
-        ? selectAutoResolvableLinks(allLinks, cfg.linkResolverDomains, 2)
-        : selectManualResolvableLinks(allLinks, cfg.linkResolverDomains, 3);
+        ? selectAutoResolvableLinks(allLinks, cfg.linkResolverDomains, 2, extensions)
+        : selectManualResolvableLinks(allLinks, cfg.linkResolverDomains, 3, extensions);
 
     if (targets.length === 0) {
       if (mode === "auto") {
@@ -3148,6 +3153,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         draftAiReason: draft.aiReason,
         projects: enabledProjects,
         extraLinkDomains: cfg.linkResolverDomains,
+        extensions: this.configManager.config.extensions,
         enableLinkResolution: cfg.enableLinkResolution,
         enableQuickNetworkProbe: cfg.enableQuickNetworkProbe,
       });

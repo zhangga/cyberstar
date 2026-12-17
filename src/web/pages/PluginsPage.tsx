@@ -1,9 +1,12 @@
-import { useEffect, useState, type FormEvent } from "react";
+import { lazy, useEffect, useState, type FormEvent } from "react";
 import { RotateCw } from "lucide-react";
 import type { OverviewResponse, SafeAppConfig } from "../../shared/schemas.js";
 import { api } from "../lib/api";
 import { Badge, STATUS_LABELS, Switch } from "../components/Badge";
-import { MeegoAgentPanel } from "../components/MeegoAgentPanel";
+
+const MeegoAgentPanel = lazy(() =>
+  import("../components/MeegoAgentPanel").then(m => ({ default: m.MeegoAgentPanel })),
+);
 
 export function PluginsPage({
   overview,
@@ -82,7 +85,8 @@ export function PluginsPage({
   const macDiag = overview?.macDiagnostics;
   const showMac = overview?.platform === "darwin";
   const macPlugin = plugins.find(p => p.id === "mac_wechat");
-  const visible = plugins.filter(p => showMac || p.id !== "mac_wechat");
+  const enterprise = config?.extensions.bytedance;
+  const visible = plugins.filter(p => (showMac || p.id !== "mac_wechat") && (enterprise || p.id !== "meego_agent"));
   useEffect(() => {
     function reveal() {
       if (location.hash !== "#mac-wechat") return;
@@ -101,11 +105,11 @@ export function PluginsPage({
       <div>
         <h1>插件中心</h1>
         <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          管理当前设备的后台服务。插件开关立即生效，巡检参数需单独保存。
+          管理当前设备的后台服务。插件开关立即生效。{enterprise && "巡检参数需单独保存。"}
         </p>
       </div>
 
-      <div className={`grid gap-4 sm:grid-cols-2 ${showMac ? "xl:grid-cols-3" : ""}`}>
+      <div className={`grid gap-4 ${visible.length > 1 ? "sm:grid-cols-2" : ""} ${visible.length > 2 ? "xl:grid-cols-3" : ""}`}>
         {visible.map((p) => {
           const isPlanned = p.maturity === "planned";
           return (
@@ -168,12 +172,12 @@ export function PluginsPage({
         })}
       </div>
 
-      <MeegoAgentPanel
+      {enterprise && <MeegoAgentPanel
         config={config}
         refreshSignal={meegoSignal}
         onReload={onReload}
         onToast={onToast}
-      />
+      />}
 
       <details id="mac-wechat" key={String(showMac)} open={showMac} className="surface p-4 sm:p-5">
         <summary className="cursor-pointer text-sm font-semibold">Mac 微信通知监听{showMac ? "参数" : " · 仅适用于 macOS"}</summary>

@@ -67,6 +67,7 @@ describe("Workbench", () => {
 
   it("summarizes four queues, prioritizes failures and high urgency, and hides message bodies", async () => {
     seed(rt);
+    rt.configManager.updateFromPatch({ extensions: { bytedance: true } });
     const response = await app.request("/api/workbench");
     expect(response.status).toBe(200);
     const board = (await response.json()) as Workbench;
@@ -82,6 +83,17 @@ describe("Workbench", () => {
     ]));
     expect(board.recent).toHaveLength(5);
     expect(JSON.stringify(board)).not.toContain(hidden);
+  });
+
+  it("keeps old proposals out of queues, recent activity and briefings until the extension is enabled", async () => {
+    seed(rt);
+    const board = await (await app.request("/api/workbench")).json() as Workbench;
+    expect(board.counts).toEqual({ reply: 2, task: 1, command: 1, proposal: 0 });
+    expect([...board.queue, ...board.recent].some(item => item.kind === "proposal")).toBe(false);
+    expect(JSON.stringify(rt.memory.buildMorningBriefing())).not.toContain("检查表单");
+    rt.configManager.updateFromPatch({ extensions: { bytedance: true } });
+    const restored = await (await app.request("/api/workbench")).json() as Workbench;
+    expect(restored.queue.find(item => item.kind === "proposal")?.title).toBe("检查表单");
   });
 
   it("keeps older failures visible and opens linked records outside the latest page", async () => {
@@ -200,7 +212,7 @@ describe("Workbench", () => {
 
   it("hides developer work and counts in office mode without dropping other queues", async () => {
     seed(rt);
-    rt.configManager.updateFromPatch({ ui: { mode: "standard" } });
+    rt.configManager.updateFromPatch({ ui: { mode: "standard" }, extensions: { bytedance: true } });
     const board = (await (await app.request("/api/workbench")).json()) as Workbench;
     expect(board.counts).toEqual({ reply: 2, task: 1, command: 0, proposal: 1 });
     expect(board.today.completed).toBe(0);

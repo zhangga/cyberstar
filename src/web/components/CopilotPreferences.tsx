@@ -482,7 +482,7 @@ export function CopilotPreferences({
                   )}
                   {toggle(
                     "autoResolveInternalLinks",
-                    "自动解析内部链接",
+                    "自动解析工作链接",
                     "仅针对单聊、@我 和用表情唤回的消息。",
                     !c.enableLinkResolution,
                   )}

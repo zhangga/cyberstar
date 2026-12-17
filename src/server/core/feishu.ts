@@ -4,6 +4,7 @@ import {
   resolveAiGeneratedTagText,
   type AiCommandRecord,
   type CopilotDraftRecord,
+  type ExtensionConfig,
   type FeishuConfig,
   type FeishuDomain,
   type MeegoProposalRecord,
@@ -18,6 +19,18 @@ import { recapTrendRows, type ValueReport } from "../../shared/valueReport.js";
 import { extractLinksFromText } from "./feishuUser.js";
 import { selectManualResolvableLinks } from "./linkResolver.js";
 import { detectNetworkProbeSuggestion } from "./netProbe.js";
+
+// Old card buttons outlive configuration changes. Check the same rules on render and click.
+export function draftCardLinks(text: string, extensions?: ExtensionConfig) {
+  const links = selectManualResolvableLinks(extractLinksFromText(text), [], 3, extensions);
+  const target = links.find(l =>
+    l.category === "feishu_base" || l.category === "feishu_sheet" || l.category === "feishu_doc" ||
+    l.category === "feishu_wiki" || l.category === "feishu_task" || l.category === "feishu_approval" ||
+    l.category === "meego" || (l.category === "bytedance_internal" && l.categoryLabel !== "Codebase 代码/MR"),
+  );
+  const hasIntent = /资产盘点|资产台账|更新状态|填表|填写|第\s*[一二三四五六七八九十\d]+\s*列|多维表格|电子表格|飞书表格|台账|发起审批|创建任务/i.test(text);
+  return { links, actionLabel: target?.categoryLabel || (hasIntent ? "表格/事务" : "") };
+}
 
 export class FeishuAPIError extends Error {
   readonly code: number;
@@ -346,6 +359,7 @@ export class FeishuClient {
       enableQuickNetworkProbe?: boolean;
       enableLinkResolution?: boolean;
       enableActionExecution?: boolean;
+      extensions?: ExtensionConfig;
       appendAiGeneratedTag?: boolean;
       aiGeneratedTagText?: string;
       refineExpanded?: boolean;
@@ -623,12 +637,8 @@ export class FeishuClient {
         });
       }
 
+      const { links: resolvableLinks, actionLabel } = draftCardLinks(draft.originalText, opts.extensions);
       if (opts.enableLinkResolution !== false) {
-        const resolvableLinks = selectManualResolvableLinks(
-          extractLinksFromText(draft.originalText),
-          [],
-          3,
-        );
         if (resolvableLinks.length > 0) {
           const alreadyResolved = draft.aiReason.includes("🔗 已解析");
           const firstLabel = resolvableLinks[0].categoryLabel || "链接";
@@ -659,48 +669,25 @@ export class FeishuClient {
         }
       }
 
-      if (opts.enableActionExecution !== false) {
-        const actionLinks = selectManualResolvableLinks(
-          extractLinksFromText(draft.originalText),
-          [],
-          3,
-        ).filter(
-          (l) =>
-            (l.category === "feishu_base" ||
-              l.category === "feishu_sheet" ||
-              l.category === "feishu_doc" ||
-              l.category === "feishu_wiki" ||
-              l.category === "feishu_task" ||
-              l.category === "feishu_approval" ||
-              l.category === "meego" ||
-              (l.category === "bytedance_internal" && l.categoryLabel !== "Codebase 代码/MR")),
-        );
-        const hasActionIntent =
-          actionLinks.length > 0 ||
-          /资产盘点|资产台账|更新状态|填表|填写|第\s*[一二三四五六七八九十\d]+\s*列|多维表格|电子表格|飞书表格|台账|发起审批|创建任务/i.test(
-            draft.originalText,
-          );
-        if (hasActionIntent) {
-          const targetLabel = actionLinks[0]?.categoryLabel || "表格/事务";
-          bodyElements.push({
-            tag: "button",
-            type: "default",
-            width: "fill",
-            text: {
-              tag: "plain_text",
-              content: `🤖 用本地 Agent 拟定「${targetLabel}」执行方案（确认后再代写）`,
-            },
-            behaviors: [
-              {
-                type: "callback",
-                value: {
-                  action: "plan_action",
-                  draftId: String(draft.id),
-                },
+      if (opts.enableActionExecution !== false && actionLabel) {
+        bodyElements.push({
+          tag: "button",
+          type: "default",
+          width: "fill",
+          text: {
+            tag: "plain_text",
+            content: `🤖 用本地 Agent 拟定「${actionLabel}」执行方案（确认后再代写）`,
+          },
+          behaviors: [
+            {
+              type: "callback",
+              value: {
+                action: "plan_action",
+                draftId: String(draft.id),
               },
-            ],
-          });
-        }
+            },
+          ],
+        });
       }
 
       if (opts.enableQuickNetworkProbe !== false) {

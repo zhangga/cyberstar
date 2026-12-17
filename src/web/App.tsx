@@ -290,6 +290,7 @@ export function App() {
         onNavigate={navigate}
         work={work}
         uiMode={uiMode}
+        extensions={config?.extensions}
         platform={overview?.platform ?? ""}
         version={overview?.version ?? "0.1.0"}
         hostname={overview?.hostname ?? ""}
