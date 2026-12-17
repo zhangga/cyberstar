@@ -1630,28 +1630,21 @@ export class FeishuUserClient {
 
       // 2) Ordered fallbacks when Feishu returns a generic invalid_scope without naming specific scopes.
       if (isScopeError(attempt)) {
-        const fallbackCandidates: string[][] = [
-          dedupe([
-            ...requiredList,
-            ...COPILOT_OPTIONAL_REACTION_SCOPES,
-            ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
-            ...COPILOT_OPTIONAL_SEARCH_SCOPES,
-          ]),
-          dedupe([
-            ...requiredList,
-            ...COPILOT_OPTIONAL_REACTION_SCOPES,
-            ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
-          ]),
-          dedupe([
-            ...requiredList,
-            ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
-            ...COPILOT_OPTIONAL_SEARCH_SCOPES,
-          ]),
-          dedupe([...requiredList, ...COPILOT_OPTIONAL_CALENDAR_SCOPES]),
-          dedupe([...requiredList, ...COPILOT_OPTIONAL_SEARCH_SCOPES]),
-          requiredList,
+        const reactions = COPILOT_OPTIONAL_REACTION_SCOPES;
+        const calendar = COPILOT_OPTIONAL_CALENDAR_SCOPES;
+        const search = COPILOT_OPTIONAL_SEARCH_SCOPES;
+        // Prefer more capabilities. A tenant can enable reactions without calendar access.
+        const optionalGroups = [
+          [...reactions, ...calendar, ...search],
+          [...reactions, ...calendar],
+          [...reactions, ...search],
+          [...calendar, ...search],
+          reactions, calendar, search, [],
         ];
-        for (const candidate of fallbackCandidates) {
+        for (const group of optionalGroups) {
+          // Keep the original order and never put an explicitly rejected scope back.
+          const allowed = new Set<string>([...requiredList, ...group]);
+          const candidate = pruned.filter(scope => allowed.has(scope));
           const key = candidate.join(" ");
           if (triedKeys.has(key)) continue;
           attempt = await tryScopes(candidate);

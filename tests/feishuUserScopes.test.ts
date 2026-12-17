@@ -174,20 +174,23 @@ describe("FeishuUserClient scopes & upgrade", () => {
     }
   });
 
-  it("falls back through ordered scope tiers on generic invalid_scope errors", async () => {
+  it.each([
+    { name: "reactions and calendar", extra: [...COPILOT_OPTIONAL_REACTION_SCOPES, ...COPILOT_OPTIONAL_CALENDAR_SCOPES] },
+    { name: "reactions and search", extra: [...COPILOT_OPTIONAL_REACTION_SCOPES, ...COPILOT_OPTIONAL_SEARCH_SCOPES] },
+    { name: "reactions only", extra: [...COPILOT_OPTIONAL_REACTION_SCOPES] },
+    { name: "core only", extra: [] },
+  ])("keeps supported scopes on generic invalid_scope errors ($name)", async ({ extra }) => {
     const { storage, cleanup } = makeTempStorage();
     const client = new FeishuUserClient(makeFeishuConfig, storage);
     const seenScopes: string[][] = [];
+    const supported = new Set<string>([...COPILOT_REQUIRED_USER_SCOPES, ...extra]);
 
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
       const params = new URLSearchParams(String(init?.body ?? ""));
       const reqScopes = (params.get("scope") ?? "").split(/\s+/).filter(Boolean);
       seenScopes.push(reqScopes);
 
-      if (
-        reqScopes.includes("im:message.send_as_user") ||
-        reqScopes.includes("search:message")
-      ) {
+      if (reqScopes.some(scope => !supported.has(scope))) {
         return new Response(
           JSON.stringify({
             error: "invalid_scope",
@@ -212,15 +215,8 @@ describe("FeishuUserClient scopes & upgrade", () => {
     try {
       await client.startDeviceAuth();
       const last = seenScopes[seenScopes.length - 1];
-      expect(last).not.toContain("im:message.send_as_user");
-      expect(last).not.toContain("search:message");
-      expect(last).toEqual(
-        expect.arrayContaining([
-          ...COPILOT_REQUIRED_USER_SCOPES,
-          ...COPILOT_OPTIONAL_REACTION_SCOPES,
-          ...COPILOT_OPTIONAL_CALENDAR_SCOPES,
-        ]),
-      );
+      expect(new Set(last)).toEqual(supported);
+      expect(new Set(seenScopes.map(list => [...list].sort().join(" "))).size).toBe(seenScopes.length);
     } finally {
       client.dispose();
       cleanup();
