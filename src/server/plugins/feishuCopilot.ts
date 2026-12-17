@@ -15,6 +15,7 @@ import {
   type CopilotStatusResponse,
   type DraftRefineMode,
   type DraftRefineResult,
+  type ExtensionConfig,
   type FeishuCalendarEventItem,
   type FeishuCopilotConfig,
   type NetworkProbeKind,
@@ -56,6 +57,7 @@ import {
 } from "../core/historySearchHelper.js";
 import { planDraftRefineAction } from "../core/draftRefineHelper.js";
 import {
+  assertLinkContextCurrent,
   formatResolvedLinksPromptBlock,
   selectAutoResolvableLinks,
   selectManualResolvableLinks,
@@ -742,7 +744,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
   private buildCachedLinkContext(
     text: string,
     extraLinks?: FeishuMessageLinkRef[],
-  ): { promptBlock: string; hits: ResolvedLinkSummary[] } {
+  ): { promptBlock: string; hits: ResolvedLinkSummary[]; extensions?: ExtensionConfig } {
     const cfg = this.configManager.config.feishuCopilot;
     if (!cfg.enableLinkResolution) {
       return { promptBlock: "", hits: [] };
@@ -766,6 +768,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return {
       promptBlock: formatResolvedLinksPromptBlock(hits),
       hits,
+      extensions: hits.length ? this.configManager.config.extensions : undefined,
     };
   }
 
@@ -2304,13 +2307,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
   }
 
   // A digest's message ID belongs to the whole batch. Never replace it with a single draft.
-  private async patchDraftCard(draft: CopilotDraftRecord): Promise<void> {
+  private async patchDraftCard(draft: CopilotDraftRecord, linkExtensions?: ExtensionConfig): Promise<void> {
     const key = draft.cardMessageId;
     if (!key || draft.digestState === "sent" || !this.feishu.isConfigured()) return;
     // Serialize edits to each card, and drop superseded revisions while waiting on Feishu.
     const previous = this.draftCardPatches.get(key);
     const patch = (async () => {
       if (previous) await previous;
+      assertLinkContextCurrent(linkExtensions, this.configManager.config.extensions);
       const current = this.storage.getCopilotDraft(draft.id);
       if (current?.cardMessageId !== key || current.updatedAt !== draft.updatedAt || current.digestState === "sent") return;
       await this.feishu.patchCard(key, this.buildDraftCard(current));
@@ -2649,6 +2653,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
     });
 
+    assertLinkContextCurrent(cachedLinks.extensions, this.configManager.config.extensions);
     this.assertDraftCurrent(draft);
     const suggestedReply = aiRes.suggestedReply?.trim();
     if (!suggestedReply) throw new Error("AI 未返回有效回复，已保留原稿");
@@ -2659,7 +2664,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       errorMessage: "",
     })!;
 
-    if (!opts.skipPatchCard) await this.patchDraftCard(updated);
+    if (!opts.skipPatchCard) await this.patchDraftCard(updated, cachedLinks.extensions);
 
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
@@ -2921,6 +2926,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         forceRefresh: Boolean(opts.forceRefresh),
       });
 
+      assertLinkContextCurrent(extensions, this.configManager.config.extensions);
       if (mode === "manual") this.assertDraftCurrent(draft);
       const latest = this.storage.getCopilotDraft(draftId);
       if (!latest) {
@@ -2959,7 +2965,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             this.storage.updateCopilotDraft(draft.id, {
               aiReason: `${baseReason ? `${baseReason} · ` : ""}⚠️ 链接暂未解析（${failReason.slice(0, 64)}）`,
             }) ?? draft;
-          if (!opts.skipPatchCard) await this.patchDraftCard(failedDraft);
+          if (!opts.skipPatchCard) await this.patchDraftCard(failedDraft, extensions);
           this.bus.emit({
             type: "copilot",
             data: { event: "draft_updated", draft: failedDraft },
@@ -3061,6 +3067,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       const nextReason = `${cleanedBaseReason ? `${cleanedBaseReason} · ` : ""}${linkReasonTag}`;
 
       // Re-check right before persisting in case user sent/dismissed while LLM drafted
+      assertLinkContextCurrent(extensions, this.configManager.config.extensions);
       if (mode === "manual") this.assertDraftCurrent(draft);
       const freshBeforeSave = this.storage.getCopilotDraft(draftId);
       if (
@@ -3089,7 +3096,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         ...(keepUserEdit ? {} : { editedReply: "" }),
       })!;
 
-      if (!opts.skipPatchCard) await this.patchDraftCard(updated);
+      if (!opts.skipPatchCard) await this.patchDraftCard(updated, extensions);
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
       return {
         draft: updated,
@@ -3158,8 +3165,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
         enableQuickNetworkProbe: cfg.enableQuickNetworkProbe,
       });
 
-      const patchAndEmit = async (nextDraft: CopilotDraftRecord): Promise<CopilotDraftRecord> => {
-        if (!input.skipPatchCard) await this.patchDraftCard(nextDraft);
+      const patchAndEmit = async (nextDraft: CopilotDraftRecord, linkExtensions?: ExtensionConfig): Promise<CopilotDraftRecord> => {
+        if (!input.skipPatchCard) await this.patchDraftCard(nextDraft, linkExtensions);
         this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: nextDraft } });
         return nextDraft;
       };
@@ -3326,6 +3333,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         .replace(/\s*·\s*(?:💬\s*已按指示[^·]*|⚠️\s*推进失败[^·]*)$/u, "")
         .trim();
       const nextReason = `${baseReason ? `${baseReason} · ` : ""}💬 已按指示推进：${shortInst}`;
+      assertLinkContextCurrent(cachedLinks.extensions, this.configManager.config.extensions);
       this.assertDraftCurrent(draft);
       const updated = this.storage.updateCopilotDraft(draft.id, {
         aiSummary: aiRes.summary || draft.aiSummary,
@@ -3337,7 +3345,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         errorMessage: "",
       })!;
 
-      await patchAndEmit(updated);
+      await patchAndEmit(updated, cachedLinks.extensions);
       return {
         draft: updated,
         action: "rewrite",
@@ -4132,7 +4140,6 @@ export class FeishuCopilotPlugin extends BasePlugin {
             ...(enrichedMsg.links ?? []),
             ...(enrichedQuotedRecall?.links ?? []),
           ];
-          const recallCachedLinks = this.buildCachedLinkContext(recallQuestion, recallLinks);
           const hostPlatform = formatLocalHostPlatform();
           const selfName = auth.userName || undefined;
 
@@ -4171,6 +4178,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             }
           }
 
+          const recallCachedLinks = this.buildCachedLinkContext(recallQuestion, recallLinks);
           const findings = inv?.ok ? inv.summary.trim() : "";
           const directReply = inv?.ok && inv.hasClearAnswer !== false ? inv.suggestedReply.trim() : "";
           let aiRes: CopilotDraftResult;
@@ -4210,6 +4218,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
               enableEmojiReactions: cfg.enableEmojiReactions,
             };
             aiRes = await this.ai.draftFeishuReply(recallInput);
+            assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
             if (findings) aiRes = { ...aiRes, summary: findings, reason: autoInvTag };
 
             // A recall always creates a pending card. Retry once in drafting-only mode if
@@ -4227,6 +4236,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             }
           }
 
+          assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
           const recallPrefix = `[${recallLabel}·表情捞回] `;
           const projectSuffix = !autoInvTag && recallCtx.projectHint ? ` · ${recallCtx.projectHint}` : "";
           const recallAgentsSuffix = this.formatAgentsGuideSuffix(recallCtx.agentsGuideProjects);
@@ -4511,6 +4521,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             projectIds: unreadCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
             maxSteps: 5,
           });
+          assertLinkContextCurrent(unreadCachedLinks.extensions, this.configManager.config.extensions);
           const invHasClearAnswer = Boolean(
             inv.ok &&
               inv.hasClearAnswer !== false &&
@@ -4596,6 +4607,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           });
         }
 
+        assertLinkContextCurrent(unreadCachedLinks.extensions, this.configManager.config.extensions);
         const nowIso = new Date().toISOString();
         // Hard guarantee: @me (and optional @all) are NEVER suppressed by AI or buried in digest queue
         const shouldNotify = isForceMention ? true : aiRes.shouldNotify;

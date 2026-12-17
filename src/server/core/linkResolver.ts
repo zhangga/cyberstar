@@ -808,6 +808,13 @@ function scopedLinkKey(url: string, extensions: ExtensionConfig): string {
   return extensions.bytedance ? url : `public:${url}`;
 }
 
+// Link results can outlive their settings while the model drafts or a card edit waits in line.
+export function assertLinkContextCurrent(source: ExtensionConfig | undefined, current: ExtensionConfig) {
+  if (source && source.bytedance !== current.bytedance) {
+    throw new Error("企业扩展设置已变化，请重新解析链接");
+  }
+}
+
 export class LinkResolverService {
   private activeRuns = 0;
   private readonly waitQueue: Array<() => void> = [];
@@ -985,9 +992,7 @@ export class LinkResolverService {
       }
     }
 
-    if (extensions.bytedance !== this.getExtensions().bytedance) {
-      throw new Error("企业扩展设置已变化，请重新解析链接");
-    }
+    assertLinkContextCurrent(extensions, this.getExtensions());
     const ordered: ResolvedLinkSummary[] = uniqueLinks.map(
       (l) => cachedByNorm.get(l.normalizedUrl) ?? fetchedByNorm.get(l.normalizedUrl)!,
     );
@@ -1013,9 +1018,7 @@ export class LinkResolverService {
     await this.acquireSlot();
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cyberstar-link-"));
     try {
-      if (context.extensions.bytedance !== this.getExtensions().bytedance) {
-        throw new Error("企业扩展设置已变化，请重新解析链接");
-      }
+      assertLinkContextCurrent(context.extensions, this.getExtensions());
       const prompt = buildLinkResolverPrompt({ links, ...context });
 
       const rawOutput =

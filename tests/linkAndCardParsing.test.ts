@@ -408,7 +408,7 @@ describe("SQLite link cache, Card 2.0 button, and FeishuCopilotPlugin link resol
     expect(pruned).toBe(1);
   });
 
-  it("renders Card 2.0 resolve_links button and executes resolveLinksForDraft end-to-end", async () => {
+  function setupLinkDraft() {
     const { storage, dataDir } = makeStorage();
     const configManager = new ConfigManager(storage);
     configManager.updateFromPatch({
@@ -515,6 +515,49 @@ describe("SQLite link cache, Card 2.0 button, and FeishuCopilotPlugin link resol
       updatedAt: nowIso,
     });
 
+    return { storage, configManager, draft, copilot, draftSpy, resolveSpy, patchCardSpy };
+  }
+
+  it.each(["manual", "auto"] as const)("discards %s link results if the extension closes during drafting", async mode => {
+    const { storage, configManager, draft, copilot, draftSpy, patchCardSpy } = setupLinkDraft();
+    configManager.updateFromPatch({ extensions: { bytedance: true } });
+    draftSpy.mockImplementationOnce(async () => {
+      configManager.updateFromPatch({ extensions: { bytedance: false } });
+      if (mode === "auto") throw new Error("Model unavailable");
+      return {
+        shouldNotify: true, urgency: "normal", summary: "工单摘要",
+        suggestedReply: "根据工单内容回复", suggestedReaction: "", reason: "工单上下文",
+      };
+    });
+    await expect(copilot.resolveLinksForDraft(draft.id, { mode })).rejects.toThrow("企业扩展设置已变化");
+    expect(storage.getCopilotDraft(draft.id)).toEqual(draft);
+    expect(patchCardSpy).not.toHaveBeenCalled();
+  });
+
+  it("does not apply a rewrite based on a cached enterprise summary after opt-out", async () => {
+    const { storage, configManager, draft, copilot, draftSpy, patchCardSpy } = setupLinkDraft();
+    configManager.updateFromPatch({ extensions: { bytedance: true } });
+    const url = draft.originalText.split("\n")[0];
+    storage.setCachedLinkSummary({
+      url, normalizedUrl: normalizeLinkCacheKey(url), title: "示例缓存标题", sourceType: "工单",
+      summary: "示例缓存摘要", keyPoints: [], actionItems: [], toolUsed: "demo-cli",
+      engine: "codex_cli", cached: false, ok: true, resolvedAt: new Date().toISOString(),
+    });
+    draftSpy.mockImplementationOnce(async input => {
+      expect(input.linkContext).toContain("示例缓存标题");
+      configManager.updateFromPatch({ extensions: { bytedance: false } });
+      return {
+        shouldNotify: true, urgency: "normal", summary: "摘要",
+        suggestedReply: "含有缓存信息的回复", suggestedReaction: "", reason: "缓存",
+      };
+    });
+    await expect(copilot.regenerateDraft(draft.id)).rejects.toThrow("企业扩展设置已变化");
+    expect(storage.getCopilotDraft(draft.id)).toEqual(draft);
+    expect(patchCardSpy).not.toHaveBeenCalled();
+  });
+
+  it("renders Card 2.0 resolve_links button and executes resolveLinksForDraft end-to-end", async () => {
+    const { storage, configManager, draft, copilot, draftSpy, resolveSpy, patchCardSpy } = setupLinkDraft();
     // Verify Card 2.0 renders the resolve_links button before resolution
     const initialCardJson = JSON.stringify(
       FeishuClient.buildCopilotDraftCard(draft, "feishu", { enableLinkResolution: true }),
