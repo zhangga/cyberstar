@@ -78,6 +78,12 @@ import type { Storage } from "../storage.js";
 const AI_COMMAND_BASELINE_KV = "ai_command_baseline_ms";
 const REACTION_RECALL_BASELINE_KV = "copilot_reaction_recall_baseline_ms";
 
+// An explicit blank means the user cleared the editor. Only absent inputs may use the suggestion.
+function resolveReplyText(input: unknown, fallback: string): string {
+  if (input === undefined) return fallback.trim();
+  return typeof input === "string" ? input.trim() : "";
+}
+
 function isEligibleBareBotDmInstruction(text: string): boolean {
   const clean = text.trim();
   if (!clean) return false;
@@ -168,6 +174,7 @@ export interface CopilotScanResult {
 }
 
 const FOCUS_UNTIL_KV_KEY = "copilot_focus_until_ms";
+const LAST_DIGEST_SLOT_KEY = "copilot_last_digest_slot_ms";
 
 function parseClockMinutes(hhmm: string, fallbackMinutes: number): number {
   const m = String(hhmm ?? "")
@@ -289,6 +296,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
   private lastScanSummary = "尚未执行扫描";
   private lastDigestAt: string | null = null;
   private lastDigestMs = 0;
+  private lastDigestCheckMs = 0;
   private lastPruneMs = 0;
 
   setProfileDistiller(distiller: ProfileDistiller): void {
@@ -326,6 +334,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             text: opts.text,
             fillOnly,
           });
+          if (!res.delivered && !res.filledOnly) throw new Error("网页版尚未确认发送");
           return `${res.filledOnly ? "web_fill" : "web"}_${res.strategy}_${Date.now()}`;
         }
         return this.feishuUser.sendChatMessageAsUser(opts.chatId, opts.text, crypto.randomUUID());
@@ -676,6 +685,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           .map((p) => ({ id: p.id, name: p.name }))
       : undefined;
     return FeishuClient.buildCopilotDraftCard(draft, this.configManager.config.feishu.domain, {
+      webFillOnly: cfg.webAutoFillOnly && this.resolveDeliveryChannel() === "web_browser",
       enableQuickNetworkProbe: cfg.enableQuickNetworkProbe,
       enableLinkResolution: cfg.enableLinkResolution,
       enableActionExecution: Boolean(
@@ -1741,10 +1751,20 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
 
       if (actionKind === "ai_cmd_notify_chat") {
-        const submittedReply =
-          typeof formValue.chat_reply_text === "string" ? formValue.chat_reply_text.trim() : "";
-        const finalReply = submittedReply || cmd.suggestedChatReply;
-        if (!finalReply.trim()) {
+        if (cmd.replyFilled || cmd.replySent) {
+          return {
+            toast: {
+              type: "info",
+              content: cmd.replyFilled ? "已填入网页版，请在原会话核对发送状态" : "本轮结果已同步",
+            },
+            card: { type: "raw", data: FeishuClient.buildAiCommandCard(cmd, feishuCfg.domain) },
+          };
+        }
+        const finalReply = resolveReplyText(
+          "chat_reply_text" in formValue ? formValue.chat_reply_text : action.input_value,
+          cmd.suggestedChatReply,
+        );
+        if (!finalReply) {
           return { toast: { type: "warning", content: "回复内容不能为空" } };
         }
         if (this.resolveDeliveryChannel() === "web_browser") {
@@ -1752,7 +1772,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
           return {
             toast: {
               type: "info",
-              content: `正在通过飞书网页版发送修复结果到「${cmd.linkedChatName || "原会话"}」...`,
+              content: this.configManager.config.feishuCopilot.webAutoFillOnly
+                ? "正在填入网页版，请核对后手动发送"
+                : `正在通过飞书网页版发送修复结果到「${cmd.linkedChatName || "原会话"}」...`,
             },
           };
         }
@@ -1787,7 +1809,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         const d = this.storage.getCopilotDraft(id);
         if (!d) continue;
         const u =
-          d.status === "pending"
+          d.status === "pending" && !d.replyMessageId.startsWith("web_fill_")
             ? this.storage.updateCopilotDraft(id, {
                 status: "dismissed",
                 digestState: "sent",
@@ -2064,7 +2086,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (actionKind === "dismiss") {
       const updated = await this.dismissDraft(draft.id, { skipPatchCard: true });
       return {
-        toast: { type: "info", content: "已忽略该条消息" },
+        toast: {
+          type: "info",
+          content: updated.replyMessageId.startsWith("web_fill_") ? "已标记处理完成" : "已忽略该条消息",
+        },
         card: {
           type: "raw",
           data: this.buildDraftCard(updated),
@@ -2073,14 +2098,17 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     if (actionKind === "send_reply") {
-      const submittedText =
-        typeof formValue.reply_text === "string"
-          ? formValue.reply_text.trim()
-          : typeof action.input_value === "string"
-            ? action.input_value.trim()
-            : "";
-      const finalReply = submittedText || draft.editedReply || draft.suggestedReply;
-      if (!finalReply.trim()) {
+      if (draft.status === "sent" || draft.status === "dismissed") {
+        return { toast: { type: "info", content: "该草稿已处理" } };
+      }
+      if (draft.replyMessageId.startsWith("web_fill_")) {
+        return { toast: { type: "info", content: "已填入网页版，请核对后手动发送" } };
+      }
+      const finalReply = resolveReplyText(
+        "reply_text" in formValue ? formValue.reply_text : action.input_value,
+        draft.editedReply || draft.suggestedReply,
+      );
+      if (!finalReply) {
         return {
           toast: { type: "warning", content: "回复内容不能为空" },
         };
@@ -2108,7 +2136,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
         // then patch the Feishu card in-place when finished.
         void this.approveAndSendDraft(draft.id, finalReply).catch(() => {});
         return {
-          toast: { type: "info", content: "已确认，正在通过飞书网页版发送..." },
+          toast: {
+            type: "info",
+            content: cfg.webAutoFillOnly ? "正在填入网页版，请核对后手动发送" : "已确认，正在通过飞书网页版发送...",
+          },
           card: {
             type: "raw",
             data: this.buildDraftCard(sendingDraft),
@@ -2167,15 +2198,15 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (draft.status === "sent") {
       return draft;
     }
+    if (draft.status === "dismissed") throw new Error("该草稿已处理");
+    if (draft.replyMessageId.startsWith("web_fill_")) {
+      throw new Error("已填入网页版，请核对后手动发送");
+    }
     if (this.inFlightDraftOps.has(draftId)) {
       throw new Error(`草稿 #${draftId} 正在发送中，请勿重复操作`);
     }
 
-    const rawReplyText = (
-      customReplyText?.trim() ||
-      draft.editedReply.trim() ||
-      draft.suggestedReply.trim()
-    ).trim();
+    const rawReplyText = resolveReplyText(customReplyText, draft.editedReply || draft.suggestedReply);
     if (!rawReplyText) {
       throw new Error("回复内容不能为空");
     }
@@ -2202,6 +2233,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           text: replyText,
           fillOnly,
         });
+        if (!webRes.delivered && !webRes.filledOnly) throw new Error("网页版尚未确认发送");
         replyMessageId = `${webRes.filledOnly ? "web_fill" : "web"}_${webRes.strategy}_${Date.now()}`;
       } else {
         const uuid = this.deterministicUuid(`draft_reply:${draft.id}:${replyText}`);
@@ -2225,10 +2257,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
         }
       }
 
+      const filledOnly = replyMessageId.startsWith("web_fill_");
       const updated = this.storage.updateCopilotDraft(draft.id, {
         editedReply: replyText,
         replyMessageId,
-        status: "sent",
+        status: filledOnly ? "pending" : "sent",
+        ...(draft.digestState === "queued" ? { digestState: "none" as const } : {}),
         errorMessage: "",
       })!;
 
@@ -2244,7 +2278,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
 
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
-      if (this.memory) {
+      if (this.memory && !filledOnly) {
         void this.memory.onReplySent(updated).catch(() => {});
       }
       return updated;
@@ -2664,7 +2698,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       draft = latest;
 
       // Never mutate already-sent or dismissed drafts during background auto-backfill
-      if (mode === "auto" && (draft.status === "sent" || draft.status === "dismissed")) {
+      if (mode === "auto" && (draft.status !== "pending" || draft.replyMessageId.startsWith("web_fill_"))) {
         return {
           draft,
           results: batch.results,
@@ -2807,7 +2841,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       if (
         mode === "auto" &&
         freshBeforeSave &&
-        (freshBeforeSave.status === "sent" || freshBeforeSave.status === "dismissed")
+        (freshBeforeSave.status !== "pending" || freshBeforeSave.replyMessageId.startsWith("web_fill_"))
       ) {
         return {
           draft: freshBeforeSave,
@@ -3202,15 +3236,53 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
   }
 
-  /**
-   * Flush all queued low-urgency drafts into a single batched Feishu Digest card.
-   */
+  /** Use elapsed slots rather than exact minutes, as one scan can span several minutes. */
+  async maybeRunScheduledDigest(now = new Date()): Promise<void> {
+    const cfg = this.configManager.config.feishuCopilot;
+    const nowMs = now.getTime();
+    if (!cfg.lowUrgencyDigestEnabled) {
+      this.lastDigestCheckMs = nowMs;
+      return;
+    }
+    if (!this.lastDigestCheckMs) this.lastDigestCheckMs = Math.floor(nowMs / 60_000) * 60_000 - 1;
+    if (this.getFocusState(now).active) return;
+    if (cfg.digestSchedule === "interval") {
+      this.lastDigestCheckMs = nowMs;
+      if (!this.lastDigestMs) this.lastDigestMs = nowMs;
+      if (nowMs - this.lastDigestMs >= cfg.digestIntervalMinutes * 60_000) {
+        await this.flushLowUrgencyDigest();
+      }
+      return;
+    }
+
+    // Coalesce multiple missed slots into one digest after quiet hours. Persist consumed
+    // slots, even if empty, so a restart during the same minute cannot double-send.
+    const lastSlot = Math.max(...cfg.digestTimes.map((time) => {
+      const [hour, minute] = time.split(":").map(Number);
+      const slot = new Date(nowMs);
+      slot.setHours(hour, minute, 0, 0);
+      if (slot.getTime() > nowMs) slot.setDate(slot.getDate() - 1);
+      return slot.getTime();
+    }));
+    if (
+      lastSlot > this.lastDigestCheckMs &&
+      lastSlot > (this.storage.getKv<number>(LAST_DIGEST_SLOT_KEY) ?? 0)
+    ) {
+      const result = await this.flushLowUrgencyDigest();
+      if (!result.ok) return;
+      this.storage.setKv(LAST_DIGEST_SLOT_KEY, lastSlot);
+    }
+    this.lastDigestCheckMs = nowMs;
+  }
+
+  /** Flush queued low-urgency drafts into a single batched Feishu Digest card. */
   async flushLowUrgencyDigest(opts: { dryRun?: boolean } = {}): Promise<{
     ok: boolean;
     count: number;
     cardMessageId: string;
     message: string;
   }> {
+    if (opts.dryRun) return this.doFlushLowUrgencyDigest(opts);
     if (this.digestFlushInFlight) {
       return this.digestFlushInFlight;
     }
@@ -3236,18 +3308,21 @@ export class FeishuCopilotPlugin extends BasePlugin {
       };
     }
 
-    let cardMessageId = "";
+    if (opts.dryRun) {
+      return { ok: true, count: queued.length, cardMessageId: "", message: `仅演练，${queued.length} 条消息仍在汇总队列中` };
+    }
+    if (!this.feishu.canSend()) {
+      return { ok: false, count: 0, cardMessageId: "", message: "飞书接收目标未配置，已保留待汇总消息" };
+    }
     const { host, port } = this.configManager.config.server;
     const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
-    if (!opts.dryRun && this.feishu.canSend()) {
-      if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
-        this.ensureWsConnected();
-      }
-      const card = FeishuClient.buildCopilotDigestCard(queued, {
-        consoleUrl: `http://${safeHost}:${port}`,
-      });
-      cardMessageId = await this.feishu.sendCard(card);
+    if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
+      this.ensureWsConnected();
     }
+    const card = FeishuClient.buildCopilotDigestCard(queued, {
+      consoleUrl: `http://${safeHost}:${port}`,
+    });
+    const cardMessageId = await this.feishu.sendCard(card);
 
     for (const d of queued) {
       this.storage.updateCopilotDraft(d.id, {
@@ -3281,6 +3356,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const { deletedDrafts } = this.storage.pruneExpiredCopilotDrafts(
       retentionHours,
       minSeenHours,
+      cfg.pendingDraftRetentionHours,
     );
     if (deletedDrafts > 0) {
       this.bus.emit({
@@ -4551,7 +4627,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const shouldNotify = aiRes.shouldNotify !== false;
     const deferToDigest = Boolean(
-      shouldNotify && input.respectDigest && aiRes.urgency === "low" && cfg.lowUrgencyDigestEnabled,
+      shouldNotify && input.sendCard === true && input.respectDigest &&
+        aiRes.urgency === "low" && cfg.lowUrgencyDigestEnabled,
     );
 
     const simProjectSuffix = !autoInvUsed && simCtx.projectHint ? ` · ${simCtx.projectHint}` : "";
@@ -4587,7 +4664,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       updatedAt: nowIso,
     });
 
-    const shouldSendCard = shouldNotify && input.sendCard !== false && !deferToDigest;
+    const shouldSendCard = shouldNotify && input.sendCard === true && !deferToDigest;
     if (shouldSendCard && this.feishu.canSend()) {
       // Ensure WSClient is up so clicking the card buttons works immediately
       if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
@@ -4605,6 +4682,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
   // ---- Background polling loop ----
 
   protected override async runLoop(signal: AbortSignal): Promise<void> {
+    this.lastDigestCheckMs = Math.floor(Date.now() / 60_000) * 60_000 - 1;
     this.ensureWsConnected();
     this.pruneExpiredDrafts();
     this.touchHeartbeat();
@@ -4646,16 +4724,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           const res = await this.scanUnreadMessages({ signal });
           this.lastError = null;
 
-          // Flush queued digest automatically when not in Focus/Quiet mode
-          const focusNow = this.getFocusState();
-          if (!focusNow.active && cfg.lowUrgencyDigestEnabled) {
-            const intervalMs = Math.max(5, cfg.digestIntervalMinutes) * 60_000;
-            if (this.lastDigestMs === 0) {
-              this.lastDigestMs = Date.now();
-            } else if (Date.now() - this.lastDigestMs >= intervalMs) {
-              await this.flushLowUrgencyDigest().catch(() => {});
-            }
-          }
+          if (!signal.aborted) await this.maybeRunScheduledDigest().catch(() => {});
 
           // Run scheduled Morning Briefing, evening Daily Starlight Recap, & periodic Profile Distillation
           if (this.memory) {

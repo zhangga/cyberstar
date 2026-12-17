@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AppConfigSchema,
+  DEFAULT_PENDING_DRAFT_RETENTION_HOURS,
   type AppConfig,
   type SafeAppConfig,
 } from "../shared/schemas.js";
@@ -15,6 +16,22 @@ import {
 
 const CONFIG_KV_KEY = "app_config";
 const SECRET_KEEP_SENTINEL = "__KEEP_EXISTING__";
+
+// Only migrate stored documents and backups. Editing the processed TTL alone
+// must leave the user's independent pending TTL untouched.
+function migrateDraftRetention(config: Record<string, unknown>): Record<string, unknown> {
+  const copilot = config.feishuCopilot as Record<string, unknown> | undefined;
+  if (typeof copilot?.draftRetentionHours !== "number" || copilot.pendingDraftRetentionHours !== undefined) {
+    return config;
+  }
+  return {
+    ...config,
+    feishuCopilot: {
+      ...copilot,
+      pendingDraftRetentionHours: Math.max(DEFAULT_PENDING_DRAFT_RETENTION_HOURS, copilot.draftRetentionHours),
+    },
+  };
+}
 
 export function loadDotenv(envPath: string): void {
   if (!fs.existsSync(envPath)) return;
@@ -123,7 +140,7 @@ export class ConfigManager {
       return envCfg;
     }
 
-    const parsed = AppConfigSchema.safeParse(saved);
+    const parsed = AppConfigSchema.safeParse(migrateDraftRetention(saved));
     const merged = parsed.success ? parsed.data : envCfg;
     if (!parsed.success) {
       console.warn(
@@ -182,6 +199,10 @@ export class ConfigManager {
       feishu: { ...clone.feishu, appSecret: "" },
       ai: { ...clone.ai, apiKey: "" },
     };
+  }
+
+  restoreFromBackup(config: Record<string, unknown>): AppConfig {
+    return this.updateFromPatch(migrateDraftRetention(config));
   }
 
   updateFromPatch(patch: Record<string, unknown>): AppConfig {

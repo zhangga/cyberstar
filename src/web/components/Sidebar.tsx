@@ -1,137 +1,230 @@
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
-  Bot,
-  Brain,
-  History,
-  LayoutGrid,
-  Moon,
-  Settings,
-  ShieldCheck,
-  Sun,
-  Terminal,
+  Blocks, Bot, Brain, History, House, Menu, Moon, PanelLeftClose,
+  PanelLeftOpen, Search, Settings2, ShieldCheck, Sun, SquareTerminal, X, ArrowUpRight, Star,
 } from "lucide-react";
 import type { UiMode } from "../../shared/schemas.js";
-import { Badge } from "./Badge";
+import type { Workbench } from "../../shared/workbench.js";
 import { BrandIcon } from "./BrandIcon";
+import { searchSettings } from "../lib/settingsSearch";
 
-export type NavTab =
-  | "overview"
-  | "copilot"
-  | "ai-commands"
-  | "memory"
-  | "plugins"
-  | "rules"
-  | "settings"
-  | "history";
+export type NavTab = "overview" | "copilot" | "ai-commands" | "memory" | "plugins" | "rules" | "settings" | "history";
 
-const NAV_ITEMS: Array<{
-  id: NavTab;
-  label: string;
-  icon: typeof Activity;
-  developerOnly?: boolean;
-}> = [
-  { id: "overview", label: "总览与联调", icon: Activity },
-  { id: "copilot", label: "飞书 AI 副驾", icon: Bot },
-  { id: "ai-commands", label: "/ai 代码助手", icon: Terminal, developerOnly: true },
-  { id: "memory", label: "数字记忆", icon: Brain },
-  { id: "plugins", label: "插件中心", icon: LayoutGrid },
-  { id: "rules", label: "过滤与隐私规则", icon: ShieldCheck },
-  { id: "settings", label: "飞书与 AI 配置", icon: Settings },
-  { id: "history", label: "事件历史", icon: History },
+const navItems = [
+  ["overview", "工作台", House],
+  ["copilot", "飞书副驾", Bot],
+  ["memory", "数字记忆", Brain],
+  ["ai-commands", "AI 任务", SquareTerminal],
+  ["plugins", "插件中心", Blocks],
+  ["history", "事件历史", History],
+  ["rules", "过滤与隐私", ShieldCheck],
+  ["settings", "设置", Settings2],
+] as const;
+const shortcuts = [
+  ["新建记忆或待办", "/memory#add"], ["查看承诺", "/memory#commitments"], ["联系人画像", "/memory#contacts"],
+  ["记忆与回复策略", "/memory#samples"], ["巡检策略", "/copilot#strategy"],
+  ["AI 能力与提示词", "/copilot#capabilities"], ["授权与发送通道", "/copilot#channels"],
+  ["飞书应用与接收人", "/settings#feishu"], ["AI 模型与 API Key", "/settings#ai"],
+  ["模式与数据备份", "/settings#general"], ["Meego 评论提案", "/plugins#proposals"],
+  ["微信通知模拟器", "/#simulate"],
 ];
+const pathFor = (id: NavTab) => id === "overview" ? "/" : "/" + id;
+const favoritesKey = "cyberstar-favorites";
+type Destination = { title: string; target: string; group: string; transient?: boolean };
+function readFavorites(): string[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(favoritesKey) ?? "[]");
+    return Array.isArray(stored) ? [...new Set(stored.filter((s): s is string => typeof s === "string"))] : [];
+  } catch { return []; }
+}
 
-export function Sidebar({
-  activeTab,
-  onSelectTab,
-  uiMode = "developer",
-  platform,
-  version,
-  hostname,
-  sseConnected,
-  dark,
-  onToggleDark,
-}: {
-  activeTab: NavTab;
-  onSelectTab: (tab: NavTab) => void;
-  uiMode?: UiMode;
-  platform: string;
-  version: string;
-  hostname: string;
-  sseConnected: boolean;
-  dark: boolean;
-  onToggleDark: () => void;
+export function Sidebar({ activeTab, onNavigate, uiMode, platform, version, hostname, sseConnected, dark, onToggleDark, work }: {
+  activeTab: NavTab; onNavigate: (target: string) => void; uiMode: UiMode;
+  platform: string; version: string; hostname: string; sseConnected: boolean;
+  dark: boolean; onToggleDark: () => void; work: Workbench | null;
 }) {
-  const platLabel =
-    platform === "darwin" ? "macOS" : platform === "windows" ? "Windows" : platform || "...";
-  const visibleItems = NAV_ITEMS.filter((item) => uiMode === "developer" || !item.developerOnly);
-
-  return (
-    <aside className="flex w-full shrink-0 flex-col border-b border-zinc-200 bg-white px-4 py-5 dark:border-zinc-800 dark:bg-zinc-900 lg:sticky lg:top-0 lg:h-screen lg:w-64 lg:border-r lg:border-b-0">
-      <div className="flex items-center justify-between gap-3 px-2">
-        <div className="flex items-center gap-3">
-          <BrandIcon className="h-9 w-9 shrink-0 rounded-xl shadow-xs ring-1 ring-black/5 dark:ring-white/10" />
-          <div>
-            <div className="text-base font-bold tracking-tight">CyberStar</div>
-            <div className="text-xs text-zinc-500 dark:text-zinc-400">
-              个人数字星体 v{version || "0.1.0"}
-            </div>
-          </div>
-        </div>
-        <button
-          type="button"
-          onClick={onToggleDark}
-          aria-label={dark ? "切换浅色模式" : "切换深色模式"}
-          title={dark ? "切换浅色模式" : "切换深色模式"}
-          className="inline-flex h-8 w-8 items-center justify-center rounded-lg border border-zinc-200 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800 lg:hidden"
-        >
-          {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
+  const [compact, setCompact] = useState(() => {
+    try { return localStorage.getItem("cyberstar-compact") === "yes"; }
+    catch { return false; }
+  });
+  function toggleCompact() {
+    setCompact(!compact);
+    try { localStorage.setItem("cyberstar-compact", compact ? "no" : "yes"); }
+    catch { /* Keep the selection for the current session. */ }
+  }
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
+  const [favorites, setFavorites] = useState(readFavorites);
+  const dialog = useRef<HTMLDialogElement>(null);
+  const drawer = useRef<HTMLDialogElement>(null);
+  const developer = uiMode === "developer";
+  const items = navItems.filter(([id]) => developer || id !== "ai-commands");
+  const counts: Partial<Record<NavTab, number>> = {
+    copilot: work?.counts.reply, memory: work?.counts.task, "ai-commands": work?.counts.command, plugins: work?.counts.proposal,
+  };
+  const pages: Destination[] = items.map(([id, title]) => ({ title, target: pathFor(id), group: "页面" }));
+  const actions: Destination[] = [
+    ...shortcuts,
+    ...(developer ? [["本地代码工程", "/memory#projects"], ["新建 /ai 任务", "/ai-commands#new"], ["配置 /ai 策略", "/ai-commands#config"]] : []),
+  ].map(([title, target]) => ({ title, target, group: "快捷入口" }));
+  // Resolve only static routes visible in the current mode. Never store search text or queue content.
+  const fields = useMemo(() => searchSettings("", uiMode, true), [uiMode]);
+  const available = new Map([...fields, ...actions, ...pages].map(item => [item.target, item]));
+  const pinned = favorites.flatMap(target => available.get(target) ?? []);
+  const keyword = query.trim().toLowerCase();
+  const exactName = keyword.replace(/\s/g, "");
+  const destinations: Destination[] = [
+    ...pages, ...actions,
+    ...(work?.queue ?? []).map(item => ({
+      title: item.title + " · " + item.detail, target: itemTarget(item), group: "待处理", transient: true,
+    })),
+  ];
+  const candidates: Destination[] = keyword ? [
+    ...pages.filter(item => item.title.toLowerCase().replace(/\s/g, "") === exactName),
+    ...searchSettings(keyword, uiMode),
+    ...destinations.filter(item => item.title.toLowerCase().includes(keyword)),
+  ] : [...pinned, ...destinations];
+  const results = new Map<string, Destination>();
+  for (const item of candidates) {
+    if (!results.has(item.target)) results.set(item.target, item);
+  }
+  const links = [...results.values()];
+  const activeIndex = Math.min(selected, links.length - 1);
+  function toggleFavorite(target: string) {
+    const next = favorites.includes(target) ? favorites.filter(p => p !== target) : [target, ...favorites];
+    setFavorites(next);
+    try { localStorage.setItem(favoritesKey, JSON.stringify(next)); }
+    catch { /* Favorites still work for this session. */ }
+    if (!keyword) setSelected(0);
+  }
+  function openSearch() {
+    drawer.current?.close();
+    setQuery("");
+    setSelected(0);
+    dialog.current?.showModal();
+    dialog.current?.querySelector("#find-options")?.scrollTo(0, 0);
+    dialog.current?.querySelector("input")?.focus();
+  }
+  function navigate(target: string) {
+    dialog.current?.close();
+    drawer.current?.close();
+    onNavigate(target);
+  }
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if ((!event.metaKey && !event.ctrlKey) || event.altKey || event.shiftKey || event.key.toLowerCase() !== "k") return;
+      if (document.querySelector('dialog[open], [aria-modal="true"]')) return;
+      event.preventDefault();
+      openSearch();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, []);
+  useEffect(() => {
+    if (dialog.current?.open) dialog.current.querySelector('[data-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [activeIndex, query]);
+  const theme = dark ? "切换浅色模式" : "切换深色模式";
+  const platformName = platform === "darwin" ? "macOS" : platform === "windows" ? "Windows" : platform;
+  const logo = <div className="brand"><BrandIcon className="size-9 shrink-0" /><span>CyberStar</span></div>;
+  const toggle = <button type="button" className="icon-button" onClick={onToggleDark} title={theme} aria-label={theme}>{dark ? <Sun /> : <Moon />}</button>;
+  const menu = <>
+    <button type="button" onClick={openSearch} className="quick-find" title="快速查找 (Ctrl K)" aria-label="快速查找">
+      <Search /><span>快速查找</span><kbd>{/Mac/.test(navigator.platform) ? "⌘" : "Ctrl"} K</kbd>
+    </button>
+    <nav aria-label="主导航">{items.map(([id, name, Icon]) => {
+      const n = counts[id] ?? 0;
+      return <div key={id}>
+        {(id === "overview" || id === "plugins") && <div className="group-label">{id === "overview" ? "我的空间" : "管理"}</div>}
+        <button type="button" aria-current={activeTab === id ? "page" : undefined} onClick={() => navigate(pathFor(id))}
+          aria-label={name + (n ? "，待处理 " + n : "")} title={name + (n ? " · 待处理 " + n : "")}>
+          <Icon /><span>{name}</span>{n > 0 && <b>{n > 99 ? "99+" : n}</b>}
+        </button>
+      </div>;
+    })}
+      {pinned.length > 0 && <div className="pinned-links">
+        <div className="group-label">常用入口</div>
+        {pinned.map(({ title, target }) =>
+          <button type="button" key={target} onClick={() => navigate(target)} title={title}>
+            <Star /><span className="truncate">{title}</span>
+          </button>)}
+      </div>}
+    </nav>
+    <div className="rail-foot">
+      <div className="rail-status" title={hostname}><i className={sseConnected ? "online" : ""} /><span>{sseConnected ? "实时已连接" : "正在重连"}</span>{toggle}</div>
+      <div className="version">{platformName}　v{version}</div>
+    </div>
+  </>;
+  const closeLabel = compact ? "展开侧栏" : "收起侧栏";
+  const activeLink = links[activeIndex];
+  return <>
+    <aside className={"rail" + (compact ? " compact" : "")}>
+      <div className="flex items-center justify-between">{logo}
+        <button type="button" title={closeLabel} aria-label={closeLabel} className="icon-button fold"
+          onClick={toggleCompact}>
+          {compact ? <PanelLeftOpen /> : <PanelLeftClose />}
         </button>
       </div>
-
-      <div className="mt-4 flex flex-wrap gap-1.5 px-2">
-        <Badge tone="neutral">运行于 {platLabel}</Badge>
-        <Badge tone={sseConnected ? "live" : "standby"}>
-          ● {sseConnected ? "实时已连" : "重连中"}
-        </Badge>
-      </div>
-
-      <nav aria-label="主导航" className="mt-5 flex flex-1 flex-row gap-1 overflow-x-auto lg:flex-col">
-        {visibleItems.map(({ id, label, icon: Icon }) => {
-          const active = activeTab === id;
-          return (
-            <button
-              key={id}
-              type="button"
-              aria-current={active ? "page" : undefined}
-              onClick={() => onSelectTab(id)}
-              className={`flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors ${
-                active
-                  ? "bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-400"
-                  : "text-zinc-600 hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-              }`}
-            >
-              <Icon className="h-4 w-4 shrink-0" />
-              <span>{label}</span>
-            </button>
-          );
-        })}
-      </nav>
-
-      <div className="mt-4 hidden border-t border-zinc-200 pt-3 dark:border-zinc-800 lg:block">
-        <button
-          type="button"
-          onClick={onToggleDark}
-          className="flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-xs font-medium text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
-        >
-          {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          <span>{dark ? "切换浅色模式" : "切换深色模式"}</span>
-        </button>
-        {hostname && (
-          <div className="mt-2 truncate px-2.5 text-[11px] text-zinc-400 dark:text-zinc-500">
-            主机：{hostname}
-          </div>
-        )}
-      </div>
+      {menu}
     </aside>
-  );
+    <header className="mobile-bar">
+      <button className="icon-button" onClick={() => drawer.current?.showModal()} aria-label="打开导航"><Menu /></button>
+      {logo}
+      <button className="icon-button ml-auto" aria-label="快速查找" onClick={openSearch}><Search /></button>
+      {toggle}
+    </header>
+    <dialog ref={drawer} aria-label="菜单" className="mobile-drawer" onClick={(e) => { if (e.target === drawer.current) drawer.current.close(); }}>
+      <div className="rail drawer"><div className="flex items-center justify-between">{logo}<button className="icon-button" onClick={() => drawer.current?.close()} aria-label="关闭导航"><X /></button></div>{menu}</div>
+    </dialog>
+    <dialog className="find-dialog" ref={dialog} aria-label="快速查找" onClick={(e) => { if (e.target === dialog.current) dialog.current.close(); }}>
+      <div className="rounded-2xl bg-white text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
+        <div className="flex items-center gap-3 border-b border-zinc-200 p-4 dark:border-zinc-700">
+          <Search className="size-5 text-zinc-500" />
+          <input value={query} placeholder="查找页面、设置或待处理事项" aria-label="查找" className="min-w-0 flex-1 outline-none"
+            type="search" aria-controls="find-options" aria-describedby="find-help"
+            onChange={(e) => { setQuery(e.target.value); setSelected(0); }}
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || !links.length) return;
+              if (e.key === "Enter") {
+                // Cancel the browser's implicit submit before navigation focuses a form field.
+                e.preventDefault();
+                if (activeLink && !e.repeat) navigate(activeLink.target);
+                return;
+              }
+              if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+                e.preventDefault();
+                setSelected((activeIndex + (e.key === "ArrowUp" ? -1 : 1) + links.length) % links.length);
+              }
+            }} />
+          <button className="icon-button" aria-label="关闭查找" onClick={() => dialog.current?.close()}><X /></button>
+        </div>
+        <div className="sr-only" role="status">{activeLink ? `共 ${links.length} 项，当前选择 ${activeLink.title}` : "没有匹配项"}</div>
+        <div className="max-h-[55dvh] overflow-auto p-2" id="find-options">
+          {links.map(({ title, target, group, transient }, i) => {
+            const saved = favorites.includes(target);
+            const label = (saved ? "取消常用 · " : "设为常用 · ") + title;
+            return <div className="find-row" key={target} data-selected={activeIndex === i}>
+              <button type="button" title={title} onClick={() => navigate(target)}>
+                <ArrowUpRight className="size-4 shrink-0" /><span className="min-w-0">{title}</span><small>{group}</small>
+              </button>
+              {!transient && <button type="button" className="icon-button" title={label} aria-label={label} aria-pressed={saved}
+                onClick={() => toggleFavorite(target)}><Star fill={saved ? "currentColor" : "none"} /></button>}
+            </div>;
+          })}
+          {!links.length && <p className="p-5 text-center text-sm">没有匹配项，请换一个关键词。</p>}
+        </div>
+        <p id="find-help" className="muted border-t border-zinc-200 px-4 py-3 dark:border-zinc-700">
+          <span className="hidden sm:inline">↑ ↓ 选择　Enter 打开　·　</span>点星标将常用入口固定到侧栏和查找顶部
+        </p>
+      </div>
+    </dialog>
+  </>;
+}
+
+export function itemTarget(item: Workbench["queue"][number]) {
+  switch (item.kind) {
+    case "reply": return "/copilot#draft-" + item.id;
+    case "task": return "/memory#task-" + item.id;
+    case "command": return "/ai-commands#command-" + item.id;
+    case "proposal": return "/plugins#proposal-" + item.id;
+  }
 }

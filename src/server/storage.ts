@@ -1,3 +1,5 @@
+import type { QueueKind, WorkItem, Workbench } from "../shared/workbench.js";
+import { AI_COMMAND_FILTERS } from "../shared/aiCommandFilters.js";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -428,6 +430,7 @@ export class Storage {
         commit_hash TEXT NOT NULL DEFAULT '',
         pushed INTEGER NOT NULL DEFAULT 0,
         reply_sent INTEGER NOT NULL DEFAULT 0,
+        reply_filled INTEGER NOT NULL DEFAULT 0,
         card_message_id TEXT NOT NULL DEFAULT '',
         error_message TEXT NOT NULL DEFAULT '',
         duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -504,6 +507,9 @@ export class Storage {
     const aiCmdCols = this.db.prepare("PRAGMA table_info(ai_commands)").all() as Array<{
       name?: string;
     }>;
+    if (!aiCmdCols.some((c) => c.name === "reply_filled")) {
+      this.db.exec("ALTER TABLE ai_commands ADD COLUMN reply_filled INTEGER NOT NULL DEFAULT 0;");
+    }
     if (!aiCmdCols.some((c) => c.name === "task_mode")) {
       this.db.exec("ALTER TABLE ai_commands ADD COLUMN task_mode TEXT NOT NULL DEFAULT 'code';");
     }
@@ -678,6 +684,47 @@ export class Storage {
       ...record,
       id: Number(res.lastInsertRowid ?? 0),
     };
+  }
+
+  /** Only select the fields shown on the dashboard. Keep diffs, message bodies
+   * and credentials out of the overview response, regardless of queue size. */
+  getWorkbench(developer: boolean): Pick<Workbench, "counts" | "today" | "queue" | "recent"> {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const since = start.toISOString();
+    const count = (sql: string, ...params: string[]) =>
+      Number(this.db.prepare(sql).get(...params)?.n ?? 0);
+    const counts = { reply: 0, task: 0, command: 0, proposal: 0 };
+    const today = {
+      drafts: count("SELECT COUNT(*) n FROM copilot_drafts WHERE created_at >= ?", since),
+      memories: count("SELECT COUNT(*) n FROM memories WHERE created_at >= ?", since),
+      completed: developer ? count("SELECT COUNT(*) n FROM ai_commands WHERE updated_at >= ? AND status IN ('completed','committed')", since) : 0,
+    };
+    const queue: WorkItem[] = [];
+    const recent: WorkItem[] = [];
+    // All SQL fragments below are internal constants, never request values.
+    function collect(db: DatabaseSync, kind: QueueKind, table: string, where: string,
+      title: string, detail: string, priority = "''") {
+      counts[kind] = count(`SELECT COUNT(*) n FROM ${table} WHERE ${where}`);
+      const select = `SELECT '${kind}' AS kind, id, status AS state, updated_at AS time,
+        substr(${title},1,140) AS title, substr(${detail},1,80) AS detail, ${priority} AS priority FROM ${table}`;
+      // Rank before limiting so older urgent work survives a burst of new messages.
+      const order = `CASE WHEN status = 'failed' THEN 2 WHEN ${priority} = 'high' THEN 1 ELSE 0 END DESC`;
+      queue.push(...db.prepare(`${select} WHERE ${where} ORDER BY ${order}, updated_at DESC, id DESC LIMIT 12`).all() as unknown as WorkItem[]);
+      recent.push(...db.prepare(`${select} ORDER BY updated_at DESC, id DESC LIMIT 5`).all() as unknown as WorkItem[]);
+    }
+    collect(this.db, "reply", "copilot_drafts", "status IN ('pending','failed')",
+      "coalesce(nullif(ai_summary,''),'等待查看的飞书消息')",
+      "CASE WHEN substr(feishu_message_id,1,4)='sim_' THEN '模拟演练' WHEN chat_type='group' THEN sender_name || ' · ' || chat_name ELSE sender_name END", "urgency");
+    collect(this.db, "task", "memories", "category='commitment' AND status='open'",
+      "title", "coalesce(nullif(due_text,''),nullif(contact_name,''),'数字记忆')", "importance");
+    if (developer) collect(this.db, "command", "ai_commands", "status='awaiting_confirm'",
+      "instruction", "coalesce(nullif(project_name,''),'AI 任务')");
+    collect(this.db, "proposal", "meego_proposals", "status='pending'", "work_item_name", "project_name");
+    const rank = (item: WorkItem) => item.state === "failed" ? 2 : item.priority === "high" ? 1 : 0;
+    queue.sort((a,b) => rank(b) - rank(a) || b.time.localeCompare(a.time));
+    recent.sort((a,b) => b.time.localeCompare(a.time));
+    return { counts, today, queue, recent: recent.slice(0,5) };
   }
 
   listEvents(opts: { limit?: number; status?: string; search?: string } = {}): EventRecord[] {
@@ -1038,7 +1085,7 @@ export class Storage {
   }
 
   listCopilotDrafts(
-    opts: { limit?: number; status?: string; search?: string; chatId?: string } = {},
+    opts: { limit?: number; status?: string; search?: string; chatId?: string; focusId?: number } = {},
   ): CopilotDraftRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
@@ -1061,10 +1108,12 @@ export class Storage {
 
     const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
     const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
+    const focus = opts.focusId && Number.isSafeInteger(opts.focusId) ? "(id = ?) DESC, " : "";
+    if (focus) params.push(opts.focusId!);
     params.push(limit);
 
     const rows = this.db
-      .prepare(`SELECT * FROM copilot_drafts ${where} ORDER BY id DESC LIMIT ?`)
+      .prepare(`SELECT * FROM copilot_drafts ${where} ORDER BY ${focus}id DESC LIMIT ?`)
       .all(...params) as Array<Record<string, unknown>>;
 
     return rows.map((r) => this.mapCopilotDraftRow(r));
@@ -1111,14 +1160,19 @@ export class Storage {
   pruneExpiredCopilotDrafts(
     retentionHours: number,
     seenRetentionHours = 168,
+    pendingRetentionHours = retentionHours,
   ): { deletedDrafts: number; prunedSeen: number } {
     if (!Number.isFinite(retentionHours) || retentionHours <= 0) {
       return { deletedDrafts: 0, prunedSeen: 0 };
     }
     const nowMs = Date.now();
     const cutoffIso = new Date(nowMs - retentionHours * 3600_000).toISOString();
-    const effectiveSeenHours = Math.max(retentionHours, seenRetentionHours);
+    const pendingCutoffIso = new Date(nowMs - pendingRetentionHours * 3600_000).toISOString();
+    const effectiveSeenHours = Math.max(retentionHours, pendingRetentionHours, seenRetentionHours);
     const seenCutoffIso = new Date(nowMs - effectiveSeenHours * 3600_000).toISOString();
+    // Never expire a message while its browser/API delivery is in flight.
+    const expired = `(status IN ('sent', 'dismissed') AND updated_at < ?)
+                  OR (status IN ('pending', 'failed') AND updated_at < ?)`;
 
     return this.transaction(() => {
       this.db
@@ -1127,14 +1181,14 @@ export class Storage {
           INSERT OR IGNORE INTO copilot_seen_messages (feishu_message_id, draft_id, created_at)
           SELECT feishu_message_id, id, created_at
           FROM copilot_drafts
-          WHERE updated_at < ?
+          WHERE ${expired}
           `,
         )
-        .run(cutoffIso);
+        .run(cutoffIso, pendingCutoffIso);
 
       const delRes = this.db
-        .prepare("DELETE FROM copilot_drafts WHERE updated_at < ?")
-        .run(cutoffIso);
+        .prepare(`DELETE FROM copilot_drafts WHERE ${expired}`)
+        .run(cutoffIso, pendingCutoffIso);
 
       const seenRes = this.db
         .prepare("DELETE FROM copilot_seen_messages WHERE created_at < ?")
@@ -1614,6 +1668,7 @@ export class Storage {
 
   listMemories(
     opts: {
+      focusId?: number;
       category?: string;
       status?: string;
       contactName?: string;
@@ -1692,9 +1747,11 @@ export class Storage {
         clauses.push(`(${termClauses.join(" AND ")})`);
       }
       const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+      const focus = !terms.length && opts.focusId && Number.isSafeInteger(opts.focusId) ? "(id = ?) DESC, " : "";
+      if (focus) params.push(opts.focusId!);
       params.push(limit);
       const rows = this.db
-        .prepare(`SELECT * FROM memories ${where} ORDER BY ${orderSql} LIMIT ?`)
+        .prepare(`SELECT * FROM memories ${where} ORDER BY ${focus}${orderSql} LIMIT ?`)
         .all(...params) as Array<Record<string, unknown>>;
       records = rows.map((r) => this.mapMemoryRow(r));
     }
@@ -3200,6 +3257,7 @@ export class Storage {
       commitHash: String(r.commit_hash ?? ""),
       pushed: Boolean(Number(r.pushed ?? 0)),
       replySent: Boolean(Number(r.reply_sent ?? 0)),
+      replyFilled: Boolean(Number(r.reply_filled ?? 0)),
       cardMessageId: String(r.card_message_id ?? ""),
       errorMessage: String(r.error_message ?? ""),
       durationMs: Number(r.duration_ms ?? 0),
@@ -3230,7 +3288,9 @@ export class Storage {
       | "agentSessionId"
       | "turnCount"
       | "progressLog"
+      | "replyFilled"
     > & {
+      replyFilled?: boolean;
       taskMode?: AiCommandTaskMode;
       actionPlan?: AiActionPlan | null;
       actionExecuted?: boolean;
@@ -3265,7 +3325,7 @@ export class Storage {
           status, summary, analysis, verification, commit_message, suggested_chat_reply,
           changed_files, diff_preview, action_plan, action_executed, action_user_note, action_execution_result,
           agent_session_id, turn_count, progress_log,
-          commit_hash, pushed, reply_sent, card_message_id,
+          commit_hash, pushed, reply_sent, reply_filled, card_message_id,
           error_message, duration_ms, created_at, updated_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
@@ -3275,7 +3335,7 @@ export class Storage {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?,
-          ?, ?, ?, ?,
+          ?, ?, ?, ?, ?,
           ?, ?, ?, ?
         )
         `,
@@ -3322,6 +3382,7 @@ export class Storage {
         input.commitHash,
         input.pushed ? 1 : 0,
         input.replySent ? 1 : 0,
+        input.replyFilled ? 1 : 0,
         input.cardMessageId,
         input.errorMessage,
         input.durationMs,
@@ -3330,6 +3391,7 @@ export class Storage {
       );
     return {
       ...input,
+      replyFilled: input.replyFilled ?? false,
       taskMode,
       actionPlan,
       actionExecuted,
@@ -3390,6 +3452,7 @@ export class Storage {
         | "commitHash"
         | "pushed"
         | "replySent"
+        | "replyFilled"
         | "cardMessageId"
         | "errorMessage"
         | "durationMs"
@@ -3434,6 +3497,7 @@ export class Storage {
           commit_hash = ?,
           pushed = ?,
           reply_sent = ?,
+          reply_filled = ?,
           card_message_id = ?,
           error_message = ?,
           duration_ms = ?,
@@ -3468,6 +3532,7 @@ export class Storage {
         next.commitHash,
         next.pushed ? 1 : 0,
         next.replySent ? 1 : 0,
+        next.replyFilled ? 1 : 0,
         next.cardMessageId,
         next.errorMessage,
         next.durationMs,
@@ -3477,15 +3542,14 @@ export class Storage {
     return next;
   }
 
-  listAiCommands(
-    opts: { limit?: number; status?: string; search?: string } = {},
-  ): AiCommandRecord[] {
+  private aiCommandFilter(opts: { status?: string; search?: string }) {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
 
     if (opts.status && opts.status !== "all") {
-      clauses.push("status = ?");
-      params.push(opts.status);
+      const statuses = AI_COMMAND_FILTERS.find((filter) => filter.status === opts.status)?.statuses ?? [opts.status];
+      clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
+      params.push(...statuses);
     }
     if (opts.search && opts.search.trim()) {
       clauses.push(
@@ -3495,35 +3559,39 @@ export class Storage {
       params.push(like, like, like, like, like, like, like, like);
     }
 
-    const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
-    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
-    params.push(limit);
+    return { where: clauses.length ? `WHERE ${clauses.join(" AND ")}` : "", params };
+  }
 
+  listAiCommands(
+    opts: { limit?: number; status?: string; search?: string } = {},
+  ): AiCommandRecord[] {
+    const { where, params } = this.aiCommandFilter(opts);
+    const limit = Math.max(1, Math.min(opts.limit ?? 50, 200));
     const rows = this.db
       .prepare(`SELECT * FROM ai_commands ${where} ORDER BY id DESC LIMIT ?`)
-      .all(...params) as Array<Record<string, unknown>>;
+      .all(...params, limit) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapAiCommandRow(r));
   }
 
-  getAiCommandCounts(): AiCommandCounts {
+  getAiCommandCounts(search?: string): AiCommandCounts {
+    const { where, params } = this.aiCommandFilter({ search });
     const rows = this.db
-      .prepare("SELECT status, COUNT(*) AS cnt FROM ai_commands GROUP BY status")
-      .all() as Array<{ status: string; cnt: number }>;
+      .prepare(`SELECT status, COUNT(*) AS cnt FROM ai_commands ${where} GROUP BY status`)
+      .all(...params) as Array<{ status: string; cnt: number }>;
     const map = Object.fromEntries(rows.map((r) => [r.status, Number(r.cnt)]));
-    const running =
-      (map.queued ?? 0) + (map.running ?? 0) + (map.committing ?? 0) + (map.executing ?? 0);
-    const awaitingConfirm = map.awaiting_confirm ?? 0;
-    const committed = map.committed ?? 0;
-    const completed = (map.completed ?? 0) + (map.reverted ?? 0);
-    const failed = (map.failed ?? 0) + (map.cancelled ?? 0);
-    return {
-      total: running + awaitingConfirm + committed + completed + failed,
-      running,
-      awaitingConfirm,
-      committed,
-      completed,
-      failed,
+    const counts: AiCommandCounts = {
+      total: rows.reduce((sum, row) => sum + row.cnt, 0),
+      running: 0, awaitingConfirm: 0, committed: 0, completed: 0, failed: 0, cancelled: 0, reverted: 0,
     };
+    for (const { count, statuses } of AI_COMMAND_FILTERS) {
+      counts[count] = statuses.reduce((sum, status) => sum + (map[status] ?? 0), 0);
+    }
+    return counts;
+  }
+
+  getAiCommandTotal(): number {
+    const row = this.db.prepare("SELECT COUNT(*) AS cnt FROM ai_commands").get();
+    return Number(row?.cnt ?? 0);
   }
 
   clearAiCommands(): number {

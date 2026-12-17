@@ -18,6 +18,7 @@ import type {
   EventRecord,
   EventStats,
   FeishuCalendarEventItem,
+  FeishuConfig,
   FeishuWebSenderStatus,
   LocalProjectRecord,
   MeegoProposalCounts,
@@ -86,6 +87,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  getWorkbench: () => request<import("../../shared/workbench.js").Workbench>("/api/workbench"),
   getOverview: () => request<OverviewResponse>("/api/overview"),
   getConfig: () => request<SafeAppConfig>("/api/config"),
   updateConfig: (patch: Record<string, unknown>) =>
@@ -116,14 +118,15 @@ export const api = {
   },
   clearEvents: () => request<{ deleted: number }>("/api/events", { method: "DELETE" }),
 
-  verifyFeishu: () =>
+  verifyFeishu: (draft?: FeishuConfig) =>
     request<{ ok: boolean; botName?: string; botOpenId?: string; error?: string }>(
       "/api/feishu/verify",
-      { method: "POST" },
+      { method: "POST", body: JSON.stringify(draft) },
     ),
-  testFeishu: () =>
+  testFeishu: (draft?: FeishuConfig) =>
     request<{ ok: boolean; messageId?: string; error?: string }>("/api/feishu/test", {
       method: "POST",
+      body: JSON.stringify(draft),
     }),
   listFeishuChats: () =>
     request<{
@@ -145,7 +148,7 @@ export const api = {
     reasoningEffort?: "default" | "none" | "minimal" | "low" | "medium" | "high" | "xhigh";
     cliBin?: string;
     timeoutSeconds?: number;
-  }) =>
+  }, signal?: AbortSignal) =>
     request<{
       ok: boolean;
       provider?: string;
@@ -157,6 +160,7 @@ export const api = {
       "/api/ai/test",
       {
         method: "POST",
+        signal,
         body: JSON.stringify(payload ?? {}),
       },
     ),
@@ -268,8 +272,9 @@ export const api = {
     request<{ ok: boolean; auth: SafeFeishuUserAuthStatus }>("/api/copilot/oauth/logout", {
       method: "POST",
     }),
-  listCopilotDrafts: (params: { limit?: number; status?: string; search?: string } = {}) => {
+  listCopilotDrafts: (params: { limit?: number; status?: string; search?: string; focusId?: number } = {}) => {
     const q = new URLSearchParams();
+    if (params.focusId) q.set("focusId", String(params.focusId));
     if (params.limit) q.set("limit", String(params.limit));
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
@@ -391,6 +396,7 @@ export const api = {
 
   listMemories: (
     params: {
+      focusId?: number;
       category?: string;
       status?: string;
       search?: string;
@@ -404,6 +410,7 @@ export const api = {
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
     if (params.contactName?.trim()) q.set("contactName", params.contactName.trim());
+    if (params.focusId) q.set("focusId", String(params.focusId));
     if (params.limit) q.set("limit", String(params.limit));
     return request<{ items: MemoryRecord[]; stats: MemoryStats }>(
       `/api/memory/items?${q.toString()}`,
@@ -701,7 +708,7 @@ export const api = {
     if (params.limit) q.set("limit", String(params.limit));
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
-    return request<{ items: AiCommandRecord[]; counts: AiCommandCounts }>(
+    return request<{ items: AiCommandRecord[]; counts: AiCommandCounts; totalAll: number }>(
       `/api/ai-commands?${q.toString()}`,
     );
   },
@@ -789,8 +796,9 @@ export const api = {
   getMeegoStatus: (refresh = false) =>
     request<MeegoStatusResponse>(`/api/meego/status${refresh ? "?refresh=1" : ""}`),
 
-  listMeegoProposals: (params: { status?: string; relation?: string; limit?: number } = {}) => {
+  listMeegoProposals: (params: { id?: number; status?: string; relation?: string; limit?: number } = {}) => {
     const q = new URLSearchParams();
+    if (params.id) q.set("id", String(params.id));
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.relation && params.relation !== "all") q.set("relation", params.relation);
     if (params.limit) q.set("limit", String(params.limit));

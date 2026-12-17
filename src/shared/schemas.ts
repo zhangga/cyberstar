@@ -180,6 +180,8 @@ export const MacWeChatConfigSchema = z.object({
   dbPathOverride: z.string().default(""),
 });
 
+export const DEFAULT_PENDING_DRAFT_RETENTION_HOURS = 72;
+
 export const FeishuCopilotConfigSchema = z.object({
   enabled: z.boolean().default(false),
   pollIntervalSeconds: z.number().min(5).max(300).default(20),
@@ -208,7 +210,11 @@ export const FeishuCopilotConfigSchema = z.object({
   reactionRecallEmoji: z.string().default("Typing"),
   lowUrgencyDigestEnabled: z.boolean().default(true),
   digestIntervalMinutes: z.number().int().min(5).max(720).default(60),
+  digestSchedule: z.enum(["interval", "fixed"]).default("interval"),
+  digestTimes: z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "请使用 HH:mm 格式"))
+    .min(1).max(8).default(["12:00", "18:00"]),
   draftRetentionHours: z.number().int().min(0).max(720).default(24),
+  pendingDraftRetentionHours: z.number().int().min(1).max(720).default(DEFAULT_PENDING_DRAFT_RETENTION_HOURS),
   calendarAwareDrafts: z.boolean().default(true),
   quietHoursEnabled: z.boolean().default(false),
   quietWorkStart: z.string().default("09:00"),
@@ -461,6 +467,7 @@ export interface MacDiagnostics {
 }
 
 export interface OverviewResponse {
+  runtimeMode?: "desktop" | "server";
   version: string;
   platform: string;
   hostname: string;
@@ -954,6 +961,8 @@ export interface AiCommandRecord {
   commitHash: string;
   pushed: boolean;
   replySent: boolean;
+  /** The web composer was filled. Delivery has not been confirmed by Feishu. */
+  replyFilled: boolean;
   cardMessageId: string;
   errorMessage: string;
   durationMs: number;
@@ -968,6 +977,8 @@ export interface AiCommandCounts {
   committed: number;
   completed: number;
   failed: number;
+  cancelled: number;
+  reverted: number;
 }
 
 export interface CyberStarBackupPayload {

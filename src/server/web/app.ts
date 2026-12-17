@@ -11,6 +11,8 @@ import type {
   OverviewResponse,
 } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
+import { FeishuConfigSchema } from "../../shared/schemas.js";
+import { FeishuClient } from "../core/feishu.js";
 import { escapeHtml } from "../core/security.js";
 import {
   getDaemonServiceStatus,
@@ -128,6 +130,17 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     await next();
   });
 
+  app.get("/api/workbench", (c) => {
+    const { auth, webSender, lastScanAt, focus, wsState } = rt.copilot.getStatus("");
+    const channel = rt.copilot.resolveDeliveryChannel();
+    return c.json({
+      ...rt.storage.getWorkbench(rt.configManager.config.ui.mode === "developer"),
+      account: { name: auth.userName, valid: auth.authorized && auth.tokenValid, missing: auth.missingScopes.length },
+      scan: { last: lastScanAt, muted: Boolean(focus?.active), connection: wsState },
+      sender: { channel, ready: channel === "web_browser" ? webSender.loggedIn : auth.tokenValid && auth.canSendViaOpenApi },
+    } satisfies import("../../shared/workbench.js").Workbench);
+  });
+
   app.get("/api/overview", (c) => {
     const cfg = rt.configManager.config;
     const macDiagnostics = diagnoseMacosDb(
@@ -135,6 +148,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       cfg.macWechat.bundleIds,
     );
     const payload: OverviewResponse = {
+      runtimeMode: opts.desktopService ? "desktop" : "server",
       version: CYBERSTAR_VERSION,
       platform: currentPlatformName(),
       hostname: os.hostname(),
@@ -291,14 +305,38 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     });
   });
 
+  // A preview uses a separate client. Do not overwrite credentials or redirect
+  // regular notifications while the user is testing an unsaved destination.
+  function feishuPreview(raw: string): FeishuClient {
+    if (!raw) return rt.feishu; // Legacy clients send no body.
+    const saved = rt.configManager.config.feishu;
+    const parsed = FeishuConfigSchema.strict().safeParse(JSON.parse(raw));
+    if (!parsed.success) throw new Error("请检查飞书凭证和接收目标格式");
+    const draft = parsed.data;
+    draft.appId = draft.appId.trim();
+    draft.receiveId = draft.receiveId.trim();
+    draft.appSecret = draft.appSecret.trim();
+    if (!draft.appSecret && draft.domain === saved.domain && draft.appId === saved.appId) {
+      draft.appSecret = saved.appSecret;
+    }
+    if (!draft.appId || !draft.appSecret) throw new Error("请填写对应应用的 App ID 和 App Secret");
+    return new FeishuClient(() => draft);
+  }
+
   app.post("/api/feishu/verify", async (c) => {
-    const res = await rt.feishu.verifyBot();
-    return c.json(res);
+    try {
+      const client = feishuPreview(await c.req.text());
+      return c.json(await client.verifyBot());
+    } catch (err) {
+      return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
+    }
   });
 
   app.post("/api/feishu/test", async (c) => {
     try {
-      const messageId = await rt.feishu.sendTestMessage();
+      const client = feishuPreview(await c.req.text());
+      if (!client.canSend()) throw new Error("请填写测试卡片的接收目标");
+      const messageId = await client.sendTestMessage();
       return c.json({ ok: true, messageId });
     } catch (err) {
       return c.json({ ok: false, error: err instanceof Error ? err.message : String(err) });
@@ -637,6 +675,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     const status = c.req.query("status");
     const search = c.req.query("search");
     const items = rt.storage.listCopilotDrafts({
+      focusId: Number(c.req.query("focusId")),
       limit: Number.isFinite(limit) ? limit : 50,
       status,
       search,
@@ -898,9 +937,11 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       status,
       search,
     });
+    const counts = rt.storage.getAiCommandCounts(search);
     return c.json({
       items,
-      counts: rt.storage.getAiCommandCounts(),
+      counts,
+      totalAll: search?.trim() ? rt.storage.getAiCommandTotal() : counts.total,
     });
   });
 
@@ -942,6 +983,17 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
       const explicitTaskMode =
         body.taskMode === "code" || body.taskMode === "action" ? body.taskMode : "auto";
+      if (body.linkedDraftId && !linkedDraft) {
+        return c.json({ ok: false, error: "关联草稿已不存在，请刷新后重新选择" }, 400);
+      }
+      if (body.projectId && !rt.storage.getLocalProject(body.projectId)) {
+        return c.json({ ok: false, error: "所选工程已不存在，请刷新后重新选择" }, 400);
+      }
+      const { ui, aiCommand } = rt.configManager.config;
+      if (ui.mode === "standard" && linkedDraft && explicitTaskMode === "action" &&
+          (!aiCommand.enabled || !aiCommand.allowExternalActionExecution || aiCommand.executionPolicy !== "confirm_before_write")) {
+        return c.json({ ok: false, error: "办公模式拟定方案需开启办公动作并选择写入前确认，请检查执行策略" }, 400);
+      }
 
       const item = await rt.aiCommands.enqueueCommand({
         feishuMessageId: `console_${Date.now()}_${Math.random().toString(16).slice(2, 10)}`,
@@ -1142,6 +1194,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   app.get("/api/memory/items", (c) => {
     const limit = Number.parseInt(c.req.query("limit") ?? "80", 10);
     const items = rt.storage.listMemories({
+      focusId: Number(c.req.query("focusId")),
       category: c.req.query("category"),
       status: c.req.query("status"),
       contactName: c.req.query("contactName"),
@@ -1805,7 +1858,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         const safePatch = structuredClone(backup.config) as Record<string, Record<string, unknown>>;
         if (safePatch.feishu) delete safePatch.feishu.appSecret;
         if (safePatch.ai) delete safePatch.ai.apiKey;
-        rt.configManager.updateFromPatch(safePatch);
+        rt.configManager.restoreFromBackup(safePatch);
         configUpdated = true;
       }
 
@@ -1845,7 +1898,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
           receivedAt: new Date().toISOString(),
           externalId: "",
         },
-        { dryRun: Boolean(body.dryRun), skipDedup: true },
+        { dryRun: body.dryRun !== false, skipDedup: true },
       );
       return c.json(record);
     } catch (err) {
@@ -1872,6 +1925,14 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   });
 
   app.get("/api/meego/proposals", (c) => {
+    const id = c.req.query("id");
+    if (id !== undefined) {
+      if (!/^[1-9]\d*$/.test(id) || !Number.isSafeInteger(Number(id))) {
+        return c.json({ error: "无效的提案 ID" }, 400);
+      }
+      const proposal = rt.storage.getMeegoProposalById(Number(id));
+      return c.json({ items: proposal ? [proposal] : [], counts: rt.storage.getMeegoProposalCounts() });
+    }
     const status = c.req.query("status");
     const relation = c.req.query("relation");
     const limit = Number.parseInt(c.req.query("limit") ?? "50", 10);

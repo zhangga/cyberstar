@@ -1,26 +1,14 @@
-import { useEffect, useRef, useState, type ChangeEvent, type FormEvent } from "react";
+import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import {
-  CheckCircle2,
-  Download,
-  ListFilter,
-  Lock,
-  Search,
-  Send,
-  Sparkles,
-  Upload,
-  Users,
+  ArrowUpRight, CheckCircle2, Download, HardDrive, ListFilter, LoaderCircle, Lock,
+  MessageSquare, Search, Send, SlidersHorizontal, Sparkles, Upload, Users, X,
 } from "lucide-react";
 import type {
-  AIProvider,
-  CyberStarBackupPayload,
-  FeishuDomain,
-  OverviewResponse,
-  ReasoningEffort,
-  ReceiveIdType,
-  SafeAppConfig,
-  UiMode,
+  AIConfig, AIProvider, CyberStarBackupPayload, FeishuConfig, FeishuDomain, OverviewResponse,
+  ReasoningEffort, ReceiveIdType, SafeAppConfig, UiMode,
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
+import { focusSetting, searchSettings } from "../lib/settingsSearch";
 import { Switch } from "../components/Badge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -31,59 +19,257 @@ const AI_PRESETS = [
   { label: "本地 Ollama", baseUrl: "http://127.0.0.1:11434/v1", model: "qwen2.5:7b" },
 ];
 
+
+const sections = [
+  { id: "feishu", label: "飞书接入", icon: MessageSquare },
+  { id: "ai", label: "AI 模型", icon: Sparkles },
+  { id: "general", label: "通用与备份", icon: SlidersHorizontal },
+] as const;
+function settingsRoute() {
+  const [tab, fieldId] = location.hash.slice(1).split("/");
+  return { section: sections.find(s => s.id === tab)?.id ?? "feishu", fieldId };
+}
+
+const field = "w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/15 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-950";
+const label = "mb-1.5 block text-sm font-medium";
+const secondary = "inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800";
+const primary = "inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50";
+const panel = "min-w-0 rounded-xl border border-zinc-200 bg-white p-4 shadow-xs sm:p-6 dark:border-zinc-800 dark:bg-zinc-900";
+const hint = "text-sm leading-relaxed text-zinc-600 dark:text-zinc-400";
+const recipientNames: Record<ReceiveIdType, string> = {
+  open_id: "个人 open_id", chat_id: "群聊 chat_id", email: "企业邮箱", user_id: "企业 user_id",
+};
+const recipientHints = { open_id: "ou_xxx", chat_id: "oc_xxx", email: "name@example.com", user_id: "企业内用户 ID" };
+
+function SettingsSearch({ mode, navigate }: { mode: UiMode; navigate: (target: string) => void }) {
+  const [query, setQuery] = useState("");
+  const [selected, setSelected] = useState(0);
+  const matches = searchSettings(query, mode);
+  const open = !!query.trim();
+  const list = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    list.current?.querySelector('[aria-selected="true"]')?.scrollIntoView({ block: "nearest" });
+  }, [selected, query]);
+
+  function select(target: string) {
+    setQuery("");
+    navigate(target);
+  }
+  return (
+    <div role="search" className="relative w-full sm:w-80" onBlur={e => {
+      if (!e.currentTarget.contains(e.relatedTarget)) setQuery("");
+    }}>
+      <Search className="pointer-events-none absolute top-3 left-3 h-4 w-4 text-zinc-500" />
+      <input aria-label="搜索设置" type="search" role="combobox" autoComplete="off" value={query}
+        aria-controls={open ? "setting-options" : undefined} aria-expanded={open} aria-autocomplete="list"
+        aria-activedescendant={matches[selected] ? "setting-option-" + selected : undefined}
+        className={`${field} pl-9`} placeholder="搜索设置，如免打扰、晨报"
+        onChange={e => { setQuery(e.target.value); setSelected(0); }}
+        onKeyDown={e => {
+          if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+          if (e.key === "Escape") setQuery("");
+          if (!matches.length) return;
+          if (e.key === "Enter" && matches[selected]) {
+            e.preventDefault();
+            if (!e.repeat) select(matches[selected].target);
+          }
+          if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault();
+            setSelected((selected + (e.key === "ArrowUp" ? -1 : 1) + matches.length) % matches.length);
+          }
+        }} />
+      {open && (
+        <div className="absolute z-20 mt-1 max-h-[min(19rem,50dvh)] w-full overflow-auto rounded-xl border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+          <div id="setting-options" ref={list} role="listbox" aria-label="设置搜索结果">
+            {matches.map(({ title, group, target }, i) => (
+              <button key={target} id={"setting-option-" + i} type="button" role="option" tabIndex={-1}
+                aria-selected={selected === i} onMouseDown={e => e.preventDefault()} onClick={() => select(target)}
+                className="flex w-full items-center justify-between gap-2 rounded-lg px-3 py-2 text-left text-sm hover:bg-zinc-50 aria-selected:bg-blue-50 aria-selected:text-blue-700 dark:hover:bg-zinc-800 dark:aria-selected:bg-blue-500/15 dark:aria-selected:text-blue-300">
+                <span className="min-w-0">{title}<span className="block truncate text-xs text-zinc-500 dark:text-zinc-400">{group}</span></span>
+                <ArrowUpRight className="h-4 w-4 shrink-0 text-zinc-500" />
+              </button>
+            ))}
+          </div>
+          {!matches.length && <p role="status" className="px-3 py-2 text-sm">没有匹配的设置，请尝试其他关键词。</p>}
+        </div>
+      )}
+    </div>
+  );
+}
+
+type Feedback = { ok: boolean; text: string };
+function Result({ result }: { result: Feedback | null }) {
+  if (!result) return null;
+  return (
+    <p role={result.ok ? "status" : "alert"} className={`break-words rounded-lg px-3 py-2 text-sm [overflow-wrap:anywhere] ${result.ok
+      ? "bg-emerald-50 text-emerald-800 dark:bg-emerald-500/10 dark:text-emerald-300"
+      : "bg-rose-50 text-rose-800 dark:bg-rose-500/10 dark:text-rose-300"}`}>
+      {result.text}
+    </p>
+  );
+}
+
+function urlOrigin(input: string) {
+  try {
+    const url = new URL(input);
+    return ["http:", "https:"].includes(url.protocol) && !url.username && !url.password ? url.origin : null;
+  } catch { return null; }
+}
+
+// Local edits live only in this page's memory. A config reload for one
+// section must never reset another section's fields or pending secrets.
+function useSection<T extends object>(saved: T | undefined) {
+  const [draft, setDraft] = useState<T | null>(null);
+  const [result, setResult] = useState<Feedback | null>(null);
+  function edit(patch: Partial<T>) {
+    if (!saved) return;
+    setDraft((previous) => {
+      const next = { ...(previous ?? saved), ...patch };
+      return (Object.keys(next) as (keyof T)[]).every((k) => next[k] === saved[k]) ? null : next;
+    });
+    setResult(null);
+  }
+  function reset() { setDraft(null); setResult(null); }
+  function fail(error: unknown) {
+    setResult({ ok: false, text: error instanceof Error ? error.message : String(error) });
+  }
+  return { value: draft ?? saved, dirty: draft !== null, edit, reset, result, setResult, fail };
+}
+
+type AIProfile = Omit<AIConfig, "enabled" | "provider" | "systemPrompt">;
+const providerNames: Record<AIProvider, string> = {
+  openai: "OpenAI 兼容 API", agy_cli: "本地 Antigravity CLI", codex_cli: "本地 Codex CLI",
+};
+
+function initialProfile(saved: AIConfig, provider: AIProvider): AIProfile {
+  const active = provider === saved.provider;
+  const isApi = provider === "openai";
+  return {
+    baseUrl: saved.baseUrl || (!active && isApi ? "https://api.openai.com/v1" : ""),
+    apiKey: "",
+    model: active ? saved.model : isApi ? "gpt-4o-mini" : provider === "agy_cli" ? "gemini-4-hydrogen-low" : "",
+    reasoningEffort: active ? saved.reasoningEffort : isApi ? "default" : "low",
+    cliBin: active ? saved.cliBin : "",
+    timeoutSeconds: !active && !isApi && saved.timeoutSeconds < 30 ? 45 : saved.timeoutSeconds,
+  };
+}
+
+// The server stores one active provider. Keep other edits in memory and
+// include them in the navigation guard, even after saving a different one.
+function useAISettings(saved?: AIConfig) {
+  const common = useSection(saved && {
+    provider: saved.provider, enabled: saved.enabled, systemPrompt: saved.systemPrompt,
+  });
+  const [drafts, setDrafts] = useState<Partial<Record<AIProvider, AIProfile>>>({});
+  const provider = common.value?.provider;
+  const initial = saved && provider && initialProfile(saved, provider);
+  const profile = provider && (drafts[provider] ?? initial);
+  const pending = (Object.keys(drafts) as AIProvider[]).filter(key => key !== provider);
+
+  function editProfile(patch: Partial<AIProfile>) {
+    if (!provider || !profile || !initial) return;
+    const next = { ...profile, ...patch };
+    const changed = (Object.keys(initial) as (keyof AIProfile)[]).some(key => next[key] !== initial[key]);
+    const updated = { ...drafts };
+    if (changed) updated[provider] = next;
+    else delete updated[provider];
+    setDrafts(updated);
+    common.setResult(null);
+  }
+  function reset() {
+    common.reset();
+    setDrafts({});
+  }
+  function finishSave() {
+    common.reset();
+    const remaining = { ...drafts };
+    if (provider) delete remaining[provider];
+    setDrafts(remaining);
+  }
+  return {
+    ...common, editProfile, reset, finishSave, pending,
+    value: common.value && profile && { ...common.value, ...profile },
+    dirty: common.dirty || Object.keys(drafts).length > 0,
+  };
+}
+
 export function SettingsPage({
-  config,
-  overview,
-  onReload,
-  onToast,
+  config, overview, onReload, onToast, onNavigate,
 }: {
   config: SafeAppConfig | null;
   overview?: OverviewResponse | null;
   onReload: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
+  onNavigate?: (target: string) => void;
 }) {
-  // Feishu form
-  const [domain, setDomain] = useState<FeishuDomain>("feishu");
-  const [appId, setAppId] = useState("");
-  const [appSecret, setAppSecret] = useState("");
-  const [receiveIdType, setReceiveIdType] = useState<ReceiveIdType>("open_id");
-  const [receiveId, setReceiveId] = useState("");
-
-  // Discovery helpers
+  const [route, setRoute] = useState(settingsRoute);
+  const { section, fieldId } = route;
+  const [disableDevelopment, setDisableDevelopment] = useState(false);
+  const [confirmSend, setConfirmSend] = useState(false);
   const [lookupEmail, setLookupEmail] = useState("");
   const [lookupMobile, setLookupMobile] = useState("");
   const [chats, setChats] = useState<Array<{ chatId: string; name: string }>>([]);
-
-  // AI form
-  const [aiProvider, setAiProvider] = useState<AIProvider>("openai");
-  const [aiEnabled, setAiEnabled] = useState(false);
-  const [aiBaseUrl, setAiBaseUrl] = useState("");
-  const [aiApiKey, setAiApiKey] = useState("");
-  const [aiModel, setAiModel] = useState("");
-  const [aiReasoningEffort, setAiReasoningEffort] = useState<ReasoningEffort>("default");
-  const [aiCliBin, setAiCliBin] = useState("");
-  const [aiTimeout, setAiTimeout] = useState(30);
-  const [aiPrompt, setAiPrompt] = useState("");
   const [aiModels, setAiModels] = useState<string[]>([]);
-
+  const fs = useSection<FeishuConfig>(config?.feishu);
+  const ai = useAISettings(config?.ai);
+  const probe = useRef<AbortController | null>(null);
+  const [elapsed, setElapsed] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
   const [pendingBackup, setPendingBackup] = useState<CyberStarBackupPayload | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uiMode: UiMode = config?.ui?.mode ?? "developer";
 
+  useEffect(() => {
+    function sync() { setRoute(settingsRoute()); }
+    window.addEventListener("hashchange", sync);
+    return () => {
+      window.removeEventListener("hashchange", sync);
+      probe.current?.abort();
+    };
+  }, []);
+  useEffect(() => {
+    if (busy !== "ai-test") return;
+    const id = window.setInterval(() => setElapsed(t => t + 1), 1000);
+    return () => clearInterval(id);
+  }, [busy]);
+
+  const ready = !!config;
+  const usingApi = ai.value?.provider === "openai";
+  const providerHint = section === "ai" && fieldId && (
+    usingApi && fieldId === "cli-bin" ? "选择本地 CLI 来源后可填写 CLI 路径。"
+      : !usingApi && ["ai-base", "ai-key", "ai-presets"].includes(fieldId)
+        ? "选择 OpenAI 兼容 API 后可查看接口地址、密钥和快捷预设。" : ""
+  );
+  useEffect(() => {
+    if (!ready || !fieldId) return;
+    const id = providerHint ? "ai-provider" : fieldId === "model-name" && !usingApi ? "cli-model" : fieldId;
+    if (document.getElementById(id)?.closest("[data-settings-fields]")) focusSetting(id);
+  }, [route, ready, fieldId, usingApi, providerHint]);
+
+  function navigate(target: string) {
+    if (onNavigate) onNavigate(target);
+    else if (target.startsWith("/settings#")) {
+      if (target === location.pathname + location.hash) setRoute(settingsRoute());
+      else location.hash = target.split("#")[1];
+    }
+  }
+
   async function handleSwitchUiMode(nextMode: UiMode) {
-    if (nextMode === uiMode) return;
+    const pause = nextMode === "standard" && disableDevelopment;
+    if (nextMode === uiMode && !pause) return;
     setBusy("ui-mode");
     try {
-      await api.updateConfig({ ui: { mode: nextMode } });
+      await api.updateConfig({
+        ui: { mode: nextMode },
+        ...(pause ? {
+          aiCommand: { enabled: false },
+          memory: { autoInvestigateOnDraft: false, injectProjectsIntoDrafts: false },
+        } : {}),
+      });
+      setDisableDevelopment(false);
       await onReload();
-      onToast(
-        nextMode === "standard"
-          ? "已切换为「通用办公模式」（隐藏代码开发功能）"
-          : "已切换为「研发工程师模式」（开启 /ai 代码助手与本地工程）",
-        "ok",
-      );
+      onToast(pause ? "已关闭 /ai 监听、工程自动排查和工程注入" : "已切换界面模式，后台设置保持不变", "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -143,6 +329,10 @@ export function SettingsPage({
         mode: restoreMode,
         restoreConfig: true,
       });
+      fs.reset();
+      ai.reset();
+      setAiModels([]);
+      setChats([]);
       setPendingBackup(null);
       await onReload();
       onToast(
@@ -156,377 +346,251 @@ export function SettingsPage({
     }
   }
 
-  useEffect(() => {
-    if (!config) return;
-    setDomain(config.feishu.domain);
-    setAppId(config.feishu.appId);
-    setAppSecret("");
-    setReceiveIdType(config.feishu.receiveIdType);
-    setReceiveId(config.feishu.receiveId);
+  if (!config || !fs.value || !ai.value) return <p role="status">正在读取本机配置…</p>;
+  const { domain, appId, appSecret, receiveIdType, receiveId } = fs.value;
+  const feishu: FeishuConfig = {
+    domain, appId: appId.trim(), appSecret: appSecret.trim(), receiveIdType, receiveId: receiveId.trim(),
+  };
+  const appMatches = domain === config.feishu.domain && feishu.appId === config.feishu.appId;
+  const savedSecret = appMatches && config.feishu.hasAppSecret;
+  const needsSecret = config.feishu.hasAppSecret && !appMatches;
+  const lookupReady = Boolean(savedSecret && !feishu.appSecret);
+  const targetName = `${recipientNames[receiveIdType]} · ${feishu.receiveId}`;
+  const { provider, enabled, baseUrl, apiKey, model, reasoningEffort, cliBin, timeoutSeconds, systemPrompt } = ai.value;
+  const origin = urlOrigin(baseUrl);
+  const originChanged = origin !== urlOrigin(config.ai.baseUrl);
+  const savedKey = !!origin && config.ai.hasApiKey && !originChanged;
+  const savedKeyAtRisk = config.ai.hasApiKey && (originChanged || (!origin && baseUrl !== config.ai.baseUrl));
+  const changed = fs.dirty || ai.dirty;
+  const dirty = { feishu: fs.dirty, ai: ai.dirty, general: false };
+  const locked = busy !== null;
 
-    setAiProvider(config.ai.provider);
-    setAiEnabled(config.ai.enabled);
-    setAiBaseUrl(config.ai.baseUrl);
-    setAiApiKey("");
-    setAiModel(config.ai.model);
-    setAiReasoningEffort(config.ai.reasoningEffort ?? "default");
-    setAiCliBin(config.ai.cliBin);
-    setAiTimeout(config.ai.timeoutSeconds);
-    setAiPrompt(config.ai.systemPrompt);
-  }, [config]);
-
-  async function saveFeishu(e: FormEvent) {
-    e.preventDefault();
-    setBusy("fs-save");
-    try {
-      const feishuPatch: Record<string, unknown> = {
-        domain,
-        appId: appId.trim(),
-        receiveIdType,
-        receiveId: receiveId.trim(),
-      };
-      if (appSecret.trim()) feishuPatch.appSecret = appSecret.trim();
-      await api.updateConfig({ feishu: feishuPatch });
-      setAppSecret("");
-      onToast("飞书自建应用配置已保存", "ok");
-      await onReload();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setBusy(null);
-    }
+  function changeApplication(patch: Partial<FeishuConfig>) {
+    setChats([]);
+    fs.edit({ ...patch, appSecret: "" });
   }
 
-  async function handleVerifyFeishu() {
-    setBusy("fs-verify");
+  async function feishuAction(action: "save" | "verify" | "send") {
+    if (feishu.appSecret === "__KEEP_EXISTING__") return fs.fail("请输入有效的 App Secret。");
+    const needsCredentials = action !== "save" || needsSecret || !!feishu.appSecret;
+    if (needsCredentials && (!feishu.appId || (!feishu.appSecret && !savedSecret))) {
+      fs.fail("请填写对应应用的 App ID 和 App Secret。切换应用或平台后，需要重新填写密钥。");
+      return;
+    }
+    if (action === "send") {
+      if (!feishu.receiveId) return fs.fail("请先填写接收目标，或在下方查询个人或群聊 ID。");
+      if (!confirmSend) return setConfirmSend(true);
+    }
+    setBusy("fs-" + action);
+    fs.setResult(null);
     try {
-      const res = await api.verifyFeishu();
-      if (res.ok) {
-        onToast(`凭证验证通过：${res.botName ?? "飞书机器人"}`, "ok");
+      if (action === "save") {
+        await api.updateConfig({ feishu });
+        await onReload();
+        fs.reset();
+        const missing = !feishu.appSecret && !savedSecret ? "请补充应用凭证后再次保存。"
+          : !feishu.receiveId ? "请补充接收目标后再次保存。" : "";
+        fs.setResult({ ok: true, text: "已保存飞书配置。" + missing });
+      } else if (action === "verify") {
+        const res = await api.verifyFeishu(feishu);
+        if (!res.ok) throw new Error(res.error || "凭证验证失败");
+        fs.setResult({ ok: true, text: `凭证验证通过 · ${res.botName || "飞书机器人"} · ${new Date().toLocaleTimeString()}` });
       } else {
-        onToast(res.error ?? "凭证验证失败", "err");
+        const res = await api.testFeishu(feishu);
+        if (!res.ok) throw new Error(res.error || "发送失败，请检查机器人权限和接收目标");
+        const receipt = res.messageId ? ` · messageId=${res.messageId}` : "";
+        fs.setResult({ ok: true, text: `测试卡片已发往 ${targetName} · ${new Date().toLocaleTimeString()}${receipt}` });
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
+      fs.fail(err);
     } finally {
+      setConfirmSend(false);
       setBusy(null);
     }
   }
 
-  async function handleTestFeishu() {
-    setBusy("fs-test");
+  async function lookup(group: boolean) {
+    setBusy("lookup");
     try {
-      const res = await api.testFeishu();
-      if (res.ok) {
-        onToast(`测试卡片已发送（messageId: ${res.messageId}）`, "ok");
-      } else {
-        onToast(res.error ?? "发送测试卡片失败", "err");
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleLookupUser() {
-    setBusy("fs-lookup");
-    try {
-      const res = await api.lookupFeishuUser({ email: lookupEmail, mobile: lookupMobile });
-      if (res.ok && res.openId) {
-        setReceiveIdType("open_id");
-        setReceiveId(res.openId);
-        onToast(`已查到 open_id: ${res.openId}（请记得点击保存）`, "ok");
-      } else {
-        onToast(res.error ?? "未查询到用户", "err");
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleLoadChats() {
-    setBusy("fs-chats");
-    try {
-      const res = await api.listFeishuChats();
-      if (!res.ok) {
-        onToast(res.error ?? "拉取群聊失败", "err");
-      } else if (!res.chats.length) {
-        onToast("机器人当前尚未加入任何群聊", "err");
-      } else {
+      if (group) {
+        const res = await api.listFeishuChats();
+        if (!res.ok || !res.chats?.length) throw new Error(res.error || "机器人尚未加入任何群聊");
         setChats(res.chats);
-        onToast(`拉取到 ${res.chats.length} 个群聊`, "ok");
+        fs.setResult({ ok: true, text: "请选择要填入的群聊。" });
+      } else {
+        const res = await api.lookupFeishuUser({ email: lookupEmail.trim(), mobile: lookupMobile.trim() });
+        if (!res.ok || !res.openId) throw new Error(res.error || "未找到对应的飞书用户");
+        fs.edit({ receiveId: res.openId, receiveIdType: "open_id" });
+        fs.setResult({ ok: true, text: "已填入个人 open_id，请核对后保存。" });
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
+      fs.fail(err);
     } finally {
       setBusy(null);
     }
   }
 
-  async function saveAi(e: FormEvent) {
-    e.preventDefault();
-    setBusy("ai-save");
-    try {
-      const aiPatch: Record<string, unknown> = {
-        provider: aiProvider,
-        enabled: aiEnabled,
-        baseUrl: aiBaseUrl.trim(),
-        model: aiModel.trim(),
-        reasoningEffort: aiReasoningEffort,
-        cliBin: aiCliBin.trim(),
-        timeoutSeconds: Number(aiTimeout) || 30,
-        systemPrompt: aiPrompt.trim(),
-      };
-      if (aiApiKey.trim()) aiPatch.apiKey = aiApiKey.trim();
-      await api.updateConfig({ ai: aiPatch });
-      setAiApiKey("");
-      onToast("AI 配置已保存", "ok");
-      await onReload();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setBusy(null);
-    }
+  function changeUrl(next: string, newModel = model) {
+    setAiModels([]);
+    ai.editProfile({ baseUrl: next, model: newModel, apiKey: origin && urlOrigin(next) === origin ? apiKey : "" });
   }
 
-  async function handleFetchModels() {
-    setBusy("ai-models");
+  async function aiAction(action: "save" | "test" | "models") {
+    const key = apiKey.trim();
+    const mustConnect = enabled || action !== "save";
+    if (provider === "openai") {
+      if (!origin && (mustConnect || baseUrl.trim() || key)) return ai.fail("请填写完整的 HTTP 或 HTTPS 地址，地址中不能包含用户名或密码。");
+      if (mustConnect && action !== "models" && !model.trim()) return ai.fail("请填写模型名称，或从可用模型中选择。");
+      if (key === "__KEEP_EXISTING__") return ai.fail("请输入有效的 API Key。");
+      if (!savedKey && !key && (mustConnect || savedKeyAtRisk)) {
+        return ai.fail("请填写此接口的 API Key。切换服务地址后需重新填写密钥。");
+      }
+    }
+    if (!(timeoutSeconds >= 2 && timeoutSeconds <= 180)) return ai.fail("超时时间需介于 2 和 180 秒之间。");
+    const connection = provider === "openai"
+      ? { provider, baseUrl: baseUrl.trim(), apiKey: key || undefined }
+      : { provider, cliBin: cliBin.trim() };
+    const request = { ...connection, model: model.trim(), reasoningEffort, timeoutSeconds };
+    ai.setResult(null);
+    setBusy("ai-" + action);
     try {
-      const res = await api.listAiModels({
-        provider: aiProvider,
-        baseUrl: aiBaseUrl.trim() || undefined,
-        apiKey: aiApiKey.trim() || undefined,
-      });
-      if (res.ok && res.models.length > 0) {
+      if (action === "save") {
+        await api.updateConfig({ ai: { ...request, enabled, systemPrompt: systemPrompt.trim() } });
+        await onReload();
+        ai.finishSave();
+        setAiModels([]);
+        ai.setResult({ ok: true, text: enabled ? "已保存并启用 AI 配置。" : "已保存配置，AI 当前关闭。" });
+      } else if (action === "models") {
+        const res = await api.listAiModels(connection);
+        if (!res.ok || !res.models?.length) throw new Error(res.error || "未获取到模型列表");
         setAiModels(res.models);
-        onToast(`已拉取 ${res.models.length} 个可用模型`, "ok");
+        ai.setResult({ ok: true, text: `已获取 ${res.models.length} 个模型。` });
       } else {
-        onToast(res.error || "未获取到模型列表", "err");
+        setElapsed(0);
+        probe.current = new AbortController();
+        const res = await api.testAi(request, probe.current.signal);
+        if (!res.ok) throw new Error(res.error || "连接失败，请检查 AI 配置并重试。");
+        const effort = res.reasoningEffort ? ` · effort=${res.reasoningEffort}` : "";
+        ai.setResult({ ok: true, text: `连通测试成功 · ${res.model || "默认模型"}${effort} · ${new Date().toLocaleTimeString()} · ${res.reply || "OK"}` });
       }
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
+      ai.fail(probe.current?.signal.aborted ? "已停止等待，后台请求可能仍在运行。" : err);
     } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleTestAi() {
-    setBusy("ai-test");
-    try {
-      const res = await api.testAi({
-        provider: aiProvider,
-        baseUrl: aiBaseUrl.trim() || undefined,
-        apiKey: aiApiKey.trim() || undefined,
-        model: aiModel.trim(),
-        reasoningEffort: aiReasoningEffort,
-        cliBin: aiCliBin.trim(),
-        timeoutSeconds: aiTimeout,
-      });
-      if (res.ok) {
-        const effortTag =
-          res.reasoningEffort && res.reasoningEffort !== "default"
-            ? ` · effort=${res.reasoningEffort}`
-            : "";
-        onToast(`AI 连通正常（${res.model}${effortTag}）：${res.reply}`, "ok");
-      } else {
-        onToast(`AI 连通失败：${res.error}`, "err");
-      }
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
+      probe.current = null;
       setBusy(null);
     }
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <h1 className="text-2xl font-bold tracking-tight">飞书与 AI 配置</h1>
-        <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          统一接入飞书开放平台官方 Node SDK；密钥仅保存于本地 SQLite，界面始终脱敏。
-        </p>
-      </div>
-
-      {/* Feishu Card */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <h2 className="text-base font-semibold">飞书开放平台自建应用</h2>
-        <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-          一期使用 App ID / App Secret 推送交互卡片，二期将直接复用该凭证开启 WebSocket 长连接回调。
-        </p>
-
-        <form onSubmit={saveFeishu} className="mt-4 space-y-4">
-          <div className="grid gap-3 md:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-xs font-medium">平台版本</label>
-              <select
-                value={domain}
-                onChange={(e) => setDomain(e.target.value as FeishuDomain)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="feishu">飞书国内版（open.feishu.cn）</option>
-                <option value="lark">Lark 国际版（open.larksuite.com）</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium">App ID</label>
-              <input
-                type="text"
-                value={appId}
-                onChange={(e) => setAppId(e.target.value)}
-                placeholder="cli_xxxxxxxxxxxxxxxx"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium">App Secret</label>
-              <input
-                type="password"
-                value={appSecret}
-                onChange={(e) => setAppSecret(e.target.value)}
-                placeholder={
-                  config?.feishu.hasAppSecret
-                    ? `已保存（${config.feishu.appSecretPreview}），留空不变`
-                    : "粘贴 App Secret"
-                }
-                autoComplete="new-password"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-          </div>
-
-          <div className="grid gap-3 md:grid-cols-3">
-            <div>
-              <label className="mb-1 block text-xs font-medium">接收目标类型</label>
-              <select
-                value={receiveIdType}
-                onChange={(e) => setReceiveIdType(e.target.value as ReceiveIdType)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="open_id">个人 open_id（私聊提醒）</option>
-                <option value="chat_id">群聊 chat_id（单人/专用群）</option>
-                <option value="user_id">企业内 user_id</option>
-                <option value="email">企业邮箱 email</option>
-              </select>
-            </div>
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium">接收目标 ID</label>
-              <input
-                type="text"
-                value={receiveId}
-                onChange={(e) => setReceiveId(e.target.value)}
-                placeholder="ou_xxx 或 oc_xxx"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-          </div>
-
-          <div className="flex flex-wrap gap-2.5">
-            <button
-              type="submit"
-              disabled={busy !== null}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              保存飞书配置
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleVerifyFeishu()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-sm font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              <CheckCircle2 className="h-4 w-4" />
-              验证应用凭证
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleTestFeishu()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-sm font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              <Send className="h-4 w-4" />
-              发送测试卡片
-            </button>
-          </div>
-        </form>
-
-        {/* Helpers */}
-        <div className="mt-5 rounded-lg bg-zinc-50 p-4 dark:bg-zinc-950">
-          <div className="text-xs font-semibold text-zinc-700 dark:text-zinc-300">
-            快捷获取接收 ID（先保存 App ID 与 App Secret）
-          </div>
-          <div className="mt-3 grid gap-3 md:grid-cols-2">
-            <div className="rounded-lg border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
-              <div className="mb-2 text-xs text-zinc-500">
-                方式 A：按邮箱或手机号查个人 <code>open_id</code>
-              </div>
-              <div className="flex gap-2">
-                <input
-                  value={lookupEmail}
-                  onChange={(e) => setLookupEmail(e.target.value)}
-                  placeholder="飞书邮箱"
-                  className="min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-                <input
-                  value={lookupMobile}
-                  onChange={(e) => setLookupMobile(e.target.value)}
-                  placeholder="或手机号"
-                  className="min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void handleLookupUser()}
-                  className="inline-flex shrink-0 items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-                >
-                  <Search className="h-3.5 w-3.5" />
-                  查询
-                </button>
-              </div>
-            </div>
-
-            <div className="rounded-lg border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
-              <div className="mb-2 text-xs text-zinc-500">
-                方式 B：拉取机器人已加入的群聊选 <code>chat_id</code>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  disabled={busy !== null}
-                  onClick={() => void handleLoadChats()}
-                  className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-zinc-100 px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-200 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-                >
-                  <Users className="h-3.5 w-3.5" />
-                  拉取群聊列表
-                </button>
-                {chats.length > 0 && (
-                  <select
-                    defaultValue=""
-                    onChange={(e) => {
-                      if (!e.target.value) return;
-                      setReceiveIdType("chat_id");
-                      setReceiveId(e.target.value);
-                      onToast("已填入 chat_id（请记得点击保存）", "ok");
-                    }}
-                    className="min-w-0 flex-1 rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1.5 text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                  >
-                    <option value="">选择一个群聊...</option>
-                    {chats.map((c) => (
-                      <option key={c.chatId} value={c.chatId}>
-                        {c.name} ({c.chatId})
-                      </option>
-                    ))}
-                  </select>
-                )}
-              </div>
-            </div>
-          </div>
+    <div className="space-y-5" data-dirty={changed} data-settings-fields>
+      <header className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-bold tracking-tight">设置</h1>
+          <p className={hint}>管理飞书、AI 模型和这台设备的本地数据。</p>
         </div>
+        <SettingsSearch mode={uiMode} navigate={navigate} />
+      </header>
 
-        <details className="mt-4 rounded-lg border border-zinc-200 px-4 py-2.5 text-xs dark:border-zinc-800">
-          <summary className="cursor-pointer font-semibold">飞书开放平台 4 步极简配置指引</summary>
+      <nav aria-label="设置分区" className="flex flex-wrap gap-1 border-b border-zinc-200 dark:border-zinc-800">
+        {sections.map(({id, label: name, icon: Icon}) => (
+          <button type="button" key={id} aria-current={section === id ? "page" : undefined}
+            onClick={() => navigate("/settings#" + id)}
+            className={`-mb-px flex items-center gap-1.5 border-b-2 px-2 py-3 text-sm font-medium sm:px-4 ${section === id
+              ? "border-blue-600 text-blue-600 dark:border-blue-400 dark:text-blue-400"
+              : "border-transparent text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-white"}`}>
+            <Icon className="hidden h-4 w-4 sm:block" />{name}
+            {dirty[id] && <span title="未保存" className="h-2 w-2 rounded-full bg-amber-500"><span className="sr-only">未保存</span></span>}
+          </button>
+        ))}
+      </nav>
+
+      {section === "feishu" && (
+        <section className={panel}>
+          <header className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">飞书自建应用</h2>
+            <span className={fs.dirty ? "text-sm text-amber-700 dark:text-amber-300" : hint}>
+              {fs.dirty ? "有未保存的修改" : overview?.feishuCanSend ? "凭证和目标已填写" : "待完善"}
+            </span>
+          </header>
+          <p className={hint}>通过机器人接收提醒。凭证验证和测试发送均使用当前填写的内容，不会自动保存。</p>
+          <form className="mt-5" onSubmit={e => { e.preventDefault(); void feishuAction("save"); }}>
+            <fieldset disabled={locked} className="min-w-0 space-y-4">
+              <div className="grid gap-4 md:grid-cols-3">
+                <div>
+                  <label className={label} htmlFor="platform">平台版本</label>
+                  <select className={field} id="platform" value={domain} onChange={e => changeApplication({ domain: e.target.value as FeishuDomain })}>
+                    <option value="feishu">飞书国内版（open.feishu.cn）</option>
+                    <option value="lark">Lark 国际版（open.larksuite.com）</option>
+                  </select>
+                </div>
+                <div>
+                  <label className={label} htmlFor="app-id">App ID</label>
+                  <input className={field} id="app-id" value={appId} placeholder="cli_xxxxxxxxxxxxxxxx" required={needsSecret || !!appSecret}
+                    onChange={e => changeApplication({ appId: e.target.value })} />
+                </div>
+                <div>
+                  <label className={label} htmlFor="app-secret">App Secret</label>
+                  <input className={field} id="app-secret" type="password" autoComplete="new-password" value={appSecret}
+                    placeholder={savedSecret ? `已保存 ${config.feishu.appSecretPreview}，留空保留` : "输入对应的应用密钥"} required={needsSecret}
+                    onChange={e => { fs.edit({ appSecret: e.target.value }); setChats([]); }} />
+                </div>
+              </div>
+              <div className="grid gap-4 md:grid-cols-3">
+                <div>
+                  <label className={label} htmlFor="recipient-type">接收目标类型</label>
+                  <select className={field} id="recipient-type" value={receiveIdType}
+                    onChange={e => fs.edit({ receiveIdType: e.target.value as ReceiveIdType, receiveId: "" })}>
+                    {Object.entries(recipientNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
+                  </select>
+                </div>
+                <div className="md:col-span-2">
+                  <label className={label} htmlFor="recipient">{receiveIdType === "email" ? "接收邮箱" : "接收目标 ID"}</label>
+                  <input className={field} id="recipient" type={receiveIdType === "email" ? "email" : "text"}
+                    value={receiveId} onChange={e => fs.edit({ receiveId: e.target.value })} placeholder={recipientHints[receiveIdType]} />
+                </div>
+              </div>
+
+              <details className="rounded-lg bg-zinc-50 p-3 text-sm dark:bg-zinc-950">
+                <summary className="cursor-pointer font-medium">查询个人或群聊 ID</summary>
+                <p className={`mt-2 ${hint}`}>查询使用已保存的应用凭证。{!lookupReady && "请先保存当前应用凭证，接收目标可暂时留空。"}</p>
+                <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
+                  <input id="lookup-email" value={lookupEmail} onChange={e => setLookupEmail(e.target.value)} aria-label="飞书邮箱" placeholder="飞书邮箱" className={field} />
+                  <input id="lookup-phone" value={lookupMobile} onChange={e => setLookupMobile(e.target.value)} aria-label="手机号" placeholder="或手机号" className={field} />
+                  <button type="button" className={secondary} disabled={!lookupReady || !(lookupEmail.trim() || lookupMobile.trim())} onClick={() => void lookup(false)}>
+                    <Search className="h-4 w-4" />查询个人
+                  </button>
+                </div>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <button type="button" className={secondary} id="lookup-group" disabled={!lookupReady} onClick={() => void lookup(true)}>
+                    <Users className="h-4 w-4" />拉取群聊列表
+                  </button>
+                  {chats.length > 0 && (
+                    <select aria-label="机器人所在群聊" className={`${field} max-w-full flex-1`} defaultValue="" onChange={e => {
+                      if (e.target.value) fs.edit({ receiveIdType: "chat_id", receiveId: e.target.value });
+                    }}>
+                      <option value="">选择群聊</option>
+                      {chats.map(c => <option key={c.chatId} value={c.chatId}>{c.name} ({c.chatId})</option>)}
+                    </select>
+                  )}
+                </div>
+              </details>
+              <Result result={fs.result} />
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="submit" className={primary}>{busy === "fs-save" ? "保存中…" : "保存飞书配置"}</button>
+                <button type="button" className={secondary} id="verify-feishu" onClick={() => void feishuAction("verify")}>
+                  <CheckCircle2 className="h-4 w-4" />{busy === "fs-verify" ? "验证中…" : "验证应用凭证"}
+                </button>
+                <button type="button" className={secondary} id="test-feishu" onClick={e => {
+                  if (e.currentTarget.form?.reportValidity()) void feishuAction("send");
+                }}>
+                  <Send className="h-4 w-4" />发送测试卡片
+                </button>
+                {fs.dirty && <button type="button" className={secondary} onClick={fs.reset}>撤销修改</button>}
+              </div>
+            </fieldset>
+          </form>
+        <details className="mt-4 rounded-lg border border-zinc-200 px-4 py-2.5 text-sm break-words dark:border-zinc-800">
+          <summary id="feishu-guide" className="cursor-pointer font-semibold">飞书开放平台 4 步极简配置指引</summary>
           <ol className="mt-2.5 list-decimal space-y-1.5 pl-5 text-zinc-600 dark:text-zinc-400">
             <li>在飞书开放平台创建「企业自建应用」，在「应用能力」中开启<strong>机器人</strong>。</li>
             <li>
@@ -535,354 +599,202 @@ export function SettingsPage({
               <code>im:chat:readonly</code>）。
             </li>
             <li>进入「版本管理与发布」，创建版本并将<strong>可用范围</strong>包含你自己，点击发布。</li>
-            <li>复制 <code>App ID</code> / <code>App Secret</code> 填到上方，点击「发送测试卡片」验证。</li>
+            <li>复制 <code>App ID</code> / <code>App Secret</code> 填到上方，验证凭证后填写目标并发送测试卡片。</li>
           </ol>
         </details>
-      </div>
+        </section>
+      )}
+      <ConfirmDialog open={confirmSend} title="确认发送真实测试卡片？" danger={false}
+        description={`应用 ${feishu.appId} 将向 ${targetName} 发送一张测试卡片。此操作不会保存配置。`}
+        confirmLabel="确认发送" busy={busy === "fs-send"} onCancel={() => setConfirmSend(false)}
+        onConfirm={() => void feishuAction("send")} />
 
-      {/* AI Card */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex items-center gap-2">
-          <Sparkles className="h-4 w-4 text-blue-600" />
-          <h2 className="text-base font-semibold">AI 研判与飞书副驾大脑</h2>
-        </div>
-        <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-          支持任意 OpenAI 兼容接口（自动兼容 Chat Completions 与 Responses 双协议），也支持免 API Key 直接调用本机 Gemini (agy) 或 Codex CLI 订阅；异常时自动降级，绝不漏消息。
-        </p>
-
-        <form onSubmit={saveAi} className="mt-4 space-y-4">
-          <div className="flex items-center justify-between gap-4 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950">
-            <div>
-              <div className="text-sm font-medium">启用 AI 智能分级、摘要与草稿改写</div>
-              <div className="text-xs text-zinc-500 dark:text-zinc-400">
-                同时服务于「微信通知智能过滤」与「飞书 AI 副驾草稿起草 / 快捷风格改写」。
-              </div>
-            </div>
-            <Switch checked={aiEnabled} onChange={setAiEnabled} />
+      {section === "ai" && (
+        <section className={panel}>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-base font-semibold">AI 推理引擎</h2>
+            <span className={ai.dirty ? "text-sm text-amber-700 dark:text-amber-300" : hint}>
+              {ai.dirty ? "有未保存的修改" : enabled ? "已启用" : "未启用"}
+            </span>
           </div>
-
-          <div className="grid gap-3 md:grid-cols-4">
-            <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium">AI 后端来源</label>
-              <select
-                value={aiProvider}
-                onChange={(e) => {
-                  const next = e.target.value as AIProvider;
-                  setAiProvider(next);
-                  if (next === "agy_cli") {
-                    setAiModel("gemini-4-hydrogen-low");
-                    setAiReasoningEffort("low");
-                    if (aiTimeout < 30) setAiTimeout(45);
-                  } else if (next === "codex_cli") {
-                    setAiModel("");
-                    setAiReasoningEffort("low");
-                    if (aiTimeout < 30) setAiTimeout(45);
-                  } else if (!aiBaseUrl) {
-                    setAiBaseUrl("https://api.openai.com/v1");
-                  }
-                }}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="openai">OpenAI 兼容 API（支持自定义中转，最快 ~1s）</option>
-                <option value="agy_cli">本地 Gemini / Antigravity 订阅（agy CLI，免 API Key）</option>
-                <option value="codex_cli">本地 Codex 订阅（codex exec，免 API Key）</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium">推理强度</label>
-              <select
-                value={aiReasoningEffort}
-                onChange={(e) => setAiReasoningEffort(e.target.value as ReasoningEffort)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="default">默认（不传参）</option>
-                <option value="none">关闭（none）</option>
-                <option value="minimal">极低（minimal）</option>
-                <option value="low">低（low · 推荐副驾）</option>
-                <option value="medium">中（medium）</option>
-                <option value="high">高（high）</option>
-                <option value="xhigh">极高（xhigh）</option>
-              </select>
-            </div>
-            <div>
-              <label className="mb-1 block text-xs font-medium">超时（秒）</label>
-              <input
-                type="number"
-                min={3}
-                max={180}
-                value={aiTimeout}
-                onChange={(e) => setAiTimeout(Number(e.target.value))}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-          </div>
-
-          {aiProvider === "openai" ? (
-            <>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs text-zinc-500">快捷预设：</span>
-                {AI_PRESETS.map((p) => (
-                  <button
-                    key={p.label}
-                    type="button"
-                    onClick={() => {
-                      setAiBaseUrl(p.baseUrl);
-                      setAiModel(p.model);
-                      onToast(`已填入 ${p.label} 预设`);
-                    }}
-                    className="rounded-full border border-zinc-200 bg-zinc-50 px-3 py-1 text-xs font-medium hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700 dark:bg-zinc-800"
-                  >
-                    {p.label}
-                  </button>
-                ))}
+          <p className={hint}>供微信通知分级、飞书摘要和草稿改写使用。测试按当前填写的参数运行，不会自动保存。</p>
+          <form className="mt-4" onSubmit={e => { e.preventDefault(); void aiAction("save"); }}>
+            <fieldset className="min-w-0 space-y-4" disabled={locked}>
+              <div data-setting-row className="flex items-center justify-between gap-4 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950">
+                <span className="text-sm font-medium">启用 AI 研判和草稿改写</span>
+                <Switch id="ai-enabled" label="启用 AI 研判和草稿改写" checked={enabled} onChange={next => ai.edit({ enabled: next })} />
               </div>
-
-              <div className="grid gap-3 md:grid-cols-3">
+              <div className="grid gap-4 md:grid-cols-4">
                 <div className="md:col-span-2">
-                  <label className="mb-1 block text-xs font-medium">API Base URL</label>
-                  <input
-                    value={aiBaseUrl}
-                    onChange={(e) => setAiBaseUrl(e.target.value)}
-                    placeholder="https://api.openai.com/v1"
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-                  />
-                  <p className="mt-1 text-[11px] text-zinc-400">
-                    按填写地址原样拼接 /models、/chat/completions 或 /responses，多数服务需包含 /v1
-                  </p>
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium">模型名称</label>
-                  <div className="flex gap-1.5">
-                    <input
-                      value={aiModel}
-                      onChange={(e) => setAiModel(e.target.value)}
-                      placeholder="gpt-4o-mini / gemini-2.5-flash"
-                      className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-                    />
-                    <button
-                      type="button"
-                      disabled={busy !== null}
-                      onClick={() => void handleFetchModels()}
-                      title="拉取可用模型列表"
-                      className="inline-flex shrink-0 items-center rounded-lg border border-zinc-200 bg-zinc-100 px-2.5 text-xs hover:bg-zinc-200 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-                    >
-                      <ListFilter className="h-3.5 w-3.5" />
-                    </button>
-                  </div>
-                </div>
-              </div>
-
-              {aiModels.length > 0 && (
-                <div>
-                  <label className="mb-1 block text-xs text-zinc-500">
-                    从已拉取的可用模型中选择（共 {aiModels.length} 个）：
-                  </label>
-                  <select
-                    value={aiModels.includes(aiModel) ? aiModel : ""}
-                    onChange={(e) => {
-                      if (e.target.value) setAiModel(e.target.value);
-                    }}
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-xs dark:border-zinc-700 dark:bg-zinc-950"
-                  >
-                    <option value="">选择一个模型...</option>
-                    {aiModels.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
+                  <label className={label} htmlFor="ai-provider">模型来源</label>
+                  <select id="ai-provider" className={field} value={provider} onChange={e => {
+                    const next = e.target.value as AIProvider;
+                    setAiModels([]);
+                    ai.edit({ provider: next });
+                  }}>
+                    {Object.entries(providerNames).map(([id, name]) => <option key={id} value={id}>{name}</option>)}
                   </select>
                 </div>
+                <div>
+                  <label htmlFor="effort" className={label}>推理强度</label>
+                  <select id="effort" className={field} value={reasoningEffort} onChange={e => ai.editProfile({ reasoningEffort: e.target.value as ReasoningEffort })}>
+                    <option value="default">默认</option>
+                    <option value="none">关闭</option>
+                    <option value="minimal">极低</option>
+                    <option value="low">低</option>
+                    <option value="medium">中</option>
+                    <option value="high">高</option>
+                    <option value="xhigh">极高</option>
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="timeout" className={label}>超时（秒）</label>
+                  <input id="timeout" className={field} type="number" min={2} max={180} step="any" required value={timeoutSeconds || ""}
+                    onChange={e => ai.editProfile({ timeoutSeconds: Number(e.target.value) })} />
+                </div>
+              </div>
+              {providerHint && <p role="status" className={hint}>{providerHint}</p>}
+              {ai.pending.length > 0 && (
+                <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
+                  {ai.pending.map(id => providerNames[id]).join("、")} 还有未保存的修改。保存仅应用当前来源，其他草稿会保留到离开设置页。
+                </p>
               )}
-
-              <div>
-                <label className="mb-1 block text-xs font-medium">API Key</label>
-                <input
-                  type="password"
-                  value={aiApiKey}
-                  onChange={(e) => setAiApiKey(e.target.value)}
-                  placeholder={
-                    config?.ai.hasApiKey
-                      ? `已保存（${config.ai.apiKeyPreview}），留空不变`
-                      : "粘贴 OpenAI 兼容 API Key"
-                  }
-                  autoComplete="new-password"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-                />
+              {provider === "openai" ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span id="ai-presets" tabIndex={-1} className={hint}>快捷预设</span>
+                    {AI_PRESETS.map(p => (
+                      <button key={p.label} type="button" onClick={() => changeUrl(p.baseUrl, p.model)}
+                        className="rounded-full border border-zinc-200 px-3 py-1.5 text-xs font-medium hover:border-blue-500 hover:text-blue-600 dark:border-zinc-700">{p.label}</button>
+                    ))}
+                  </div>
+                  <div className="grid gap-4 md:grid-cols-2">
+                    <div>
+                      <label className={label} htmlFor="ai-base">API Base URL</label>
+                      <input id="ai-base" type="url" className={field} value={baseUrl} required={enabled} placeholder="https://api.openai.com/v1"
+                        aria-describedby="api-url-hint"
+                        onChange={e => changeUrl(e.target.value)} />
+                    </div>
+                    <div>
+                      <label className={label} htmlFor="ai-key">API Key</label>
+                      <input id="ai-key" type="password" autoComplete="new-password" className={field} value={apiKey}
+                        placeholder={savedKey ? `已保存 ${config.ai.apiKeyPreview}，留空保留` : "填写此接口的密钥"}
+                        onChange={e => { ai.editProfile({ apiKey: e.target.value }); setAiModels([]); }} />
+                    </div>
+                  </div>
+                  <p id="api-url-hint" className={`${hint} [overflow-wrap:anywhere]`}>多数服务的地址需包含 /v1。系统会自动追加 /models、/chat/completions 或 /responses。</p>
+                  {originChanged && !apiKey && <p className="text-sm text-amber-700 dark:text-amber-300">服务地址已变更，原密钥不会沿用。请填写新地址对应的密钥。</p>}
+                  <div>
+                    <label className={label} htmlFor="model-name">模型名称</label>
+                    <div className="flex flex-wrap gap-2">
+                      <input id="model-name" className={`${field} flex-1`} required={enabled} value={model} placeholder="gpt-4o-mini"
+                        onChange={e => ai.editProfile({ model: e.target.value })} />
+                      <button type="button" className={secondary} onClick={() => void aiAction("models")}>
+                        <ListFilter className="h-4 w-4" />{busy === "ai-models" ? "获取中…" : "获取模型"}
+                      </button>
+                    </div>
+                    {aiModels.length > 0 && (
+                      <select className={`${field} mt-2`} aria-label="可用模型" value={aiModels.includes(model) ? model : ""}
+                        onChange={e => { if (e.target.value) ai.editProfile({ model: e.target.value }); }}>
+                        <option value="">选择已获取的模型（共 {aiModels.length} 个）</option>
+                        {aiModels.map(m => <option key={m} value={m}>{m}</option>)}
+                      </select>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div>
+                    <label className={label} htmlFor="cli-model">模型名称（可选）</label>
+                    <input id="cli-model" className={field} placeholder="留空使用本地订阅默认模型" value={model}
+                      onChange={e => ai.editProfile({ model: e.target.value })} />
+                  </div>
+                  <div>
+                    <label className={label} htmlFor="cli-bin">本机 CLI 路径（可选）</label>
+                    <input id="cli-bin" className={field} placeholder={provider === "agy_cli" ? "自动查找 agy" : "自动查找 codex"} value={cliBin}
+                      onChange={e => ai.editProfile({ cliBin: e.target.value })} />
+                  </div>
+                  <p className={`${hint} md:col-span-2`}>复用本机已登录的 CLI 订阅，无需填写 API Key。</p>
+                </div>
+              )}
+              <details className="rounded-lg bg-zinc-50 p-3 text-sm dark:bg-zinc-950">
+                <summary className="cursor-pointer font-medium">高级设置 · 微信通知研判提示词</summary>
+                <textarea id="ai-prompt" rows={5} className={`${field} mt-3`} aria-label="微信通知研判提示词"
+                  value={systemPrompt} onChange={e => ai.edit({ systemPrompt: e.target.value })} />
+              </details>
+              <Result result={ai.result} />
+              <div className="flex flex-wrap items-center gap-2">
+                <button type="submit" className={primary}>{busy === "ai-save" ? "保存中…" : "保存 AI 配置"}</button>
+                <button type="button" className={secondary} id="test-ai" onClick={() => void aiAction("test")}>
+                  {busy === "ai-test" ? <LoaderCircle className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                  {busy === "ai-test" ? `正在测试 · ${elapsed}s` : "测试 AI 连通"}
+                </button>
+                {ai.dirty && <button type="button" className={secondary} onClick={() => { ai.reset(); setAiModels([]); }}>
+                  {ai.pending.length ? "撤销全部 AI 修改" : "撤销修改"}
+                </button>}
               </div>
-            </>
-          ) : (
-            <div className="grid gap-3 rounded-lg border border-emerald-200 bg-emerald-50/50 p-3 md:grid-cols-2 dark:border-emerald-500/30 dark:bg-emerald-500/10">
-              <div>
-                <label className="mb-1 block text-xs font-medium">
-                  模型名称（留空使用本地订阅默认模型）
-                </label>
-                <input
-                  value={aiModel}
-                  onChange={(e) => setAiModel(e.target.value)}
-                  placeholder={
-                    aiProvider === "agy_cli"
-                      ? "如 gemini-4-hydrogen-low 或留空"
-                      : "留空使用 Codex config.toml 默认模型"
-                  }
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">
-                  可选 CLI 路径覆盖（留空自动查找 {aiProvider === "agy_cli" ? "agy" : "codex"}）
-                </label>
-                <input
-                  value={aiCliBin}
-                  onChange={(e) => setAiCliBin(e.target.value)}
-                  placeholder={aiProvider === "agy_cli" ? "agy" : "codex"}
-                  className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div className="md:col-span-2 text-[11px] text-emerald-700 dark:text-emerald-300">
-                ✅ 免填 API Key：直接复用本机已登录的{" "}
-                {aiProvider === "agy_cli"
-                  ? "Antigravity / Gemini 订阅（无头低推理耗时 ~5-9s）"
-                  : "Codex CLI 订阅（ephemeral 只读模式，不污染会话列表）"}
-                ；点击「保存 AI 配置」后再点「测试 AI 连通」即可验证。
-              </div>
-            </div>
-          )}
-
-          <div>
-            <label className="mb-1 block text-xs font-medium">研判系统提示词（System Prompt）</label>
-            <textarea
-              rows={4}
-              value={aiPrompt}
-              onChange={(e) => setAiPrompt(e.target.value)}
-              className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs leading-relaxed outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-            />
-          </div>
-
-          <div className="flex flex-wrap gap-2.5">
-            <button
-              type="submit"
-              disabled={busy !== null}
-              className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              保存 AI 配置
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleTestAi()}
-              className="rounded-lg border border-zinc-200 bg-zinc-50 px-3.5 py-2 text-sm font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              测试 AI 连通
-            </button>
-          </div>
-        </form>
-      </div>
-
-      {/* Product Mode, Secret Encryption Status & Data Backup/Restore */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div>
-            <h2 className="text-base font-semibold">使用模式、凭证安全与数据迁移</h2>
-            <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              按身份切换清爽界面；一键导出/导入你的数字记忆、联系人画像与回复样本（自动剔除密钥，换机迁移更安全）。
-            </p>
-          </div>
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium ${
-              overview?.secretEncryptionActive
-                ? "bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300"
-                : "bg-zinc-100 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300"
-            }`}
-          >
-            <Lock className="h-3.5 w-3.5" />
-            {overview?.secretEncryptionActive
-              ? `OS 硬件级凭证加密已启用 (${overview.secretEncryptionBackend || "safeStorage"})`
-              : "CLI 纯节点模式（安装桌面版自动启用 DPAPI / Keychain 加密）"}
-          </span>
-        </div>
-
-        <div className="mt-4 grid gap-4 md:grid-cols-2">
-          {/* UI Mode Switch */}
-          <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
-            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">界面使用模式</div>
-            <p className="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              「通用办公模式」隐藏 /ai 代码助手与本地代码仓库，适合非研发岗位日常办公；「研发工程师模式」保留全部代码排查与自动修复能力。
-            </p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleSwitchUiMode("standard")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                  uiMode === "standard"
-                    ? "bg-blue-600 text-white"
-                    : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                }`}
-              >
-                通用办公模式（清爽）
+            </fieldset>
+            {busy === "ai-test" && (
+              <button type="button" className={`${secondary} mt-2`} onClick={() => probe.current?.abort()}>
+                <X className="h-4 w-4" />停止等待
               </button>
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleSwitchUiMode("developer")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
-                  uiMode === "developer"
-                    ? "bg-blue-600 text-white"
-                    : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                }`}
-              >
-                研发工程师模式（全功能）
-              </button>
-            </div>
-          </div>
+            )}
+          </form>
+        </section>
+      )}
 
-          {/* Backup & Restore */}
-          <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
-            <div className="text-xs font-semibold text-zinc-800 dark:text-zinc-200">
-              数字记忆与配置备份 / 恢复
+      {section === "general" && (
+        <>
+          <section className={panel}>
+            <h2 id="runtime" tabIndex={-1} className="flex items-center gap-2 text-base font-semibold"><HardDrive className="h-4 w-4 text-blue-600" />当前环境</h2>
+            <div className="mt-3 flex flex-wrap gap-2 text-sm">
+              <span>{overview?.runtimeMode === "desktop" ? "桌面端" : overview?.runtimeMode === "server" ? "独立服务" : "本地服务"} · {overview?.hostname} · v{overview?.version}</span>
+              <span className="flex items-center gap-1.5 text-zinc-600 dark:text-zinc-400">
+                <Lock className="h-3.5 w-3.5" />{overview?.secretEncryptionActive ? `系统凭证加密已启用（${overview.secretEncryptionBackend}）` : "系统凭证加密未启用"}
+              </span>
             </div>
-            <p className="mt-1 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-              导出的 JSON 包含记忆、联系人画像、风格样本与规则配置，<strong>不含</strong>飞书密钥、AI API Key 或 OAuth Token；导入恢复时不会覆盖当前机器已保存的密钥。
-            </p>
-            <div className="mt-3 flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleExportBackup()}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                <Download className="h-3.5 w-3.5" />
-                {busy === "backup-export" ? "导出中..." : "导出备份 (.json)"}
+            <p id="data-directory" tabIndex={-1} className="mt-3 break-all rounded-lg bg-zinc-50 p-3 font-mono text-sm dark:bg-zinc-950">{overview?.dataDir || "正在读取数据目录…"}</p>
+            <p className={`${hint} mt-2`}>当前配置和记忆保存在此目录。桌面端与源码启动的服务可能使用不同的数据目录。</p>
+          </section>
+          <section className={panel}>
+            <h2 id="interface-mode" tabIndex={-1} className="text-base font-semibold">界面使用模式</h2>
+            <p className={`${hint} mt-1`}>办公模式隐藏代码助手和本地工程入口。切换界面会立即生效，后台能力默认保持原状。</p>
+            <p className={`${hint} mt-1`}>/ai 监听{config.aiCommand.enabled ? "已开启" : "已关闭"} · 工程注入{config.memory.injectProjectsIntoDrafts ? "已开启" : "已关闭"} · 自动排查{config.memory.autoInvestigateOnDraft ? "已开启" : "已关闭"}</p>
+            <label className="mt-4 flex items-start gap-2 text-sm">
+              <input id="pause-developer" type="checkbox" checked={disableDevelopment} disabled={locked} className="mt-0.5 h-4 w-4 shrink-0"
+                onChange={e => setDisableDevelopment(e.target.checked)} />
+              应用办公模式时同时关闭 /ai 监听、工程注入和自动排查。切回研发模式后需手动重新启用。
+            </label>
+            <div className="mt-4 flex flex-wrap gap-2">
+              <button type="button" className={uiMode === "standard" ? primary : secondary} aria-pressed={uiMode === "standard"}
+                disabled={locked || (uiMode === "standard" && !disableDevelopment)} onClick={() => void handleSwitchUiMode("standard")}>
+                {disableDevelopment ? "应用办公模式并关闭三项能力" : "通用办公模式"}
               </button>
-              <select
-                value={restoreMode}
-                onChange={(e) => setRestoreMode(e.target.value as "merge" | "replace")}
-                aria-label="备份导入模式"
-                className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-900"
-              >
-                <option value="merge">导入策略：合并去重（推荐）</option>
-                <option value="replace">导入策略：清空后覆盖</option>
+              <button type="button" className={uiMode === "developer" ? primary : secondary} aria-pressed={uiMode === "developer"}
+                disabled={locked || uiMode === "developer"} onClick={() => void handleSwitchUiMode("developer")}>研发工程师模式</button>
+            </div>
+          </section>
+          <section className={panel}>
+            <h2 className="text-base font-semibold">数字记忆与配置迁移</h2>
+            <p className={`${hint} mt-1`}>备份包含记忆、联系人画像、回复样本和配置，请妥善保管。飞书密钥、AI API Key 和授权令牌不会导出或被恢复覆盖。</p>
+            {changed && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">备份只包含已保存的配置。导入前请先保存或撤销其他分区的修改。</p>}
+            <div className="mt-4 flex flex-wrap items-center gap-2">
+              <button type="button" disabled={locked} className={primary} id="export-backup" onClick={() => void handleExportBackup()}>
+                <Download className="h-4 w-4" />{busy === "backup-export" ? "导出中…" : "导出 JSON 备份"}
+              </button>
+              <select className={`${field} max-w-48`} id="restore-mode" aria-label="备份导入模式" disabled={locked || changed} value={restoreMode}
+                onChange={e => setRestoreMode(e.target.value as "merge" | "replace")}>
+                <option value="merge">合并去重（推荐）</option>
+                <option value="replace">清空后覆盖</option>
               </select>
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => fileInputRef.current?.click()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-              >
-                <Upload className="h-3.5 w-3.5" />
-                导入备份恢复
+              <button type="button" disabled={locked || changed} className={secondary} id="import-backup" onClick={() => fileInputRef.current?.click()}>
+                <Upload className="h-4 w-4" />导入备份
               </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept=".json,application/json"
-                onChange={(e) => void handlePickBackupFile(e)}
-                className="hidden"
-              />
+              <input ref={fileInputRef} type="file" aria-label="选择备份文件" accept=".json,application/json" onChange={e => void handlePickBackupFile(e)} className="hidden" />
             </div>
-          </div>
-        </div>
-      </div>
+          </section>
+        </>
+      )}
 
       <ConfirmDialog
         open={pendingBackup !== null}
@@ -892,7 +804,7 @@ export function SettingsPage({
           pendingBackup
             ? `备份时间：${pendingBackup.exportedAt || "未知"}\n包含：${pendingBackup.memories?.length ?? 0} 条记忆、${pendingBackup.contactProfiles?.length ?? 0} 个联系人画像、${pendingBackup.replySamples?.length ?? 0} 条风格样本。\n${
                 restoreMode === "replace"
-                  ? "⚠️ 覆盖模式将先清空本机现有记忆、联系人与样本，再导入备份（本机已保存的密钥不受影响）。"
+                  ? "覆盖模式将先清空本机现有记忆、联系人与样本，再导入备份（本机已保存的密钥不受影响）。"
                   : "合并模式将保留本机现有数据并自动去重，同时恢复规则与非密钥配置。"
               }`
             : ""

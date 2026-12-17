@@ -339,7 +339,7 @@ export class AITriageClient {
     const base = cfg.baseUrl.trim().replace(/\/+$/, "");
     const chatUrl = `${base}/chat/completions`;
     const responsesUrl = `${base}/responses`;
-    const timeoutMs = Math.max(3, cfg.timeoutSeconds) * 1000;
+    const timeoutMs = Math.max(2, cfg.timeoutSeconds) * 1000;
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
@@ -884,7 +884,7 @@ export class AITriageClient {
       ...(override?.model !== undefined ? { model: override.model.trim() } : {}),
       ...(override?.reasoningEffort ? { reasoningEffort: override.reasoningEffort } : {}),
       ...(override?.cliBin !== undefined ? { cliBin: override.cliBin.trim() } : {}),
-      ...(override?.timeoutSeconds && override.timeoutSeconds >= 3
+      ...(override?.timeoutSeconds && override.timeoutSeconds >= 2
         ? { timeoutSeconds: override.timeoutSeconds }
         : {}),
     };

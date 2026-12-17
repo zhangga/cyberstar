@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   CheckCircle2,
   ChevronDown,
@@ -22,6 +22,7 @@ import type {
   SafeAppConfig,
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
+import { focusSetting } from "../lib/settingsSearch";
 import { Badge, Switch } from "./Badge";
 import { ConfirmDialog } from "./ConfirmDialog";
 
@@ -104,6 +105,15 @@ const INTENSITY_PRESETS: IntensityPreset[] = [
   },
 ];
 
+function linkedProposal() {
+  const match = /^#proposal-([1-9]\d*)$/.exec(window.location.hash);
+  return match ? Number(match[1]) : undefined;
+}
+
+function commentFor(p: MeegoProposalRecord) {
+  return p.editedComment || p.suggestedComment || "";
+}
+
 export function MeegoAgentPanel({
   config,
   refreshSignal,
@@ -130,6 +140,7 @@ export function MeegoAgentPanel({
   const [expandedId, setExpandedId] = useState<number | null>(null);
   const [editedComments, setEditedComments] = useState<Record<number, string>>({});
   const [showAdvanced, setShowAdvanced] = useState(false);
+  const [pendingField, setPendingField] = useState("");
 
   // Core config state
   const [includeAssigned, setIncludeAssigned] = useState(true);
@@ -169,9 +180,89 @@ export function MeegoAgentPanel({
   const [busyId, setBusyId] = useState<number | null>(null);
   const [confirmPublish, setConfirmPublish] = useState<MeegoProposalRecord | null>(null);
   const [confirmClear, setConfirmClear] = useState(false);
+  const [linkedId, setLinkedId] = useState(linkedProposal);
+  const [loadedKey, setLoadedKey] = useState("");
+  const filterKey = linkedId ? "proposal-" + linkedId : filterStatus + "-" + filterRelation;
+  const scrollToQueue = useRef(false);
+  const [loadingError, setLoadingError] = useState("");
+  const loadId = useRef(0);
+  const cfg = config?.meegoAgent;
+  const dirty = cfg && (
+    includeAssigned !== cfg.includeAssigned ||
+    includeWatched !== cfg.includeWatched ||
+    todoScope !== cfg.todoScope ||
+    projectKeysText !== cfg.projectKeys.join("\n") ||
+    workItemTypesText !== cfg.workItemTypes.join(", ") ||
+    watchedLookbackDays !== cfg.watchedLookbackDays ||
+    scheduleMode !== cfg.scheduleMode ||
+    windowStart !== cfg.windowStart ||
+    windowEnd !== cfg.windowEnd ||
+    checkIntervalMinutes !== cfg.checkIntervalMinutes ||
+    requireSystemIdle !== cfg.requireSystemIdle ||
+    minIdleMinutes !== cfg.minIdleMinutes ||
+    maxItemsPerRun !== cfg.maxItemsPerRun ||
+    maxDailyAnalyses !== cfg.maxDailyAnalyses ||
+    maxCandidatesPerRun !== cfg.maxCandidatesPerRun ||
+    maxDeepInvestigationsPerRun !== cfg.maxDeepInvestigationsPerRun ||
+    maxPendingProposals !== cfg.maxPendingProposals ||
+    maxCardsPerDeliver !== cfg.maxCardsPerDeliver ||
+    cooldownHoursPerItem !== cfg.cooldownHoursPerItem ||
+    enableProjectInvestigation !== cfg.enableProjectInvestigation ||
+    enableLinkResolution !== cfg.enableLinkResolution ||
+    notifyMode !== cfg.notifyMode ||
+    morningDeliverTime !== cfg.morningDeliverTime ||
+    appendAiGeneratedTag !== cfg.appendAiGeneratedTag ||
+    aiGeneratedTagText !== cfg.aiGeneratedTagText ||
+    extraGuidance !== cfg.extraGuidance ||
+    cliBin !== cfg.cliBin
+  );
+  const hasComments = Object.keys(editedComments).length > 0;
+
+  function forgetEdit(id: number) {
+    setEditedComments((previous) => {
+      const next = { ...previous };
+      delete next[id];
+      return next;
+    });
+  }
 
   useEffect(() => {
-    const cfg = config?.meegoAgent;
+    function sync() {
+      const field = /^#meego\/(\w+)$/.exec(location.hash)?.[1];
+      setPendingField(field ? "meego-" + field : "");
+      const id = linkedProposal();
+      setLinkedId(id);
+      if (!id && window.location.hash !== "#proposals") return;
+      scrollToQueue.current = true;
+      setExpandedId(id ?? null);
+      setFilterStatus("pending");
+      setFilterRelation("all");
+      document.getElementById("proposals")?.scrollIntoView({ block: "start" });
+    }
+    sync();
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
+
+  useEffect(() => {
+    if (!pendingField || !cfg) return;
+    if (!showAdvanced && !document.getElementById(pendingField)) {
+      setShowAdvanced(true);
+      return;
+    }
+    focusSetting(pendingField);
+    setPendingField("");
+  }, [cfg, pendingField, showAdvanced]);
+
+  useEffect(() => {
+    if (!scrollToQueue.current || loadedKey !== filterKey) return;
+    scrollToQueue.current = false;
+    document.getElementById("proposals")?.scrollIntoView({ block: "start" });
+  }, [filterKey, loadedKey]);
+
+  // Reloading another plugin or toggling the service must not discard this form.
+  const [savedRevision, setSavedRevision] = useState(0);
+  useEffect(() => {
     if (!cfg) return;
     setIncludeAssigned(cfg.includeAssigned);
     setIncludeWatched(cfg.includeWatched);
@@ -200,7 +291,7 @@ export function MeegoAgentPanel({
     setAiGeneratedTagText(cfg.aiGeneratedTagText);
     setExtraGuidance(cfg.extraGuidance);
     setCliBin(cfg.cliBin);
-  }, [config]);
+  }, [JSON.stringify({ ...cfg, enabled: undefined }), savedRevision]);
 
   const activePresetId =
     INTENSITY_PRESETS.find(
@@ -232,23 +323,29 @@ export function MeegoAgentPanel({
 
   const loadMeegoData = useCallback(
     async (refreshAuth = false) => {
+      const requestId = ++loadId.current;
       try {
         const [st, list] = await Promise.all([
           api.getMeegoStatus(refreshAuth),
-          api.listMeegoProposals({
+          api.listMeegoProposals(linkedId ? { id: linkedId } : {
             status: filterStatus,
             relation: filterRelation,
             limit: 40,
           }),
         ]);
+        if (requestId !== loadId.current) return;
+        setLoadedKey(filterKey);
+        setLoadingError("");
         setStatus(st);
         setProposals(list.items);
         setCounts(list.counts);
-      } catch {
-        // Silent background refresh
+        if (refreshAuth) onToast("已刷新 Meego 登录状态", "ok");
+      } catch (error) {
+        if (requestId !== loadId.current) return;
+        setLoadingError(error instanceof Error ? error.message : "加载提案失败，请重试。");
       }
     },
-    [filterStatus, filterRelation],
+    [filterStatus, filterRelation, linkedId, filterKey, onToast],
   );
 
   useEffect(() => {
@@ -259,7 +356,6 @@ export function MeegoAgentPanel({
     setRefreshingAuth(true);
     try {
       await loadMeegoData(true);
-      onToast("已刷新 Meego 登录状态", "ok");
     } finally {
       setRefreshingAuth(false);
     }
@@ -317,6 +413,7 @@ export function MeegoAgentPanel({
       });
       onToast("Meego 主动式 Agent 设置已保存", "ok");
       await onReload();
+      setSavedRevision(n => n + 1);
       await loadMeegoData(false);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -356,13 +453,15 @@ export function MeegoAgentPanel({
     if (!confirmPublish) return;
     const target = confirmPublish;
     const commentText =
-      editedComments[target.id] ?? target.editedComment ?? target.suggestedComment;
+      editedComments[target.id] ?? commentFor(target);
+    if (!commentText.trim()) return;
     setBusyId(target.id);
     try {
       const res = await api.publishMeegoProposal(target.id, { comment: commentText });
       if (!res.ok) {
         onToast(`发布失败：${res.error || "未知错误"}`, "err");
       } else {
+        forgetEdit(target.id);
         onToast(`已追加评论到 Meego #${target.workItemId}`, "ok");
       }
       setConfirmPublish(null);
@@ -375,9 +474,11 @@ export function MeegoAgentPanel({
   }
 
   async function handleDismiss(id: number) {
+    if (id in editedComments && !window.confirm("忽略这条提案会放弃未发布的修改，确定忽略？")) return;
     setBusyId(id);
     try {
       await api.dismissMeegoProposal(id);
+      forgetEdit(id);
       onToast("已忽略该 Meego 评论草稿", "ok");
       await loadMeegoData(false);
     } catch (err) {
@@ -405,9 +506,11 @@ export function MeegoAgentPanel({
   }
 
   async function handleDeleteOne(id: number) {
+    if (!window.confirm("确定删除这条本地提案记录？已发布的评论会保留。")) return;
     setBusyId(id);
     try {
       await api.deleteMeegoProposal(id);
+      forgetEdit(id);
       onToast("已删除记录", "ok");
       await loadMeegoData(false);
     } catch (err) {
@@ -429,17 +532,17 @@ export function MeegoAgentPanel({
   }
 
   return (
-    <div className="space-y-5">
+    <div className="min-w-0 space-y-5 [overflow-wrap:anywhere]" data-dirty={!!dirty || hasComments}>
       {/* Main Configuration Card (Progressive Disclosure: Simple by default, Advanced collapsed) */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+      <div className="surface p-4 sm:p-5">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <Moon className="h-4 w-4 text-indigo-500" />
-              <h2 className="text-base font-semibold">Meego 主动式分析 Agent</h2>
+              <h2 className="text-base font-semibold">Meego 巡检与评论</h2>
             </div>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              夜间或空闲时自动只读排查你的 Meego 单并起草评论，次日通过飞书卡片确认后再写入。
+              自动检查 Meego 工单并起草评论，确认后才会发布。
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -447,16 +550,16 @@ export function MeegoAgentPanel({
               type="button"
               disabled={scanning}
               onClick={() => void handleRunScan({ dryRun: false, notifyNow: true })}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              className="desk-action"
             >
               <Play className="h-3.5 w-3.5" />
-              {scanning ? "巡检分析中..." : "立即巡检"}
+              {scanning ? "巡检分析中…" : "立即巡检并推送飞书"}
             </button>
             <button
               type="button"
               disabled={delivering || counts.pending === 0}
               onClick={() => void handleDeliverDigest()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+              className="secondary-action"
             >
               <Send className="h-3.5 w-3.5" />
               {delivering ? "推送中..." : `推送待确认卡 (${counts.pending})`}
@@ -467,14 +570,14 @@ export function MeegoAgentPanel({
         {/* Concise Status Strip */}
         <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg bg-zinc-50 px-3.5 py-2.5 text-xs dark:bg-zinc-950">
           <div className="flex flex-wrap items-center gap-2">
-            <Badge tone={status?.authenticated ? "running" : "failed"}>
-              {status?.authenticated ? "Meego 已就绪" : "Meego 未登录"}
+            <Badge tone={status?.authenticated ? "running" : cfg?.enabled ? "standby" : "neutral"}>
+              {!status ? "检查登录状态" : status.authenticated ? "Meego 已登录" : "Meego 未登录"}
             </Badge>
             {status?.inScheduleWindow && <Badge tone="high">夜间窗口中</Badge>}
             {status?.running && <Badge tone="standby">巡检中...</Badge>}
             <span className="text-zinc-600 dark:text-zinc-300">
               {status?.authenticated
-                ? `${status.userName || "已认证"} · 今日 ${status.todayAnalyzed}/${maxDailyAnalyses} 单 · 待确认 ${counts.pending} 条`
+                ? `${status.userName || "已认证"} · 今日 ${status.todayAnalyzed}/${cfg?.maxDailyAnalyses ?? 15} 单 · 待确认 ${counts.pending} 条`
                 : status?.authMessage || "正在检查登录态..."}
             </span>
           </div>
@@ -494,19 +597,20 @@ export function MeegoAgentPanel({
           )}
         </div>
 
-        <form onSubmit={handleSaveConfig} className="mt-4 space-y-4">
+        <form onSubmit={handleSaveConfig} className="mt-4">
+          <fieldset className="min-w-0 space-y-4" disabled={saving || !cfg}>
           {/* 1. Scan Scope & Schedule (compact 2-column core layout) */}
           <div className="grid gap-4 lg:grid-cols-2">
             <div className="space-y-2">
               <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">扫描范围</div>
-              <div className="grid grid-cols-2 gap-2.5">
+              <div className="grid gap-2.5 sm:grid-cols-2">
                 <label className="flex items-center justify-between rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
                   <span>指派给我的</span>
-                  <Switch checked={includeAssigned} onChange={setIncludeAssigned} />
+                  <Switch id="meego-includeAssigned" label="指派给我的" checked={includeAssigned} onChange={setIncludeAssigned} />
                 </label>
                 <label className="flex items-center justify-between rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
                   <span>关注人包含我</span>
-                  <Switch checked={includeWatched} onChange={setIncludeWatched} />
+                  <Switch id="meego-includeWatched" label="关注人包含我" checked={includeWatched} onChange={setIncludeWatched} />
                 </label>
               </div>
             </div>
@@ -515,11 +619,13 @@ export function MeegoAgentPanel({
               <div className="text-xs font-medium text-zinc-700 dark:text-zinc-300">
                 夜间巡检与晨间推卡
               </div>
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
                 <div>
                   <label className="mb-1 block text-[11px] text-zinc-400">开始时间</label>
                   <input
                     type="text"
+                    aria-label="开始时间"
+                    id="meego-windowStart"
                     value={windowStart}
                     onChange={(e) => setWindowStart(e.target.value)}
                     placeholder="23:00"
@@ -530,6 +636,8 @@ export function MeegoAgentPanel({
                   <label className="mb-1 block text-[11px] text-zinc-400">结束时间</label>
                   <input
                     type="text"
+                    aria-label="结束时间"
+                    id="meego-windowEnd"
                     value={windowEnd}
                     onChange={(e) => setWindowEnd(e.target.value)}
                     placeholder="07:30"
@@ -540,6 +648,8 @@ export function MeegoAgentPanel({
                   <label className="mb-1 block text-[11px] text-zinc-400">晨间推卡</label>
                   <input
                     type="text"
+                    aria-label="晨间推卡"
+                    id="meego-morningDeliverTime"
                     value={morningDeliverTime}
                     onChange={(e) => setMorningDeliverTime(e.target.value)}
                     placeholder="09:00"
@@ -560,7 +670,7 @@ export function MeegoAgentPanel({
                 {activePresetId ? "已按档位自动联动每日与代码深查额度" : "当前为自定义额度"}
               </span>
             </div>
-            <div className="grid gap-2.5 sm:grid-cols-4">
+            <div className="grid grid-cols-2 gap-2.5 md:grid-cols-4">
               {INTENSITY_PRESETS.map((preset) => {
                 const selected = activePresetId === preset.id;
                 return (
@@ -599,6 +709,8 @@ export function MeegoAgentPanel({
                   type="number"
                   min={1}
                   max={20}
+                  aria-label="每次最多分析的工单数"
+                  id="meego-maxItemsPerRun"
                   value={maxItemsPerRun}
                   onChange={(e) => handleQuickMaxItemsChange(Number(e.target.value))}
                   className="mt-1 w-full rounded border border-zinc-200 bg-zinc-50 px-2 py-1 font-mono text-xs font-semibold outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950"
@@ -612,6 +724,7 @@ export function MeegoAgentPanel({
             <button
               type="button"
               onClick={() => setShowAdvanced((v) => !v)}
+              aria-expanded={showAdvanced}
               className="inline-flex items-center gap-1.5 text-xs font-medium text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-200"
             >
               {showAdvanced ? (
@@ -620,16 +733,18 @@ export function MeegoAgentPanel({
                 <ChevronRight className="h-3.5 w-3.5" />
               )}
               <SlidersHorizontal className="h-3.5 w-3.5" />
-              <span>高级设置（空间过滤 / 细粒度额度 / 排查偏好）</span>
+              <span>高级设置 · 空间过滤、巡检额度和排查偏好</span>
             </button>
 
             {showAdvanced && (
-              <div className="mt-3 space-y-4 rounded-lg border border-zinc-200/80 bg-zinc-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-950/50">
+              <div className="mt-3 space-y-4 rounded-lg bg-zinc-50 p-4 dark:bg-zinc-950/50">
                 {/* Advanced Group A: Scheduling & Idle */}
                 <div className="grid gap-3 md:grid-cols-2 lg:grid-cols-4">
                   <div>
                     <label className="mb-1 block text-xs font-medium">触发模式</label>
                     <select
+                      aria-label="巡检触发模式"
+                      id="meego-scheduleMode"
                       value={scheduleMode}
                       onChange={(e) => setScheduleMode(e.target.value as MeegoScheduleMode)}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -641,6 +756,8 @@ export function MeegoAgentPanel({
                   <div>
                     <label className="mb-1 block text-xs font-medium">通知方式</label>
                     <select
+                      aria-label="通知方式"
+                      id="meego-notifyMode"
                       value={notifyMode}
                       onChange={(e) => setNotifyMode(e.target.value as MeegoNotifyMode)}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -656,6 +773,8 @@ export function MeegoAgentPanel({
                       type="number"
                       min={5}
                       max={360}
+                      aria-label="检查间隔（分钟）"
+                      id="meego-checkIntervalMinutes"
                       value={checkIntervalMinutes}
                       onChange={(e) => setCheckIntervalMinutes(Number(e.target.value))}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -664,12 +783,14 @@ export function MeegoAgentPanel({
                   <div>
                     <label className="mb-1 block text-xs font-medium">桌面空闲门槛（分钟）</label>
                     <div className="flex items-center gap-2">
-                      <Switch checked={requireSystemIdle} onChange={setRequireSystemIdle} />
+                      <Switch id="meego-requireSystemIdle" label="要求系统空闲" checked={requireSystemIdle} onChange={setRequireSystemIdle} />
                       <input
                         type="number"
                         min={1}
                         max={240}
                         disabled={!requireSystemIdle}
+                        aria-label="空闲分钟数"
+                        id="meego-minIdleMinutes"
                         value={minIdleMinutes}
                         onChange={(e) => setMinIdleMinutes(Number(e.target.value))}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
@@ -690,6 +811,8 @@ export function MeegoAgentPanel({
                         type="number"
                         min={1}
                         max={100}
+                        aria-label="每日最多分析"
+                        id="meego-maxDailyAnalyses"
                         value={maxDailyAnalyses}
                         onChange={(e) => setMaxDailyAnalyses(Number(e.target.value))}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -701,6 +824,8 @@ export function MeegoAgentPanel({
                         type="number"
                         min={0}
                         max={20}
+                        aria-label="单轮代码深查"
+                        id="meego-maxDeepInvestigationsPerRun"
                         value={maxDeepInvestigationsPerRun}
                         onChange={(e) => setMaxDeepInvestigationsPerRun(Number(e.target.value))}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -712,6 +837,8 @@ export function MeegoAgentPanel({
                         type="number"
                         min={1}
                         max={100}
+                        aria-label="单轮核对工单"
+                        id="meego-maxCandidatesPerRun"
                         value={maxCandidatesPerRun}
                         onChange={(e) => setMaxCandidatesPerRun(Number(e.target.value))}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -723,6 +850,8 @@ export function MeegoAgentPanel({
                         type="number"
                         min={1}
                         max={100}
+                        aria-label="待审积压上限"
+                        id="meego-maxPendingProposals"
                         value={maxPendingProposals}
                         onChange={(e) => setMaxPendingProposals(Number(e.target.value))}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -734,6 +863,8 @@ export function MeegoAgentPanel({
                         type="number"
                         min={1}
                         max={20}
+                        aria-label="单次推送卡片上限"
+                        id="meego-maxCardsPerDeliver"
                         value={maxCardsPerDeliver}
                         onChange={(e) => setMaxCardsPerDeliver(Number(e.target.value))}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -747,6 +878,8 @@ export function MeegoAgentPanel({
                   <div>
                     <label className="mb-1 block text-xs font-medium">待办范围</label>
                     <select
+                      aria-label="待办范围"
+                      id="meego-todoScope"
                       value={todoScope}
                       onChange={(e) => setTodoScope(e.target.value as MeegoTodoScope)}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -762,6 +895,8 @@ export function MeegoAgentPanel({
                       type="number"
                       min={1}
                       max={90}
+                      aria-label="关注单回看天数"
+                      id="meego-watchedLookbackDays"
                       value={watchedLookbackDays}
                       onChange={(e) => setWatchedLookbackDays(Number(e.target.value))}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -773,6 +908,8 @@ export function MeegoAgentPanel({
                       type="number"
                       min={1}
                       max={168}
+                      aria-label="同单冷却期（小时）"
+                      id="meego-cooldownHoursPerItem"
                       value={cooldownHoursPerItem}
                       onChange={(e) => setCooldownHoursPerItem(Number(e.target.value))}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
@@ -787,6 +924,8 @@ export function MeegoAgentPanel({
                     </label>
                     <textarea
                       rows={2}
+                      aria-label="指定空间"
+                      id="meego-projectKeys"
                       value={projectKeysText}
                       onChange={(e) => setProjectKeysText(e.target.value)}
                       placeholder="每行一个空间名或 project_key"
@@ -799,6 +938,8 @@ export function MeegoAgentPanel({
                     </label>
                     <input
                       type="text"
+                      aria-label="关注单类型"
+                      id="meego-workItemTypes"
                       value={workItemTypesText}
                       onChange={(e) => setWorkItemTypesText(e.target.value)}
                       placeholder="issue, story"
@@ -806,6 +947,8 @@ export function MeegoAgentPanel({
                     />
                     <input
                       type="text"
+                      aria-label="CLI 命令"
+                      id="meego-cliBin"
                       value={cliBin}
                       onChange={(e) => setCliBin(e.target.value)}
                       placeholder="bytedcli"
@@ -817,12 +960,16 @@ export function MeegoAgentPanel({
                     <input
                       type="text"
                       disabled={!appendAiGeneratedTag}
+                      aria-label="AI 标识文案"
+                      id="meego-aiGeneratedTagText"
                       value={aiGeneratedTagText}
                       onChange={(e) => setAiGeneratedTagText(e.target.value)}
                       className="w-full rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs outline-none focus:border-blue-500 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
                     />
                     <input
                       type="text"
+                      aria-label="自定义偏好"
+                      id="meego-extraGuidance"
                       value={extraGuidance}
                       onChange={(e) => setExtraGuidance(e.target.value)}
                       placeholder="如：优先看后端仓库、结论尽量简洁"
@@ -835,13 +982,15 @@ export function MeegoAgentPanel({
                   <div className="flex flex-wrap items-center gap-4 text-xs">
                     <label className="inline-flex items-center gap-2">
                       <Switch
+                        label="联动本地工程代码排查"
+                        id="meego-enableProjectInvestigation"
                         checked={enableProjectInvestigation}
                         onChange={setEnableProjectInvestigation}
                       />
                       <span>联动本地工程代码排查</span>
                     </label>
                     <label className="inline-flex items-center gap-2">
-                      <Switch checked={enableLinkResolution} onChange={setEnableLinkResolution} />
+                      <Switch id="meego-enableLinkResolution" label="只读解析工单关联链接" checked={enableLinkResolution} onChange={setEnableLinkResolution} />
                       <span>只读解析工单关联链接</span>
                     </label>
                   </div>
@@ -861,9 +1010,10 @@ export function MeegoAgentPanel({
           {/* 4. Bottom Action Row */}
           <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
             <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
-              <Switch checked={appendAiGeneratedTag} onChange={setAppendAiGeneratedTag} />
+              <Switch id="meego-appendAiGeneratedTag" label="发布评论时自动附带 AI 初判标识" checked={appendAiGeneratedTag} onChange={setAppendAiGeneratedTag} />
               <span>发布评论时自动附带 AI 初判标识</span>
             </label>
+            {dirty && <span className="text-sm text-amber-700 dark:text-amber-300">有未保存的修改，巡检仍按上次保存的设置运行。</span>}
             <button
               type="submit"
               disabled={saving}
@@ -872,11 +1022,12 @@ export function MeegoAgentPanel({
               {saving ? "保存中..." : "保存设置"}
             </button>
           </div>
+          </fieldset>
         </form>
       </div>
 
       {/* Proposals Review Queue */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+      <div id="proposals" className="surface p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
             <h3 className="text-base font-semibold">Meego 评论提案队列</h3>
@@ -884,8 +1035,10 @@ export function MeegoAgentPanel({
               分析结论默认停留在「待确认」状态，经你确认或编辑后才会真正写入 Meego 评论。
             </p>
           </div>
-          <div className="flex flex-wrap items-center gap-2">
-            <select
+          {linkedId ? (
+            <a href="#proposals" className="text-sm font-medium text-blue-600 dark:text-blue-400">查看全部待确认提案</a>
+          ) : <div className="flex flex-wrap items-center gap-2">
+            <select aria-label="按工单关系筛选"
               value={filterRelation}
               onChange={(e) => setFilterRelation(e.target.value)}
               className="rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
@@ -895,7 +1048,7 @@ export function MeegoAgentPanel({
               <option value="watched">仅我在关注人</option>
               <option value="both">指派 + 关注</option>
             </select>
-            {counts.total > 0 && (
+            {counts.total > 0 && filterRelation === "all" && !hasComments && (
               <button
                 type="button"
                 onClick={() => setConfirmClear(true)}
@@ -905,11 +1058,11 @@ export function MeegoAgentPanel({
                 清理当前视图
               </button>
             )}
-          </div>
+          </div>}
         </div>
 
         {/* Status Filter Tabs */}
-        <div className="mt-3 flex flex-wrap gap-1.5 border-b border-zinc-100 pb-3 dark:border-zinc-800">
+        {!linkedId && <div className="mt-3 flex flex-wrap gap-1.5 border-b border-zinc-100 pb-3 dark:border-zinc-800">
           {[
             { id: "pending", label: `待确认 (${counts.pending})` },
             { id: "published", label: `已发布 (${counts.published})` },
@@ -934,11 +1087,17 @@ export function MeegoAgentPanel({
               </button>
             );
           })}
-        </div>
+        </div>}
 
-        {proposals.length === 0 ? (
+        {loadingError ? (
+          <p role="alert" className="py-4 text-sm text-rose-600 dark:text-rose-300">{loadingError}
+            <button type="button" onClick={() => void loadMeegoData(false)} className="ml-2 underline">重新加载</button>
+          </p>
+        ) : loadedKey !== filterKey ? (
+          <p role="status" className="py-6 text-sm text-zinc-500">正在加载提案…</p>
+        ) : proposals.length === 0 ? (
           <div className="py-10 text-center text-xs text-zinc-400">
-            当前筛选下暂无 Meego 巡检记录。点击上方「立即巡检」即可马上试跑一轮。
+            {linkedId ? `未找到提案 #${linkedId}，该记录可能已清理。` : "当前筛选下暂无 Meego 巡检记录。"}
           </div>
         ) : (
           <div className="mt-4 space-y-3">
@@ -947,13 +1106,14 @@ export function MeegoAgentPanel({
               const confMeta = CONFIDENCE_LABELS[p.confidence] ?? CONFIDENCE_LABELS.low;
               const isEditable = p.status === "pending" || p.status === "failed";
               const commentValue =
-                editedComments[p.id] ?? p.editedComment ?? p.suggestedComment ?? "";
+                editedComments[p.id] ?? commentFor(p);
               const isExpanded = expandedId === p.id;
               const isBusy = busyId === p.id;
 
               return (
                 <div
                   key={p.id}
+                  id={`proposal-${p.id}`}
                   className="rounded-xl border border-zinc-200 bg-zinc-50/60 p-4 dark:border-zinc-800 dark:bg-zinc-950/60"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
@@ -966,7 +1126,7 @@ export function MeegoAgentPanel({
                         {p.workItemTypeName && <Badge tone="neutral">{p.workItemTypeName}</Badge>}
                         {p.priority && <Badge tone="neutral">{p.priority}</Badge>}
                       </div>
-                      <div className="mt-2 flex items-center gap-2">
+                      <div className="mt-2 flex flex-wrap items-center gap-2">
                         <span className="font-mono text-xs text-zinc-500">#{p.workItemId}</span>
                         <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
                           {p.workItemName || "(未命名工单)"}
@@ -1053,17 +1213,22 @@ export function MeegoAgentPanel({
 
                   {isEditable && (
                     <div className="mt-3 space-y-2">
-                      <label className="block text-[11px] font-medium text-zinc-500">
+                      <label htmlFor={`proposal-comment-${p.id}`} className="block text-sm font-medium text-zinc-600 dark:text-zinc-400">
                         拟追加到 Meego 的评论内容（可直接编辑）：
                       </label>
                       <textarea
+                        id={`proposal-comment-${p.id}`}
+                        disabled={isBusy}
                         rows={3}
                         value={commentValue}
-                        onChange={(e) =>
-                          setEditedComments((prev) => ({ ...prev, [p.id]: e.target.value }))
-                        }
+                        onChange={(e) => {
+                          const value = e.target.value;
+                          if (value === commentFor(p)) forgetEdit(p.id);
+                          else setEditedComments((prev) => ({ ...prev, [p.id]: value }));
+                        }}
                         className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs leading-relaxed outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900"
                       />
+                      {p.id in editedComments && <button className="text-xs text-blue-600 dark:text-blue-400" type="button" disabled={isBusy} onClick={() => forgetEdit(p.id)}>撤销未发布修改</button>}
                     </div>
                   )}
 
@@ -1099,7 +1264,8 @@ export function MeegoAgentPanel({
                           </button>
                           <button
                             type="button"
-                            disabled={isBusy}
+                            disabled={isBusy || p.id in editedComments}
+                            title="飞书确认卡仅包含已保存的内容"
                             onClick={() => void handleNotifyOne(p.id)}
                             className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
                           >
@@ -1142,7 +1308,7 @@ export function MeegoAgentPanel({
         title={`确认向 Meego #${confirmPublish?.workItemId ?? ""} 追加评论？`}
         description={
           confirmPublish
-            ? `工单：${confirmPublish.workItemName}\n\n将以你本人身份写入以下评论${appendAiGeneratedTag ? `（自动附带 ${aiGeneratedTagText || "[AI 辅助初判 · CyberStar]"}）` : ""}：\n\n${(editedComments[confirmPublish.id] ?? confirmPublish.editedComment ?? confirmPublish.suggestedComment).slice(0, 400)}`
+            ? `工单：${confirmPublish.workItemName}\n\n将以你本人身份写入以下评论${cfg?.appendAiGeneratedTag ? `（自动附带 ${cfg.aiGeneratedTagText}）` : ""}：\n\n${editedComments[confirmPublish.id] ?? commentFor(confirmPublish)}`
             : ""
         }
         confirmLabel="确认写入 Meego 评论"

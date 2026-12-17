@@ -1,5 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import type { EventRecord, OverviewResponse, SafeAppConfig } from "../shared/schemas.js";
+import type { Workbench } from "../shared/workbench.js";
+import { X } from "lucide-react";
 import { api } from "./lib/api";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { Sidebar, type NavTab } from "./components/Sidebar";
@@ -43,8 +45,8 @@ function tabFromPathname(pathname: string): NavTab {
   return VALID_TABS.has(seg) ? seg : "overview";
 }
 
-function pathnameForTab(tab: NavTab): string {
-  return tab === "overview" ? "/" : `/${tab}`;
+function hasChanges() {
+  return Boolean(document.querySelector('main [data-dirty="true"]'));
 }
 
 interface ToastItem {
@@ -55,6 +57,8 @@ interface ToastItem {
 
 export function App() {
   const [tab, setTabState] = useState<NavTab>(() => tabFromPathname(window.location.pathname));
+  const [work, setWork] = useState<Workbench | null>(null);
+  const [loadError, setLoadError] = useState(false);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [config, setConfig] = useState<SafeAppConfig | null>(null);
   const [recentEvents, setRecentEvents] = useState<EventRecord[]>([]);
@@ -77,18 +81,44 @@ export function App() {
   });
   const hadDisconnectRef = useRef(false);
 
-  const setTab = useCallback((next: NavTab) => {
-    setTabState(next);
-    const targetPath = pathnameForTab(next);
-    if (window.location.pathname !== targetPath) {
-      window.history.pushState({ tab: next }, "", targetPath);
+  const current = useRef(location.pathname + location.hash);
+  const navigate = useCallback((target: string) => {
+    if (location.pathname + location.hash === target) {
+      window.scrollTo(0, 0);
+      window.dispatchEvent(new HashChangeEvent("hashchange"));
+      return;
     }
+    if (hasChanges() && current.current.split("#")[0] !== target.split("#")[0] && !window.confirm("还有未保存的修改，确定离开吗？")) return;
+    const previous = location.href;
+    const next = tabFromPathname(target.split("#")[0]);
+    const samePage = location.pathname === target.split("#")[0];
+    window.history.pushState(null, "", target);
+    current.current = target;
+    setTabState(next);
+    window.scrollTo(0, 0);
+    if (samePage) window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: previous, newURL: location.href }));
   }, []);
-
   useEffect(() => {
-    const onPopState = () => setTabState(tabFromPathname(window.location.pathname));
+    const onPopState = () => {
+      if (hasChanges() && current.current.split("#")[0] !== location.pathname && !window.confirm("还有未保存的修改，确定离开吗？")) {
+        history.pushState(null, "", current.current);
+        return;
+      }
+      current.current = location.pathname + location.hash;
+      setTabState(tabFromPathname(location.pathname));
+    };
+    const onHash = () => { current.current = location.pathname + location.hash; };
+    const beforeUnload = (e: BeforeUnloadEvent) => {
+      if (hasChanges()) { e.preventDefault(); e.returnValue = true; }
+    };
     window.addEventListener("popstate", onPopState);
-    return () => window.removeEventListener("popstate", onPopState);
+    window.addEventListener("hashchange", onHash);
+    window.addEventListener("beforeunload", beforeUnload);
+    return () => {
+      window.removeEventListener("popstate", onPopState);
+      window.removeEventListener("hashchange", onHash);
+      window.removeEventListener("beforeunload", beforeUnload);
+    };
   }, []);
 
   useEffect(() => {
@@ -105,42 +135,53 @@ export function App() {
     setToasts((prev) => [...prev.slice(-4), { id, msg, tone }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3800);
+    }, tone === "err" ? 10000 : 3800);
   }, []);
 
-  /**
-   * Lightweight background refresh triggered by SSE — intentionally does NOT refetch `config`
-   * so unsaved edits & typed secrets across config pages are NEVER wiped by incoming events.
-   */
-  const loadStatus = useCallback(async () => {
+  const generation = useRef(0);
+  const configGeneration = useRef(0);
+  const lastApplied = useRef(0);
+  const load = useCallback(async (withConfig: boolean) => {
+    const revision = ++generation.current;
+    if (withConfig) configGeneration.current = revision;
     try {
-      const [ov, recent] = await Promise.all([
-        api.getOverview(),
-        api.listEvents({ limit: 6 }),
+      const [ov, recent, dashboard, cfg] = await Promise.all([
+        api.getOverview(), api.listEvents({ limit: 6 }), api.getWorkbench(),
+        withConfig ? api.getConfig() : null,
       ]);
-      setOverview(ov);
-      setRecentEvents(recent.items);
-    } catch {
-      // Avoid spamming error toasts on background SSE ticks
-    }
-  }, []);
-
-  const loadAll = useCallback(async (): Promise<boolean> => {
-    try {
-      const [ov, cfg, recent] = await Promise.all([
-        api.getOverview(),
-        api.getConfig(),
-        api.listEvents({ limit: 6 }),
-      ]);
-      setOverview(ov);
-      setConfig(cfg);
-      setRecentEvents(recent.items);
+      // Background status requests must never invalidate a configuration refresh.
+      if (cfg && revision === configGeneration.current) setConfig(cfg);
+      if (revision > lastApplied.current) {
+        lastApplied.current = revision;
+        setOverview(ov);
+        setRecentEvents(recent.items);
+        setWork(dashboard);
+        setLoadError(false);
+      }
       return true;
     } catch (err) {
-      pushToast(`加载失败：${err instanceof Error ? err.message : String(err)}`, "err");
+      if (revision === generation.current) setLoadError(true);
+      if (withConfig) pushToast(`加载失败：${err instanceof Error ? err.message : String(err)}`, "err");
       return false;
     }
   }, [pushToast]);
+  const loadAll = useCallback(() => load(true), [load]);
+  // Coalesce progress events. Only explicit reloads touch configuration fields.
+  const timer = useRef<number | null>(null);
+  const loadStatus = useCallback(() => {
+    if (timer.current !== null) return;
+    timer.current = window.setTimeout(() => { timer.current = null; void load(false); }, 300);
+  }, [load]);
+  useEffect(() => {
+    const interval = window.setInterval(() => { if (!document.hidden) loadStatus(); }, 60_000);
+    window.addEventListener("focus", loadStatus);
+    return () => {
+      if (timer.current !== null) clearTimeout(timer.current);
+      timer.current = null;
+      clearInterval(interval);
+      window.removeEventListener("focus", loadStatus);
+    };
+  }, [loadStatus]);
 
   const reloadApp = useCallback(async (): Promise<void> => {
     await loadAll();
@@ -173,9 +214,11 @@ export function App() {
       setCopilotSignal((n) => n + 1);
     });
     es.addEventListener("memory", () => {
+      loadStatus();
       setMemorySignal((n) => n + 1);
     });
     es.addEventListener("ai_command", () => {
+      loadStatus();
       setAiCommandSignal((n) => n + 1);
     });
     es.addEventListener("meego", () => {
@@ -193,15 +236,18 @@ export function App() {
 
   useEffect(() => {
     if (uiMode === "standard" && tab === "ai-commands") {
-      setTab("overview");
+      window.history.replaceState(null, "", "/");
+      current.current = "/";
+      setTabState("overview");
     }
   }, [uiMode, tab]);
 
   return (
-    <div className="flex min-h-screen flex-col lg:flex-row">
+    <div className="app-shell">
       <Sidebar
         activeTab={tab}
-        onSelectTab={setTab}
+        onNavigate={navigate}
+        work={work}
         uiMode={uiMode}
         platform={overview?.platform ?? ""}
         version={overview?.version ?? "0.1.0"}
@@ -211,8 +257,11 @@ export function App() {
         onToggleDark={() => setDark((d) => !d)}
       />
 
-      <main className="mx-auto w-full max-w-6xl flex-1 px-5 py-7 lg:px-9">
-        <ErrorBoundary resetKey={tab} onResetHome={() => setTab("overview")}>
+      <main className="app-main">
+        {loadError && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-100 p-3 text-sm text-amber-900">
+          状态更新失败，当前信息可能已过期。<button className="font-semibold underline" onClick={reloadApp}>重新加载</button>
+        </div>}
+        <ErrorBoundary resetKey={tab} onResetHome={() => navigate("/")}>
           <Suspense
             fallback={
               <div className="flex items-center justify-center py-20 text-sm text-zinc-400">
@@ -226,23 +275,25 @@ export function App() {
                 config={config}
                 recentEvents={recentEvents}
                 onRefresh={loadAll}
-                onReloadConfig={reloadApp}
-                onNavigate={setTab}
+                onNavigate={navigate}
+                work={work}
                 onToast={pushToast}
               />
             )}
             {tab === "copilot" && (
               <CopilotPage
+                onNavigate={navigate}
                 config={config}
                 refreshSignal={copilotSignal}
                 onReloadApp={reloadApp}
                 onToast={pushToast}
               />
             )}
-            {tab === "ai-commands" && (
+            {tab === "ai-commands" && config && uiMode === "developer" && (
               <AiCommandPage
                 config={config}
                 refreshSignal={aiCommandSignal}
+                contextSignal={copilotSignal + memorySignal}
                 onReloadApp={reloadApp}
                 onToast={pushToast}
               />
@@ -269,6 +320,7 @@ export function App() {
             )}
             {tab === "settings" && (
               <SettingsPage
+                onNavigate={navigate}
                 config={config}
                 overview={overview}
                 onReload={reloadApp}
@@ -294,7 +346,7 @@ export function App() {
         {toasts.map((t) => (
           <div
             key={t.id}
-            className={`max-w-sm rounded-lg px-4 py-2.5 text-sm font-medium shadow-lg ${
+            className={`flex max-w-[min(25rem,88vw)] items-start gap-3 rounded-lg px-4 py-2.5 text-sm font-medium shadow-lg ${
               t.tone === "ok"
                 ? "bg-emerald-600 text-white"
                 : t.tone === "err"
@@ -302,7 +354,8 @@ export function App() {
                   : "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
             }`}
           >
-            {t.msg}
+            <span className="break-all">{t.msg}</span>
+            <button aria-label="关闭提醒" onClick={() => setToasts(prev => prev.filter(x => x.id !== t.id))}><X className="mt-0.5 size-4" /></button>
           </div>
         ))}
       </div>

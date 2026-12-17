@@ -3,8 +3,12 @@ import {
   BellOff,
   Bot,
   Calendar,
-  ChevronDown,
-  ChevronRight,
+  CheckCheck,
+  MoreHorizontal,
+  Search,
+  Settings2,
+  SlidersHorizontal,
+  Undo2,
   Clock,
   Code2,
   ExternalLink,
@@ -21,9 +25,8 @@ import {
   Sparkles,
   Terminal,
   Trash2,
-  XCircle,
 } from "lucide-react";
-import { FEISHU_REACTION_PRESETS, getFeishuReactionPreset } from "../../shared/reactions.js";
+import { getFeishuReactionPreset } from "../../shared/reactions.js";
 import {
   DEFAULT_AI_GENERATED_TAG,
   type AppUpgradeSessionView,
@@ -37,16 +40,73 @@ import {
   type FeishuCalendarEventItem,
   type LocalProjectRecord,
   type ProjectInvestigationResult,
-  type ReplyDeliveryMode,
   type ResolvedLinkSummary,
   type SafeAppConfig,
-  type WebBrowserChannel,
 } from "../../shared/schemas.js";
 import { api, ApiError } from "../lib/api";
+import { focusSetting } from "../lib/settingsSearch";
 import { Badge, Switch } from "../components/Badge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
+import { DraftShortcuts, useDraftShortcuts } from "../components/CopilotQuickActions";
+import { CopilotPreferences, hasCopilotChanges } from "../components/CopilotPreferences";
+
+const sections = [
+  { id: "inbox", title: "收件箱", Icon: Inbox },
+  { id: "strategy", title: "巡检策略", Icon: SlidersHorizontal },
+  { id: "capabilities", title: "AI 能力", Icon: Sparkles },
+  { id: "channels", title: "通道与诊断", Icon: Settings2 },
+] as const;
+type Reaction = { draft: CopilotDraftRecord; emoji: string };
+type DraftConfirmation =
+  | { kind: "reaction"; reaction: Reaction; edited: boolean }
+  | { kind: "rewrite"; draft: CopilotDraftRecord; style: CopilotRewriteStyle };
+
+const fallbackTargets: Record<string, string> = {
+  quietWorkStart: "quietHoursEnabled",
+  quietWorkEnd: "quietHoursEnabled",
+  quietWeekends: "quietHoursEnabled",
+  digestTimes: "digestSchedule",
+  digestIntervalMinutes: "digestSchedule",
+  pendingDraftRetentionHours: "draftRetentionHours",
+  linkResolverDomains: "enableLinkResolution",
+  autoResolveInternalLinks: "enableLinkResolution",
+  reactionRecallEmoji: "reactionRecallEnabled",
+  aiGeneratedTagText: "appendAiGeneratedTag",
+};
+
+function focusField(name: string) {
+  const find = (id: string) => document.getElementById("copilot-" + id);
+  let target = find(name === "digestTimes" ? "digestTimes-0" : name);
+  if (!target || target.matches(":disabled")) {
+    target =
+      name === "linkResolverDomains" && find("autoResolveInternalLinks")?.matches(":enabled")
+        ? find("autoResolveInternalLinks")
+        : find(fallbackTargets[name]);
+  }
+  if (target) focusSetting(target.id);
+}
+
+const FILTERS = ["pending", "failed", "sent", "dismissed", "all"] as const;
+
+// Only explicitly edited text is cached. Never save private replies in localStorage.
+const replyEdits = new Map<number, { messageId: string; text: string }>();
+
+function locationState() {
+  const [hash, fieldName] = window.location.hash.slice(1).split("/");
+  const draftId = /^draft-\d+$/.test(hash) ? Number(hash.slice(6)) : null;
+  const section = sections.find((s) => s.id === hash)?.id ?? "inbox";
+  const filter = draftId ? "all" : (FILTERS.find((f) => f === hash) ?? "pending");
+  return { section, filter, draftId, fieldName };
+}
+
+const secondaryButton =
+  "inline-flex items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-700 transition-colors hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800";
+const primaryButton =
+  "inline-flex items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-medium text-white transition-colors hover:bg-blue-700 disabled:opacity-50";
+
 const DRAFT_STATUS_LABELS: Record<string, string> = {
+  all: "全部",
   pending: "待确认",
   sending: "网页发送中...",
   sent: "已发送",
@@ -75,20 +135,87 @@ const WS_STATE_LABELS: Record<string, { label: string; tone: string }> = {
 export function CopilotPage({
   config,
   refreshSignal,
+  onNavigate,
   onReloadApp,
   onToast,
 }: {
   config: SafeAppConfig | null;
   refreshSignal: number;
+  onNavigate?: (target: string) => void;
   onReloadApp: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [status, setStatus] = useState<CopilotStatusResponse | null>(null);
   const [serviceStatus, setServiceStatus] = useState<DaemonServiceStatus | null>(null);
   const [drafts, setDrafts] = useState<CopilotDraftRecord[]>([]);
-  const [draftInboxOpen, setDraftInboxOpen] = useState(false);
-  const [statusFilter, setStatusFilter] = useState<string>("all");
-  const [editMap, setEditMap] = useState<Record<number, string>>({});
+  const [route, setLocation] = useState(locationState);
+  const { section, filter: statusFilter, draftId } = route;
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [loadedKey, setLoadedKey] = useState("");
+  const [openTools, setOpenTools] = useState<number | null>(null);
+  const shortcuts = useDraftShortcuts();
+  const [draftConfirm, setDraftConfirm] = useState<DraftConfirmation | null>(null);
+  const [pendingReaction, setPendingReaction] = useState<(Reaction & { until: number }) | null>(null);
+  const [seconds, setSeconds] = useState(0);
+  const [, setVersion] = useState(0);
+  const requestId = useRef(0);
+  const draftInboxOpen = section === "inbox";
+  const loadKey = JSON.stringify([section, statusFilter, query, draftId]);
+  const loaded = loadedKey === loadKey;
+  const isDeveloperMode = config?.ui?.mode === "developer";
+  const refreshView = () => setVersion((v) => v + 1);
+
+  useEffect(() => {
+    function navigate() {
+      setLocation(locationState());
+      setSearch("");
+      setQuery("");
+      setOpenTools(null);
+    }
+    window.addEventListener("hashchange", navigate);
+    window.addEventListener("popstate", navigate);
+    return () => {
+      window.removeEventListener("hashchange", navigate);
+      window.removeEventListener("popstate", navigate);
+    };
+  }, []);
+
+  function selectTab(hash: string) {
+    if (window.location.hash !== "#" + hash) window.location.hash = hash;
+    else {
+      setSearch("");
+      setQuery("");
+      setLocation(locationState());
+    }
+  }
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(search.trim()), 220);
+    return () => window.clearTimeout(timer);
+  }, [search]);
+
+  useEffect(() => {
+    if (!loaded || !draftId || query) return;
+    document.getElementById(`draft-${draftId}`)?.scrollIntoView({ block: "start" });
+  }, [draftId, loaded, query]);
+
+  const fieldReady = !!config;
+  const serviceReady = route.fieldName === "autostart" && !!serviceStatus;
+  useEffect(() => {
+    if (!fieldReady || !route.fieldName) return;
+    const field = route.fieldName;
+    const frame = requestAnimationFrame(() => focusField(field));
+    return () => cancelAnimationFrame(frame);
+  }, [route, fieldReady, serviceReady]);
+
+  function editReply(d: CopilotDraftRecord, text: string) {
+    if (text === (d.editedReply || d.suggestedReply)) replyEdits.delete(d.id);
+    else replyEdits.set(d.id, { messageId: d.feishuMessageId, text });
+    refreshView();
+  }
+
   const [investigateMap, setInvestigateMap] = useState<Record<number, ProjectInvestigationResult>>({});
   const [linkResolveMap, setLinkResolveMap] = useState<
     Record<number, { results: ResolvedLinkSummary[]; engineUsed: string; error?: string }>
@@ -98,7 +225,6 @@ export function CopilotPage({
   const [refineProjectMap, setRefineProjectMap] = useState<Record<number, string>>({});
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmAction, setConfirmAction] = useState<"logout" | "clear-drafts" | null>(null);
-  const dirtyEditIdsRef = useRef<Set<number>>(new Set());
   const wsRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadCopilotRef = useRef<() => Promise<void>>(async () => {});
   const onReloadAppRef = useRef(onReloadApp);
@@ -117,55 +243,13 @@ export function CopilotPage({
   const [simMessage, setSimMessage] = useState(
     "下午 3 点的版本评审你能准时参加吗？另外接口文档这边需要你确认一下字段改动。",
   );
-  const [simSendCard, setSimSendCard] = useState(true);
+  const [simSendCard, setSimSendCard] = useState(false);
   const [simRespectDigest, setSimRespectDigest] = useState(false);
 
-  // Config form
-  const [pollInterval, setPollInterval] = useState(20);
-  const [excludeMuted, setExcludeMuted] = useState(true);
-  const [scanMutedForMentions, setScanMutedForMentions] = useState(true);
-  const [includeMentionAll, setIncludeMentionAll] = useState(false);
-  const [includeBotMentions, setIncludeBotMentions] = useState(true);
-  const [includeThreadReplies, setIncludeThreadReplies] = useState(true);
-  const [includeP2P, setIncludeP2P] = useState(true);
-  const [includeGroups, setIncludeGroups] = useState(true);
-  const [maxChatsPerScan, setMaxChatsPerScan] = useState(15);
-  const [lookbackMinutes, setLookbackMinutes] = useState(60);
-  const [maxNewDraftsPerScan, setMaxNewDraftsPerScan] = useState(5);
-  const [wsCallbacksEnabled, setWsCallbacksEnabled] = useState(true);
-  const [enableImageRecognition, setEnableImageRecognition] = useState(true);
-  const [enableFileReading, setEnableFileReading] = useState(true);
-  const [enableHistorySearch, setEnableHistorySearch] = useState(true);
-  const [enableQuickNetworkProbe, setEnableQuickNetworkProbe] = useState(true);
-  const [enableLinkResolution, setEnableLinkResolution] = useState(true);
-  const [autoResolveInternalLinks, setAutoResolveInternalLinks] = useState(true);
-  const [linkResolverDomainsText, setLinkResolverDomainsText] = useState("");
-  const [enableEmojiReactions, setEnableEmojiReactions] = useState(true);
-  const [calendarAwareDrafts, setCalendarAwareDrafts] = useState(true);
   const [calendarPreview, setCalendarPreview] = useState<{
     connected: boolean;
     events: FeishuCalendarEventItem[];
   } | null>(null);
-  const [reactionRecallEnabled, setReactionRecallEnabled] = useState(true);
-  const [reactionRecallEmoji, setReactionRecallEmoji] = useState("Typing");
-  const [lowUrgencyDigestEnabled, setLowUrgencyDigestEnabled] = useState(true);
-  const [digestIntervalMinutes, setDigestIntervalMinutes] = useState(60);
-  const [draftRetentionHours, setDraftRetentionHours] = useState(24);
-  const [quietHoursEnabled, setQuietHoursEnabled] = useState(false);
-  const [quietWorkStart, setQuietWorkStart] = useState("09:00");
-  const [quietWorkEnd, setQuietWorkEnd] = useState("20:30");
-  const [quietWeekends, setQuietWeekends] = useState(true);
-  const [quietAllowUrgentMentions, setQuietAllowUrgentMentions] = useState(true);
-  const [replyDeliveryMode, setReplyDeliveryMode] = useState<ReplyDeliveryMode>("web_browser");
-  const [webMessengerUrl, setWebMessengerUrl] = useState("https://www.feishu.cn/messenger/");
-  const [webBrowserChannel, setWebBrowserChannel] = useState<WebBrowserChannel>("auto");
-  const [webCdpUrl, setWebCdpUrl] = useState("");
-  const [webHeadlessSend, setWebHeadlessSend] = useState(true);
-  const [webAutoFillOnly, setWebAutoFillOnly] = useState(false);
-  const [appendAiGeneratedTag, setAppendAiGeneratedTag] = useState(true);
-  const [aiGeneratedTagText, setAiGeneratedTagText] = useState(DEFAULT_AI_GENERATED_TAG);
-  const [systemPrompt, setSystemPrompt] = useState("");
-
   // Quick web-sender test form
   const [testChatName, setTestChatName] = useState("");
   const [testText, setTestText] = useState("CyberStar 飞书网页版通道测试消息");
@@ -190,116 +274,64 @@ export function CopilotPage({
   }, []);
 
   const loadCopilot = useCallback(async () => {
+    const id = ++requestId.current;
     try {
-      if (!draftInboxOpen) {
-        const st = await api.getCopilotStatus();
-        setStatus(st);
-        return;
-      }
       const [st, list] = await Promise.all([
         api.getCopilotStatus(),
-        api.listCopilotDrafts({ status: statusFilter, limit: 50 }),
+        draftInboxOpen
+          ? api.listCopilotDrafts({
+              status: statusFilter,
+              search: query,
+              limit: 50,
+              focusId: query ? undefined : (draftId ?? undefined),
+            })
+          : null,
       ]);
+      if (id !== requestId.current) return;
       setStatus(st);
-      setDrafts(list.items);
-      const liveIds = new Set<number>(list.items.map((d) => d.id));
-      setEditMap((prev) => {
-        const next: Record<number, string> = {};
+      if (list) {
         for (const d of list.items) {
-          if (dirtyEditIdsRef.current.has(d.id) && d.id in prev) {
-            next[d.id] = prev[d.id];
-          } else {
-            next[d.id] = d.editedReply || d.suggestedReply;
-          }
+          if ((d.status !== "pending" && d.status !== "failed") || d.replyMessageId.startsWith("web_fill_"))
+            replyEdits.delete(d.id);
         }
-        for (const id of Array.from(dirtyEditIdsRef.current)) {
-          if (!liveIds.has(id)) dirtyEditIdsRef.current.delete(id);
-        }
-        return next;
-      });
-      if (statusFilter === "all") {
-        setInvestigateMap((prev) => {
-          const keys = Object.keys(prev);
-          if (keys.every((k) => liveIds.has(Number(k)))) return prev;
-          const next: Record<number, ProjectInvestigationResult> = {};
-          for (const [k, v] of Object.entries(prev)) {
-            const id = Number(k);
-            if (liveIds.has(id)) next[id] = v;
-          }
-          return next;
-        });
+        setDrafts(list.items);
       }
+      setLoadError("");
+      setLoadedKey(loadKey);
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
+      if (id === requestId.current) setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [draftInboxOpen, statusFilter, onToast]);
+  }, [draftInboxOpen, statusFilter, query, draftId, loadKey]);
 
   loadCopilotRef.current = loadCopilot;
 
   useEffect(() => {
-    if (!draftInboxOpen) return;
+    if (!draftInboxOpen || openTools === null) return;
     let active = true;
     void api
       .listLocalProjects()
       .then((res) => {
         if (active && Array.isArray(res?.items)) {
-          setLocalProjects(res.items.filter((p) => p.enabled));
+          const enabled = res.items.filter((p) => p.enabled);
+          setLocalProjects(enabled);
+          setRefineProjectMap((prev) => {
+            const choice = prev[openTools];
+            if (!choice?.startsWith("project:") || enabled.some((p) => choice === `project:${p.id}`)) {
+              return prev;
+            }
+            return { ...prev, [openTools]: "none" };
+          });
         }
       })
       .catch(() => null);
     return () => {
       active = false;
     };
-  }, [draftInboxOpen]);
+  }, [draftInboxOpen, openTools]);
 
   useEffect(() => {
     void loadCopilot();
   }, [loadCopilot, refreshSignal]);
-
-  useEffect(() => {
-    if (!config) return;
-    const c = config.feishuCopilot;
-    setPollInterval(c.pollIntervalSeconds);
-    setExcludeMuted(c.excludeMuted);
-    setScanMutedForMentions(c.scanMutedForMentions ?? true);
-    setIncludeMentionAll(c.includeMentionAll ?? false);
-    setIncludeBotMentions(c.includeBotMentions ?? true);
-    setIncludeThreadReplies(c.includeThreadReplies ?? true);
-    setIncludeP2P(c.includeP2P);
-    setIncludeGroups(c.includeGroups);
-    setMaxChatsPerScan(c.maxChatsPerScan);
-    setLookbackMinutes(c.lookbackMinutes);
-    setMaxNewDraftsPerScan(c.maxNewDraftsPerScan);
-    setWsCallbacksEnabled(c.wsCallbacksEnabled);
-    setEnableImageRecognition(c.enableImageRecognition ?? true);
-    setEnableFileReading(c.enableFileReading ?? true);
-    setEnableHistorySearch(c.enableHistorySearch ?? true);
-    setEnableQuickNetworkProbe(c.enableQuickNetworkProbe ?? true);
-    setEnableLinkResolution(c.enableLinkResolution ?? true);
-    setAutoResolveInternalLinks(c.autoResolveInternalLinks ?? true);
-    setLinkResolverDomainsText((c.linkResolverDomains ?? []).join(", "));
-    setEnableEmojiReactions(c.enableEmojiReactions ?? true);
-    setCalendarAwareDrafts(c.calendarAwareDrafts ?? true);
-    setReactionRecallEnabled(c.reactionRecallEnabled ?? true);
-    setReactionRecallEmoji(c.reactionRecallEmoji || "Typing");
-    setLowUrgencyDigestEnabled(c.lowUrgencyDigestEnabled);
-    setDigestIntervalMinutes(c.digestIntervalMinutes);
-    setDraftRetentionHours(c.draftRetentionHours ?? 24);
-    setQuietHoursEnabled(c.quietHoursEnabled ?? false);
-    setQuietWorkStart(c.quietWorkStart || "09:00");
-    setQuietWorkEnd(c.quietWorkEnd || "20:30");
-    setQuietWeekends(c.quietWeekends ?? true);
-    setQuietAllowUrgentMentions(c.quietAllowUrgentMentions ?? true);
-    setReplyDeliveryMode(c.replyDeliveryMode);
-    setWebMessengerUrl(c.webMessengerUrl);
-    setWebBrowserChannel(c.webBrowserChannel);
-    setWebCdpUrl(c.webCdpUrl);
-    setWebHeadlessSend(c.webHeadlessSend);
-    setWebAutoFillOnly(c.webAutoFillOnly);
-    setAppendAiGeneratedTag(c.appendAiGeneratedTag ?? true);
-    setAiGeneratedTagText(c.aiGeneratedTagText || DEFAULT_AI_GENERATED_TAG);
-    setSystemPrompt(c.systemPrompt);
-  }, [config]);
 
   // Poll pending Device OAuth session automatically (stable deps, stops on 4xx or repeated errors)
   const deviceSessionId = deviceSession?.status === "pending" ? deviceSession.sessionId : null;
@@ -408,7 +440,7 @@ export function CopilotPage({
     try {
       await api.togglePlugin("feishu_copilot", enabled);
       onToast(`飞书消息 AI 副驾已${enabled ? "开启" : "关闭"}`, "ok");
-      await Promise.all([loadCopilot(), onReloadApp()]);
+      await Promise.all([loadCopilotRef.current(), onReloadApp()]);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -461,7 +493,7 @@ export function CopilotPage({
       await api.logoutCopilotOAuth();
       setDeviceSession(null);
       onToast("已退出飞书用户态登录", "ok");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -502,7 +534,7 @@ export function CopilotPage({
           : "已打开独立浏览器窗口，请在窗口中完成飞书网页版登录",
         "ok",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -520,7 +552,7 @@ export function CopilotPage({
           : `当前状态：${WEB_SENDER_LABELS[res.status.state]?.label ?? res.status.state}`,
         res.status.loggedIn ? "ok" : "err",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -533,7 +565,7 @@ export function CopilotPage({
     try {
       await api.closeWebSender();
       onToast("已关闭独立飞书网页版浏览器", "ok");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -551,7 +583,7 @@ export function CopilotPage({
           : res.error || "切入后台静默失败，请先打开窗口登录",
         res.ok ? "ok" : "err",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -578,7 +610,7 @@ export function CopilotPage({
           : `已通过飞书网页版向「${res.result.resolvedChatTitle}」发出测试消息！`,
         "ok",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -591,7 +623,7 @@ export function CopilotPage({
     try {
       const res = await api.scanCopilotUnread();
       onToast(res.message || "扫描完成", res.ok ? "ok" : "err");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -609,9 +641,11 @@ export function CopilotPage({
         chatName: simChatName || undefined,
         messageText: simMessage,
         sendCard: simSendCard,
-        respectDigest: simRespectDigest,
+        respectDigest: simSendCard && simRespectDigest,
       });
-      setEditMap((prev) => ({ ...prev, [res.draft.id]: res.draft.suggestedReply }));
+      setSimSendCard(false);
+      setSimRespectDigest(false);
+      selectTab(`draft-${res.draft.id}`);
       onToast(
         res.draft.digestState === "queued"
           ? `模拟草稿 #${res.draft.id} 已进入低优定时汇总队列（可点「立即推送汇总卡」预览）`
@@ -620,7 +654,6 @@ export function CopilotPage({
             : `模拟草稿 #${res.draft.id} 已生成`,
         "ok",
       );
-      await loadCopilot();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -633,13 +666,11 @@ export function CopilotPage({
     try {
       const res = await api.setCopilotFocus(minutes);
       onToast(
-        minutes > 0
-          ? `已开启专注静音 ${minutes} 分钟（普通消息将暂存汇总队列）`
-          : "已解除手动专注静音",
+        minutes > 0 ? `已开启专注静音 ${minutes} 分钟（普通消息将暂存汇总队列）` : "已解除手动专注静音",
         "ok",
       );
       setStatus((prev) => (prev ? { ...prev, focus: res.focus } : prev));
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -652,7 +683,7 @@ export function CopilotPage({
     try {
       const res = await api.flushCopilotDigest(false);
       onToast(res.message, res.count > 0 ? "ok" : "err");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -690,32 +721,89 @@ export function CopilotPage({
     }
   }
 
-  async function handleSendDraft(d: CopilotDraftRecord) {
+  async function handleSendDraft(d: CopilotDraftRecord, text: string) {
+    if (!text.trim() || busy || d.replyMessageId.startsWith("web_fill_")) return;
     setBusy(`send-${d.id}`);
     try {
-      const text = (editMap[d.id] ?? d.editedReply ?? d.suggestedReply).trim();
-      const res = await api.sendCopilotDraft(d.id, text);
-      dirtyEditIdsRef.current.delete(d.id);
+      const { draft } = await api.sendCopilotDraft(d.id, text.trim());
+      replyEdits.delete(d.id);
+      setDrafts((prev) => prev.map((item) => (item.id === d.id ? draft : item)));
       onToast(
-        res.draft.feishuMessageId.startsWith("sim_")
-          ? `模拟草稿 #${d.id} 已确认（演练闭环）`
-          : `草稿 #${d.id} 已以本人身份发送回复`,
+        draft.feishuMessageId.startsWith("sim_")
+          ? "演练成功，未向真实会话发送消息"
+          : draft.replyMessageId.startsWith("web_fill_")
+            ? "已填入网页版，请在飞书中手动确认发送"
+            : "已以本人身份发送回复",
         "ok",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
   }
+
+  function scheduleReaction(reaction: Reaction) {
+    if (reaction.draft.feishuMessageId.startsWith("sim_")) {
+      void handleReactDraft(reaction.draft, reaction.emoji);
+      return;
+    }
+    setBusy("pending-reaction");
+    setSeconds(4);
+    setPendingReaction({ ...reaction, until: Date.now() + 4000 });
+  }
+
+  function cancelReaction() {
+    setPendingReaction(null);
+    setBusy(null);
+    onToast("已撤销，表情未发出", "ok");
+  }
+
+  useEffect(() => {
+    if (!pendingReaction) return;
+    const { draft, emoji, until } = pendingReaction;
+    const current = drafts.find(
+      (item) => item.id === draft.id && item.feishuMessageId === draft.feishuMessageId,
+    );
+    if (
+      !loaded ||
+      !current ||
+      !["pending", "failed"].includes(current.status) ||
+      current.replyMessageId.startsWith("web_fill_")
+    ) {
+      cancelReaction();
+      return;
+    }
+    function cancelOnEscape(event: KeyboardEvent) {
+      if (event.key === "Escape") cancelReaction();
+    }
+    window.addEventListener("keydown", cancelOnEscape);
+    const clock = window.setInterval(
+      () => setSeconds(Math.max(1, Math.ceil((until - Date.now()) / 1000))),
+      250,
+    );
+    const timer = window.setTimeout(
+      () => {
+        setPendingReaction(null);
+        void handleReactDraft(draft, emoji);
+      },
+      Math.max(0, until - Date.now()),
+    );
+    return () => {
+      window.removeEventListener("keydown", cancelOnEscape);
+      window.clearInterval(clock);
+      window.clearTimeout(timer);
+    };
+  }, [pendingReaction, drafts, loaded]);
 
   async function handleReactDraft(d: CopilotDraftRecord, emojiType: string) {
     setBusy(`react-${d.id}-${emojiType}`);
     try {
       const preset = getFeishuReactionPreset(emojiType);
       const res = await api.reactCopilotDraft(d.id, emojiType);
+      replyEdits.delete(d.id);
       const label = preset ? `${preset.emoji} ${preset.label}` : emojiType;
       onToast(
         res.draft.feishuMessageId.startsWith("sim_")
@@ -723,7 +811,7 @@ export function CopilotPage({
           : `已为草稿 #${d.id} 原消息添加表情回复 ${label}`,
         "ok",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -731,12 +819,13 @@ export function CopilotPage({
     }
   }
 
-  async function dismissDraft(id: number) {
+  async function dismissDraft(id: number, filled = false) {
     setBusy(`dismiss-${id}`);
     try {
       await api.dismissCopilotDraft(id);
-      onToast(`草稿 #${id} 已忽略`, "ok");
-      await loadCopilot();
+      replyEdits.delete(id);
+      onToast(filled ? "已移至已忽略，不再提醒" : `草稿 #${id} 已忽略`, "ok");
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -787,6 +876,7 @@ export function CopilotPage({
   }
 
   async function handleDispatchDraftActionPlan(d: CopilotDraftRecord) {
+    if (busy || !actionPlansEnabled || requiresConfirmationPolicy) return;
     setBusy(`action-${d.id}`);
     try {
       const prefix = config?.aiCommand?.prefix || "/ai";
@@ -797,7 +887,9 @@ export function CopilotPage({
         sendCard: true,
       });
       onToast(
-        `已派发动作规划任务 #${res.item.id}：Agent 将先只读核验并推送确认卡片，经你确认后再实际写入`,
+        autonomousActions
+          ? `已派发自主执行任务 #${res.item.id}，请在飞书查看进度。`
+          : `已派发动作规划任务 #${res.item.id}，请在飞书卡片上确认方案后再写入。`,
         "ok",
       );
     } catch (err) {
@@ -811,15 +903,13 @@ export function CopilotPage({
     setBusy(`probe-${d.id}`);
     try {
       const res = await api.probeCopilotDraft(d.id);
-      dirtyEditIdsRef.current.delete(d.id);
-      setEditMap((prev) => ({ ...prev, [d.id]: res.draft.suggestedReply }));
+      replyEdits.delete(d.id);
+
       onToast(
-        res.probe.ok
-          ? `探测完成并回填草稿：${res.probe.summary}`
-          : `探测异常：${res.probe.summary}`,
+        res.probe.ok ? `探测完成并回填草稿：${res.probe.summary}` : `探测异常：${res.probe.summary}`,
         res.probe.ok ? "ok" : "err",
       );
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -840,8 +930,8 @@ export function CopilotPage({
         },
       }));
       if (res.resolvedCount > 0) {
-        dirtyEditIdsRef.current.delete(d.id);
-        setEditMap((prev) => ({ ...prev, [d.id]: res.draft.suggestedReply }));
+        replyEdits.delete(d.id);
+
         onToast(
           `已解析 ${res.resolvedCount} 个链接${res.fromCacheCount > 0 ? `（含 ${res.fromCacheCount} 个缓存命中）` : ""}并更新草稿`,
           "ok",
@@ -849,7 +939,7 @@ export function CopilotPage({
       } else {
         onToast(res.error || "未能从链接中解析出有效内容", "err");
       }
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -857,9 +947,17 @@ export function CopilotPage({
     }
   }
 
+  const allowAutoInvestigation =
+    config?.memory?.injectProjectsIntoDrafts && config.memory.autoInvestigateOnDraft;
+  function refineChoice(id: number) {
+    const choice = refineProjectMap[id];
+    if (!allowAutoInvestigation && (!choice || choice === "auto")) return "none";
+    return choice ?? "auto";
+  }
+
   async function handleRefineDraft(d: CopilotDraftRecord) {
     const instruction = (refineInputMap[d.id] ?? "").trim();
-    const projectChoice = refineProjectMap[d.id] ?? "auto";
+    const projectChoice = refineChoice(d.id);
     let mode: DraftRefineMode = "auto";
     let projectIds: number[] | undefined;
 
@@ -867,10 +965,12 @@ export function CopilotPage({
       mode = "rewrite";
     } else if (projectChoice.startsWith("project:")) {
       const pid = Number.parseInt(projectChoice.slice("project:".length), 10);
-      if (Number.isFinite(pid) && pid > 0) {
-        projectIds = [pid];
-        mode = "investigate";
+      if (!localProjects.some((project) => project.id === pid && project.enabled)) {
+        onToast("该工程已停用或不再可用，请重新选择。", "err");
+        return;
       }
+      projectIds = [pid];
+      mode = "investigate";
     }
 
     if (!instruction && !projectIds) {
@@ -885,11 +985,11 @@ export function CopilotPage({
         projectIds,
         mode,
       });
-      dirtyEditIdsRef.current.delete(d.id);
-      setEditMap((prev) => ({ ...prev, [d.id]: res.draft.suggestedReply }));
+      replyEdits.delete(d.id);
+
       setRefineInputMap((prev) => ({ ...prev, [d.id]: "" }));
       onToast(res.summaryNote || `草稿 #${d.id} 已按指示继续推进并更新飞书卡片`, res.error ? "err" : "ok");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -897,16 +997,52 @@ export function CopilotPage({
     }
   }
 
+  function draftShortcuts(d: CopilotDraftRecord, more = false) {
+    const modified = replyEdits.get(d.id)?.messageId === d.feishuMessageId;
+    const simulated = d.feishuMessageId.startsWith("sim_");
+    return (
+      <DraftShortcuts
+        pinned={shortcuts.pinned}
+        more={more}
+        suggested={cfg?.enableEmojiReactions ? d.suggestedReaction : undefined}
+        simulated={simulated}
+        busy={busy !== null}
+        onReact={(emoji) => {
+          if (busy) return;
+          const reaction = { draft: d, emoji };
+          if (modified || (!simulated && fillOnly)) {
+            setDraftConfirm({ kind: "reaction", reaction, edited: modified });
+          } else scheduleReaction(reaction);
+        }}
+        onRewrite={(style) => {
+          if (busy) return;
+          if (modified) setDraftConfirm({ kind: "rewrite", draft: d, style });
+          else void handleRegenerate(d.id, style);
+        }}
+        onRefine={() => {
+          setOpenTools(d.id);
+          requestAnimationFrame(() => document.getElementById("refine-" + d.id)?.focus());
+        }}
+      />
+    );
+  }
+
   async function handleRegenerate(id: number, style?: CopilotRewriteStyle) {
     setBusy(`regen-${id}-${style ?? "default"}`);
     try {
-      const res = await api.regenerateCopilotDraft(id, style ? { style } : {});
-      dirtyEditIdsRef.current.delete(id);
-      setEditMap((prev) => ({ ...prev, [id]: res.draft.suggestedReply }));
+      await api.regenerateCopilotDraft(id, style ? { style } : {});
+      replyEdits.delete(id);
+
       const styleLabel =
-        style === "concise" ? "更简短" : style === "polite" ? "更委婉" : style === "defer" ? "稍后处理" : "默认";
+        style === "concise"
+          ? "更简短"
+          : style === "polite"
+            ? "更委婉"
+            : style === "defer"
+              ? "稍后处理"
+              : "默认";
       onToast(`草稿 #${id} 已按「${styleLabel}」风格改写并同步飞书卡片`, "ok");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -918,12 +1054,12 @@ export function CopilotPage({
     setBusy("clear");
     try {
       const res = await api.clearCopilotDrafts();
-      dirtyEditIdsRef.current.clear();
-      setEditMap({});
+      replyEdits.clear();
+
       setInvestigateMap({});
       setLinkResolveMap({});
       onToast(`已清空 ${res.deleted} 条副驾草稿`, "ok");
-      await loadCopilot();
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -939,74 +1075,9 @@ export function CopilotPage({
       if (res.retentionHours <= 0) {
         onToast("当前已关闭自动过期清理（草稿自动清理时长为 0）", "ok");
       } else {
-        onToast(
-          res.deleted > 0
-            ? `已清理 ${res.deleted} 条超过 ${res.retentionHours} 小时的过期草稿`
-            : `暂无超过 ${res.retentionHours} 小时的过期草稿`,
-          "ok",
-        );
+        onToast(res.deleted > 0 ? `已清理 ${res.deleted} 条过期草稿` : "暂无过期草稿", "ok");
       }
-      await loadCopilot();
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setBusy(null);
-    }
-  }
-
-  async function handleSaveConfig(e: FormEvent) {
-    e.preventDefault();
-    setBusy("save-cfg");
-    try {
-      await api.updateConfig({
-        feishuCopilot: {
-          pollIntervalSeconds: Number(pollInterval) || 20,
-          excludeMuted,
-          scanMutedForMentions,
-          includeMentionAll,
-          includeBotMentions,
-          includeThreadReplies,
-          includeP2P,
-          includeGroups,
-          maxChatsPerScan: Number(maxChatsPerScan) || 15,
-          lookbackMinutes: Number(lookbackMinutes) || 60,
-          maxNewDraftsPerScan: Number(maxNewDraftsPerScan) || 5,
-          wsCallbacksEnabled,
-          enableImageRecognition,
-          enableFileReading,
-          enableHistorySearch,
-          enableQuickNetworkProbe,
-          enableLinkResolution,
-          autoResolveInternalLinks,
-          linkResolverDomains: linkResolverDomainsText
-            .split(/[,，\s]+/)
-            .map((s) => s.trim())
-            .filter(Boolean),
-          enableEmojiReactions,
-          calendarAwareDrafts,
-          reactionRecallEnabled,
-          reactionRecallEmoji: reactionRecallEmoji.trim() || "Typing",
-          lowUrgencyDigestEnabled,
-          digestIntervalMinutes: Number(digestIntervalMinutes) || 60,
-          draftRetentionHours: Math.max(0, Math.min(720, Math.round(Number(draftRetentionHours) || 0))),
-          quietHoursEnabled,
-          quietWorkStart: quietWorkStart.trim() || "09:00",
-          quietWorkEnd: quietWorkEnd.trim() || "20:30",
-          quietWeekends,
-          quietAllowUrgentMentions,
-          replyDeliveryMode,
-          webMessengerUrl: webMessengerUrl.trim() || "https://www.feishu.cn/messenger/",
-          webBrowserChannel,
-          webCdpUrl: webCdpUrl.trim(),
-          webHeadlessSend,
-          webAutoFillOnly,
-          appendAiGeneratedTag,
-          aiGeneratedTagText: aiGeneratedTagText.trim() || DEFAULT_AI_GENERATED_TAG,
-          systemPrompt: systemPrompt.trim(),
-        },
-      });
-      onToast("飞书副驾配置已保存并应用", "ok");
-      await Promise.all([loadCopilot(), onReloadApp()]);
+      await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -1019,1267 +1090,1054 @@ export function CopilotPage({
   const webSender = status?.webSender;
   const webMeta = WEB_SENDER_LABELS[webSender?.state ?? "closed"] ?? WEB_SENDER_LABELS.closed;
   const pluginEnabled = Boolean(config?.feishuCopilot.enabled);
-  const isDeveloperMode = (config?.ui?.mode ?? "developer") === "developer";
   const focus = status?.focus;
-  const applinkHost =
-    config?.feishu.domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+  const unsaved = replyEdits.size > 0 || sections.some(({ id }) => id !== "inbox" && hasCopilotChanges(id));
+  const applinkHost = config?.feishu.domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
+
+  const setupNeeded = status && (!auth?.authorized || !auth.tokenValid || auth.missingScopes.length > 0);
+  const webChannel =
+    config?.feishuCopilot.replyDeliveryMode === "web_browser" ||
+    (config?.feishuCopilot.replyDeliveryMode === "auto" && !auth?.canSendViaOpenApi);
+  const fillOnly = webChannel && config?.feishuCopilot.webAutoFillOnly;
+  const counts = status?.counts;
+  const cfg = config?.feishuCopilot;
+  const enableLinkResolution = cfg?.enableLinkResolution;
+  const enableQuickNetworkProbe = cfg?.enableQuickNetworkProbe;
+  const actionPlansEnabled = config?.aiCommand?.enabled && config.aiCommand.allowExternalActionExecution;
+  // Office mode allows planning only when writes require a separate user confirmation.
+  const requiresConfirmationPolicy =
+    !isDeveloperMode && config?.aiCommand?.executionPolicy !== "confirm_before_write";
+  const autonomousActions = isDeveloperMode && config?.aiCommand?.executionPolicy === "autonomous";
 
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="min-w-0 space-y-3 [overflow-wrap:anywhere] sm:space-y-5" data-dirty={unsaved}>
+      <header className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <Bot className="h-6 w-6 text-blue-600" />
-            <h1 className="text-2xl font-bold tracking-tight">飞书消息 AI 副驾</h1>
-          </div>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            无需拉机器人进群：以用户态 OAuth 扫描你的单聊与群聊未读消息，AI 分级摘要 + 起草回复，在飞书卡片或本页一键以本人身份发送。
+          <h1 className="text-2xl font-bold tracking-tight">飞书副驾</h1>
+          <p className="mt-1.5 text-sm text-zinc-500 dark:text-zinc-400">
+            {status?.lastScanAt
+              ? `上次巡检 ${new Date(status.lastScanAt).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}`
+              : "扫描飞书未读消息，确认后以本人身份回复"}
+            {status?.lastScanAt && status.lastScanSummary && <span> · {status.lastScanSummary}</span>}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-            <span className="text-xs font-medium">后台自动巡检</span>
+          <div className="flex items-center gap-2 text-sm">
+            后台巡检
             <Switch
+              label="后台自动巡检"
               checked={pluginEnabled}
-              disabled={busy !== null}
+              disabled={!config || busy !== null}
               onChange={(next) => void handleTogglePlugin(next)}
             />
           </div>
           <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handleScanNow()}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-          >
-            <Play className="h-4 w-4" />
-            {busy === "scan" ? "扫描中..." : "立即扫描未读"}
-          </button>
-          <button
-            type="button"
+            className={secondaryButton}
+            title="刷新收件箱和状态"
+            aria-label="刷新收件箱和状态"
             disabled={busy !== null}
             onClick={() => void loadCopilot()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
           >
-            <RefreshCw className="h-4 w-4" />
-            刷新
+            <RefreshCw className="size-4" />
+          </button>
+          <button
+            className={primaryButton}
+            disabled={busy !== null || !auth?.authorized || !auth.tokenValid}
+            onClick={() => void handleScanNow()}
+          >
+            <Play className="size-4" />
+            {busy === "scan" ? "扫描中…" : "立即扫描"}
           </button>
         </div>
-      </div>
-
-      {/* Focus Mute / DND Quick Strip */}
-      <div
-        className={`flex flex-wrap items-center justify-between gap-3 rounded-xl border px-4 py-3 text-xs shadow-xs ${
-          focus?.active
-            ? "border-amber-200 bg-amber-50/70 dark:border-amber-500/30 dark:bg-amber-500/10"
-            : "border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900"
-        }`}
+      </header>
+      <nav
+        aria-label="副驾分区"
+        className="flex flex-wrap justify-between gap-x-1 border-b border-zinc-200 sm:justify-start sm:gap-x-5 dark:border-zinc-800"
       >
-        <div className="flex flex-wrap items-center gap-2">
-          <BellOff
-            className={`h-4 w-4 ${
-              focus?.active
-                ? "text-amber-600 dark:text-amber-400"
-                : "text-zinc-400 dark:text-zinc-500"
+        {sections.map(({ id, title, Icon }) => (
+          <button
+            key={id}
+            aria-current={section === id ? "page" : undefined}
+            className={`-mb-px inline-flex items-center gap-1 border-b-2 px-0.5 py-2.5 text-xs font-medium sm:gap-2 sm:py-3 sm:text-sm ${
+              section === id
+                ? "border-blue-600 text-blue-600 dark:text-blue-400"
+                : "border-transparent text-zinc-600 hover:text-blue-600 dark:text-zinc-400"
             }`}
-          />
-          <span className="font-semibold text-zinc-800 dark:text-zinc-100">
-            {focus?.active
-              ? focus.reason === "manual"
-                ? `专注静音中（剩余约 ${focus.remainingMinutes} 分钟）`
-                : focus.reason === "weekend"
-                  ? "周末自动免打扰中"
-                  : `非工作时段免打扰中（工作时段 ${quietWorkStart}–${quietWorkEnd}）`
-              : "专注静音 & 工作时段免打扰"}
-          </span>
-          <span className="text-zinc-500 dark:text-zinc-400">
-            {focus?.active
-              ? quietAllowUrgentMentions
-                ? "普通消息暂存汇总队列，@我 与高优消息仍可穿透提醒"
-                : "所有新消息均暂存汇总队列，不弹打扰卡片"
-              : "开会或深度工作时可一键静音，结束后合并推送汇总卡"}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handleSetFocusMute(60)}
-            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+            onClick={() => selectTab(id)}
           >
-            专注 1 小时
-          </button>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handleSetFocusMute(120)}
-            className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-          >
-            专注 2 小时
-          </button>
-          {focus?.reason === "manual" && (
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleSetFocusMute(0)}
-              className="rounded-lg bg-amber-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
-            >
-              解除静音
-            </button>
-          )}
-        </div>
-      </div>
-
-      {/* Top Status Cards: User OAuth + Web Browser Sender + WSClient */}
-      <div className="grid gap-4 lg:grid-cols-3">
-        {/* User OAuth Card */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <KeyRound className="h-4 w-4 text-blue-600" />
-              <h2 className="text-base font-semibold">1. 飞书用户态 OAuth 授权</h2>
-            </div>
-            <Badge tone={auth?.authorized && auth.tokenValid ? "live" : "standby"}>
-              {auth?.authorized
-                ? auth.tokenValid
-                  ? "已授权有效"
-                  : "Token 已过期"
-                : "待授权"}
-            </Badge>
-          </div>
-
-          {auth?.authorized ? (
-            <div className="mt-3 space-y-1.5 rounded-lg bg-zinc-50 p-3 text-xs dark:bg-zinc-950">
-              <div>
-                <span className="text-zinc-500">已绑定用户：</span>
-                <span className="font-semibold">{auth.userName || "(未知姓名)"}</span>
-                {auth.email && <span className="ml-2 text-zinc-500">({auth.email})</span>}
-              </div>
-              <div className="font-mono text-[11px] text-zinc-500">
-                open_id: {auth.openId || "-"}
-              </div>
-              <div className="text-zinc-500">
-                自动续期（refresh_token）：
-                <span className={auth.hasRefreshToken ? "text-emerald-600" : "text-amber-600"}>
-                  {auth.hasRefreshToken ? "已启用" : "未获取（约 2 小时后需重新登录）"}
-                </span>
-              </div>
-              <div className="flex flex-wrap items-center justify-between gap-1.5 text-zinc-500">
-                <div>
-                  飞书历史消息只读检索：
-                  <span
-                    className={
-                      auth.canSearchMessagesViaOpenApi
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : "text-zinc-500 dark:text-zinc-400"
-                    }
-                  >
-                    {auth.canSearchMessagesViaOpenApi
-                      ? "已授权（支持自动翻查既往结论/链接）"
-                      : "未开通（可选：需 search:message 权限）"}
-                  </span>
-                </div>
-                <div>
-                  飞书日历只读：
-                  <span
-                    className={
-                      auth.canReadCalendarViaOpenApi
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : "text-zinc-500 dark:text-zinc-400"
-                    }
-                  >
-                    {auth.canReadCalendarViaOpenApi
-                      ? "已授权（支持日程感知起草 & 晨报日程）"
-                      : "未开通（可选：补齐权限后重新登录即可）"}
-                  </span>
-                </div>
-                {auth.canReadCalendarViaOpenApi && (
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => void handlePreviewCalendar()}
-                    className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-2 py-0.5 text-[11px] font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                  >
-                    <Calendar className="h-3 w-3" />
-                    {busy === "cal-preview" ? "拉取中..." : "预览 3 天日程"}
-                  </button>
-                )}
-              </div>
-              {calendarPreview && (
-                <div className="mt-1.5 space-y-1 rounded border border-zinc-200/80 bg-white p-2 text-[11px] dark:border-zinc-800 dark:bg-zinc-900">
-                  {calendarPreview.events.length === 0 ? (
-                    <div className="text-zinc-500 dark:text-zinc-400">未来 3 天暂无已安排会议</div>
-                  ) : (
-                    calendarPreview.events.slice(0, 6).map((ev) => {
-                      const startStr = ev.isAllDay
-                        ? `${new Date(ev.startMs).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} 全天`
-                        : `${new Date(ev.startMs).toLocaleString("zh-CN", {
-                            month: "2-digit",
-                            day: "2-digit",
-                            hour: "2-digit",
-                            minute: "2-digit",
-                            hour12: false,
-                          })}`;
-                      return (
-                        <div
-                          key={ev.eventId}
-                          className="flex items-center justify-between gap-2 text-zinc-700 dark:text-zinc-200"
-                        >
-                          <span className="truncate font-medium">{ev.summary}</span>
-                          <span className="shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
-                            {startStr}
-                          </span>
-                        </div>
-                      );
-                    })
-                  )}
-                </div>
-              )}
-              {auth.missingScopes.length > 0 && (
-                <div className="pt-1 text-amber-600 dark:text-amber-400">
-                  尚缺用户权限：{auth.missingScopes.join(", ")}
-                </div>
-              )}
-            </div>
-          ) : (
-            <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-              先点「一键补齐应用二期权限与回调」为你的 CyberStar 独立应用开通用户态消息读写与{" "}
-              <code>card.action.trigger</code>，再完成一次设备码或网页 OAuth 授权。
-            </p>
-          )}
-
-          <div className="mt-3.5 flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleStartUpgrade()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
-            >
-              <ShieldPlus className="h-3.5 w-3.5" />
-              {busy === "upgrade" ? "生成中..." : "一键补齐二期权限与回调"}
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleStartDeviceAuth()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              {busy === "device-auth" ? "发起中..." : "设备码授权（推荐）"}
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleWebOAuth()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              <ExternalLink className="h-3.5 w-3.5" />
-              网页 OAuth 授权
-            </button>
-            {auth?.authorized && (
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => setConfirmAction("logout")}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
-              >
-                <LogOut className="h-3.5 w-3.5" />
-                退出授权
-              </button>
-            )}
-          </div>
-
-          {upgradeSession && upgradeSession.url && (
-            <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-xs dark:border-blue-500/30 dark:bg-blue-500/10">
-              <div className="font-semibold text-blue-700 dark:text-blue-300">
-                {upgradeSession.status === "completed"
-                  ? "✅ 应用权限与回调已升级完成"
-                  : upgradeSession.status === "pending"
-                    ? "请打开下方链接确认补齐 CyberStar 二期权限与卡片回调："
-                    : `升级结束：${upgradeSession.error || upgradeSession.status}`}
-              </div>
-              <a
-                href={upgradeSession.url}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="mt-1.5 inline-flex items-center gap-1 break-all font-mono text-[11px] text-blue-600 underline dark:text-blue-400"
-              >
-                {upgradeSession.url}
-                <ExternalLink className="h-3 w-3 shrink-0" />
-              </a>
-            </div>
-          )}
-
-          {deviceSession && (
-            <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                  {deviceSession.status === "authorized"
-                    ? "✅ 设备码授权已完成"
-                    : deviceSession.status === "pending"
-                      ? "等待你在浏览器/飞书中确认授权..."
-                      : `授权结束：${deviceSession.error || deviceSession.status}`}
-                </span>
-                {deviceSession.userCode && (
-                  <code className="rounded bg-white px-2 py-0.5 font-mono text-xs font-bold text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
-                    {deviceSession.userCode}
-                  </code>
-                )}
-              </div>
-              {deviceSession.status === "pending" && (
-                <a
-                  href={deviceSession.verificationUriComplete}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="mt-1.5 inline-flex items-center gap-1 break-all font-mono text-[11px] text-emerald-700 underline dark:text-emerald-300"
-                >
-                  {deviceSession.verificationUriComplete}
-                  <ExternalLink className="h-3 w-3 shrink-0" />
-                </a>
-              )}
-            </div>
-          )}
-
-          {status?.redirectCallbackUrl && (
-            <div className="mt-2.5 text-[11px] text-zinc-400">
-              网页 OAuth 回调地址：<code>{status.redirectCallbackUrl}</code>
-            </div>
-          )}
-        </div>
-
-        {/* WSClient Card */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Radio className="h-4 w-4 text-emerald-600" />
-              <h2 className="text-base font-semibold">2. WSClient 长连接与卡片回调</h2>
-            </div>
-            <Badge tone={wsMeta.tone}>{wsMeta.label}</Badge>
-          </div>
-
-          <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-            通过官方 SDK <code>WSClient</code> 建立本地出站长连接（无需公网域名），接收飞书 Card
-            2.0 草稿卡片的「确认以本人身份发送 / 忽略」按钮回调（<code>card.action.trigger</code>）。
-          </p>
-
-          <div className="mt-3 grid grid-cols-4 gap-2 text-center">
-            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
-              <div className="text-lg font-bold text-blue-600">{status?.counts.pending ?? 0}</div>
-              <div className="text-[11px] text-zinc-500">待确认</div>
-            </div>
-            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
-              <div className="text-lg font-bold text-emerald-600">{status?.counts.sent ?? 0}</div>
-              <div className="text-[11px] text-zinc-500">已发送</div>
-            </div>
-            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
-              <div className="text-lg font-bold text-zinc-500">{status?.counts.dismissed ?? 0}</div>
-              <div className="text-[11px] text-zinc-500">已忽略</div>
-            </div>
-            <div className="rounded-lg bg-zinc-50 p-2.5 dark:bg-zinc-950">
-              <div className="text-lg font-bold text-rose-600">{status?.counts.failed ?? 0}</div>
-              <div className="text-[11px] text-zinc-500">失败</div>
-            </div>
-          </div>
-
-          <div className="mt-3 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
-            <div>最近巡检：{status?.lastScanSummary || "尚未执行"}</div>
-            <div className="mt-0.5 text-[11px] text-zinc-500">
-              低优待汇总队列：<span className="font-semibold text-indigo-600">{status?.counts.digestQueued ?? 0}</span> 条
-              {status?.lastDigestAt
-                ? ` · 上次汇总 ${new Date(status.lastDigestAt).toLocaleTimeString("zh-CN", { hour12: false })}`
-                : ""}
-            </div>
-            {status?.wsError && (
-              <div className="mt-1 text-rose-600 dark:text-rose-400">
-                长连接异常：{status.wsError}
-              </div>
-            )}
-          </div>
-
-          <div className="mt-3.5 flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleWsConnect(true)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              <Radio className="h-3.5 w-3.5" />
-              建立/重连 WSClient
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleFlushDigest()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
-            >
-              <Inbox className="h-3.5 w-3.5" />
-              {busy === "flush-digest" ? "推送中..." : "立即推送汇总卡"}
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleWsConnect(false)}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-            >
-              断开长连接
-            </button>
-          </div>
-        </div>
-
-        {/* Web Browser Sender Card (Option A) */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2">
-              <Globe className="h-4 w-4 text-indigo-600" />
-              <h2 className="text-base font-semibold">3. 飞书网页版发送通道</h2>
-            </div>
-            <Badge tone={webMeta.tone}>{webMeta.label}</Badge>
-          </div>
-
-          <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
-            企业租户未开放 <code>im:message.send_as_user</code> 时，通过本机独立持久化浏览器窗口登录飞书网页版，确认草稿后单条自动定位原会话并以你本人身份发出。
-          </p>
-
-          <div className="mt-3 space-y-1 rounded-lg bg-zinc-50 p-2.5 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
-            <div>
-              运行模式：
-              {webSender?.state === "closed"
-                ? "未启动（发送时自动按无头静默模式拉起）"
-                : webSender?.headless
-                  ? "后台无头静默（无窗口、不抢焦点）"
-                  : webSender?.browserLabel || "可见登录窗口"}
-            </div>
-            {webSender?.currentUrl && (
-              <div className="truncate font-mono text-[11px] text-zinc-500">
-                页面：{webSender.currentUrl}
-              </div>
-            )}
-            {webSender?.lastSentAt && (
-              <div className="text-[11px] text-emerald-600">
-                最近发送：{new Date(webSender.lastSentAt).toLocaleString("zh-CN", { hour12: false })}
-              </div>
-            )}
-            {webSender?.lastError && (
-              <div className="text-rose-600 dark:text-rose-400">错误：{webSender.lastError}</div>
-            )}
-          </div>
-
-          <div className="mt-3.5 flex flex-wrap gap-2">
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleOpenWebLogin()}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-            >
-              <Globe className="h-3.5 w-3.5" />
-              {busy === "web-open" ? "启动中..." : "打开飞书网页版登录"}
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleCheckWebLogin()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
-            >
-              检测登录
-            </button>
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => void handleSwitchHeadless()}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
-            >
-              {busy === "web-headless" ? "切换中..." : "切后台静默"}
-            </button>
-            {webSender?.state !== "closed" && (
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => void handleCloseWebBrowser()}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-              >
-                关闭浏览器
-              </button>
-            )}
-          </div>
-
-          <details className="mt-3 rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
-            <summary className="cursor-pointer font-medium text-zinc-700 dark:text-zinc-300">
-              定向测试网页版发送
-            </summary>
-            <form onSubmit={handleTestWebSend} className="mt-2.5 space-y-2">
-              <input
-                value={testChatName}
-                onChange={(e) => setTestChatName(e.target.value)}
-                placeholder="目标会话名（如你自己的名字 / 测试群）"
-                className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              />
-              <input
-                value={testText}
-                onChange={(e) => setTestText(e.target.value)}
-                placeholder="测试消息内容"
-                className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              />
-              <div className="flex items-center justify-between gap-2">
-                <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-500">
-                  <input
-                    type="checkbox"
-                    checked={testFillOnly}
-                    onChange={(e) => setTestFillOnly(e.target.checked)}
-                  />
-                  仅填入输入框（不回车）
-                </label>
-                <button
-                  type="submit"
-                  disabled={busy !== null}
-                  className="rounded-md bg-indigo-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
-                >
-                  {busy === "web-test-send" ? "执行中..." : "测试发送"}
-                </button>
-              </div>
-            </form>
-          </details>
-        </div>
-      </div>
-
-      {/* Simulator + Settings */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        {/* Simulator */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-blue-600" />
-            <h2 className="text-base font-semibold">副驾全链路模拟器</h2>
-          </div>
-          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-            模拟一条飞书未读消息，测试 AI 摘要与草稿生成，并直接往你的飞书发送一张可编辑、可点按钮的 Card 2.0 交互卡片（确认发送仅做安全演练，不会打扰任何真实同事）。
-          </p>
-
-          <form onSubmit={handleSimulate} className="mt-4 space-y-3">
-            <div className="grid gap-3 sm:grid-cols-2">
-              <div>
-                <label className="mb-1 block text-xs font-medium">会话类型</label>
-                <select
-                  value={simChatType}
-                  onChange={(e) => setSimChatType(e.target.value as CopilotChatType)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="p2p">单聊（P2P）</option>
-                  <option value="group">群聊</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">发送人</label>
-                <input
-                  value={simSender}
-                  onChange={(e) => setSimSender(e.target.value)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-            </div>
-
-            {simChatType === "group" && (
-              <div>
-                <label className="mb-1 block text-xs font-medium">群聊名称</label>
-                <input
-                  value={simChatName}
-                  onChange={(e) => setSimChatName(e.target.value)}
-                  placeholder="项目发布同步群"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-            )}
-
-            <div>
-              <label className="mb-1 block text-xs font-medium">模拟未读消息内容</label>
-              <textarea
-                rows={3}
-                value={simMessage}
-                onChange={(e) => setSimMessage(e.target.value)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-col gap-1">
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
-                  <input
-                    type="checkbox"
-                    checked={simSendCard}
-                    onChange={(e) => setSimSendCard(e.target.checked)}
-                  />
-                  同步推送真实 Card 2.0 交互卡片到飞书
-                </label>
-                <label className="inline-flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
-                  <input
-                    type="checkbox"
-                    checked={simRespectDigest}
-                    onChange={(e) => setSimRespectDigest(e.target.checked)}
-                  />
-                  低优群消息走「定时汇总队列」（验证防打扰汇总卡）
-                </label>
-              </div>
-              <button
-                type="submit"
-                disabled={busy !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                <Send className="h-3.5 w-3.5" />
-                {busy === "simulate" ? "生成中..." : "发起模拟草稿"}
-              </button>
-            </div>
-          </form>
-        </div>
-
-        {/* Strategy & Prompt Config */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <h2 className="text-base font-semibold">扫描策略与副驾提示词</h2>
-          <form onSubmit={handleSaveConfig} className="mt-3 space-y-3">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium">轮询间隔（秒）</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={300}
-                  value={pollInterval}
-                  onChange={(e) => setPollInterval(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">回溯窗口（分钟）</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={1440}
-                  value={lookbackMinutes}
-                  onChange={(e) => setLookbackMinutes(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">每次最多扫描会话数</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={50}
-                  value={maxChatsPerScan}
-                  onChange={(e) => setMaxChatsPerScan(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">单次最多生成草稿数</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={20}
-                  value={maxNewDraftsPerScan}
-                  onChange={(e) => setMaxNewDraftsPerScan(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">低优汇总间隔（分钟）</label>
-                <input
-                  type="number"
-                  min={5}
-                  max={720}
-                  value={digestIntervalMinutes}
-                  onChange={(e) => setDigestIntervalMinutes(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">草稿自动清理（小时，0=不删）</label>
-                <input
-                  type="number"
-                  min={0}
-                  max={720}
-                  value={draftRetentionHours}
-                  onChange={(e) => setDraftRetentionHours(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium">本人回复发送通道</label>
-                <select
-                  value={replyDeliveryMode}
-                  onChange={(e) => setReplyDeliveryMode(e.target.value as ReplyDeliveryMode)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="web_browser">飞书网页版自动发送（方式 A，推荐）</option>
-                  <option value="auto">自动选择（有 OpenAPI 权限优先 API，否则网页版）</option>
-                  <option value="openapi">飞书 OpenAPI 代发（需 send_as_user）</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">本机浏览器</label>
-                <select
-                  value={webBrowserChannel}
-                  onChange={(e) => setWebBrowserChannel(e.target.value as WebBrowserChannel)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="auto">自动检测（Chrome 优先，回退 Edge）</option>
-                  <option value="chrome">Google Chrome</option>
-                  <option value="msedge">Microsoft Edge</option>
-                </select>
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">飞书网页版入口 URL</label>
-                <input
-                  value={webMessengerUrl}
-                  onChange={(e) => setWebMessengerUrl(e.target.value)}
-                  placeholder="https://www.feishu.cn/messenger/"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-[11px] outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">可选 Chrome CDP 地址</label>
-                <input
-                  value={webCdpUrl}
-                  onChange={(e) => setWebCdpUrl(e.target.value)}
-                  placeholder="留空用独立 Profile；或填 http://127.0.0.1:9222"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-[11px] outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 pt-1 text-xs">
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={excludeMuted}
-                  onChange={(e) => setExcludeMuted(e.target.checked)}
-                />
-                跳过免打扰群的普通消息
-              </label>
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={wsCallbacksEnabled}
-                  onChange={(e) => setWsCallbacksEnabled(e.target.checked)}
-                />
-                启用 WSClient 卡片回调
-              </label>
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={includeP2P}
-                  onChange={(e) => setIncludeP2P(e.target.checked)}
-                />
-                扫描单聊（P2P）
-              </label>
-              <label className="inline-flex items-center gap-2">
-                <input
-                  type="checkbox"
-                  checked={includeGroups}
-                  onChange={(e) => setIncludeGroups(e.target.checked)}
-                />
-                扫描群聊
-              </label>
-            </div>
-
-            <div className="space-y-1.5 rounded-lg border border-amber-200/80 bg-amber-50/50 p-3 text-xs dark:border-amber-500/30 dark:bg-amber-500/10">
-              <div className="font-semibold text-amber-800 dark:text-amber-300">
-                @我 必达与防漏扫保障（命中 @我 强制高优直推，不被 AI 跳过或压入汇总）
-              </div>
-              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                <input
-                  type="checkbox"
-                  checked={scanMutedForMentions}
-                  onChange={(e) => setScanMutedForMentions(e.target.checked)}
-                />
-                免打扰群仍监听 @我（仅放行 @ 消息，不打扰普通群聊）
-              </label>
-              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                <input
-                  type="checkbox"
-                  checked={includeThreadReplies}
-                  onChange={(e) => setIncludeThreadReplies(e.target.checked)}
-                />
-                展开检查话题（Thread）内的未读回复与 @我
-              </label>
-              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                <input
-                  type="checkbox"
-                  checked={includeBotMentions}
-                  onChange={(e) => setIncludeBotMentions(e.target.checked)}
-                />
-                放行机器人 / 告警号主动 @我 的消息（未 @我 的普通机器人消息仍跳过）
-              </label>
-              <label className="flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                <input
-                  type="checkbox"
-                  checked={includeMentionAll}
-                  onChange={(e) => setIncludeMentionAll(e.target.checked)}
-                />
-                将 @所有人 同样视为 @我 必达提醒
-              </label>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2 text-xs">
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={enableImageRecognition}
-                  onChange={(e) => setEnableImageRecognition(e.target.checked)}
-                />
-                聊天图片自动识别：下载对方发的图片/截图并由多模态 AI 识别文字与画面（支持报错排查与 /ai 关联）
-              </label>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={enableFileReading}
-                  onChange={(e) => setEnableFileReading(e.target.checked)}
-                />
-                小文本/脚本/日志附件只读解析：自动读取聊天发来的 .log/.bat/.ps1/.json/.md 等小文件（≤128KB，只读不执行）
-              </label>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={enableHistorySearch}
-                  onChange={(e) => setEnableHistorySearch(e.target.checked)}
-                />
-                飞书历史消息检索增强：对方问起“上次结论/之前链接/历史排障”时自动只读翻查相关消息
-              </label>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={enableQuickNetworkProbe}
-                  onChange={(e) => setEnableQuickNetworkProbe(e.target.checked)}
-                />
-                卡片「一键只读网络自检」按钮：识别到 ping/DNS/接口连通排查时提供人工确认按钮，实测结果自动回填草稿
-              </label>
-              <div className="col-span-2 space-y-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-3 dark:border-sky-500/30 dark:bg-sky-500/10">
-                <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-200">
-                  <input
-                    type="checkbox"
-                    checked={enableLinkResolution}
-                    onChange={(e) => setEnableLinkResolution(e.target.checked)}
-                  />
-                  <span>
-                    本地 Agent 只读解析链接（复用 <code>/ai</code> 引擎：
-                    <code>{config?.aiCommand?.engine || "codex_cli"}</code>，自动选用本机{" "}
-                    <code>lark-cli</code> / <code>bytedcli</code> / <code>gamecli</code> 等工具）
-                  </span>
-                </label>
-                <div className="space-y-1.5 pl-5 text-[11px] text-zinc-600 dark:text-zinc-300">
-                  <label className="inline-flex items-center gap-2">
-                    <input
-                      type="checkbox"
-                      checked={autoResolveInternalLinks}
-                      disabled={!enableLinkResolution}
-                      onChange={(e) => setAutoResolveInternalLinks(e.target.checked)}
-                    />
-                    高信号消息（单聊 / @我 / 表情捞回）命中飞书文档、Wiki、表格、Meego 或内部平台链接时自动异步解析并原位刷新卡片
-                  </label>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-zinc-500 dark:text-zinc-400">补充自动解析域名（可选）：</span>
-                    <input
-                      value={linkResolverDomainsText}
-                      disabled={!enableLinkResolution || !autoResolveInternalLinks}
-                      onChange={(e) => setLinkResolverDomainsText(e.target.value)}
-                      placeholder="例如 notion.so, docs.example.com（逗号分隔）"
-                      className="min-w-[240px] flex-1 rounded border border-sky-200 bg-white px-2 py-0.5 text-xs outline-none disabled:opacity-50 dark:border-sky-500/30 dark:bg-zinc-900"
-                    />
-                  </div>
-                </div>
-              </div>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={calendarAwareDrafts}
-                  onChange={(e) => setCalendarAwareDrafts(e.target.checked)}
-                />
-                日程感知起草：对方约会、问空档或排评审时，只读查询飞书日历并结合真实空闲时段起草回复
-              </label>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={enableEmojiReactions}
-                  onChange={(e) => setEnableEmojiReactions(e.target.checked)}
-                />
-                智能推荐表情回复：简单通知/同步/致谢消息自动推荐一键表情（👍 / 👌 / ☑️ 收到 / 👀 在看）
-              </label>
-              <div className="col-span-2 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200/80 bg-indigo-50/50 px-3 py-2 dark:border-indigo-500/30 dark:bg-indigo-500/10">
-                <label className="inline-flex items-center gap-2 text-zinc-700 dark:text-zinc-200">
-                  <input
-                    type="checkbox"
-                    checked={reactionRecallEnabled}
-                    onChange={(e) => setReactionRecallEnabled(e.target.checked)}
-                  />
-                  <span>
-                    <strong>贴表情捞回已读：</strong>给任意已读消息贴指定表情，自动捞回副驾排查并推卡片
-                  </span>
-                </label>
-                <select
-                  value={reactionRecallEmoji}
-                  onChange={(e) => setReactionRecallEmoji(e.target.value)}
-                  disabled={!reactionRecallEnabled}
-                  className="rounded-md border border-indigo-200 bg-white px-2 py-1 text-[11px] font-medium outline-none disabled:opacity-50 dark:border-indigo-500/40 dark:bg-zinc-900"
-                >
-                  <option value="Typing">⌨️ 敲键盘（Typing，默认）</option>
-                  <option value="OnIt">👀 在看（OnIt）</option>
-                  <option value="Pin">📌 标记（Pin）</option>
-                  <option value="Get">☑️ 收到（Get）</option>
-                  <option value="OneSecond">⏳ 稍等（OneSecond）</option>
-                </select>
-              </div>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={lowUrgencyDigestEnabled}
-                  onChange={(e) => setLowUrgencyDigestEnabled(e.target.checked)}
-                />
-                低优未读消息防打扰：折叠进定时汇总卡（不逐条弹窗提醒）
-              </label>
-              <div className="col-span-2 space-y-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
-                <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-200">
-                  <input
-                    type="checkbox"
-                    checked={quietHoursEnabled}
-                    onChange={(e) => setQuietHoursEnabled(e.target.checked)}
-                  />
-                  启用工作时段免打扰（非工作时段自动暂存汇总队列，不逐条弹卡片）
-                </label>
-                <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-600 dark:text-zinc-300">
-                  <label className="inline-flex items-center gap-1.5">
-                    <span>工作时间</span>
-                    <input
-                      type="time"
-                      value={quietWorkStart}
-                      disabled={!quietHoursEnabled}
-                      onChange={(e) => setQuietWorkStart(e.target.value)}
-                      className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-xs disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
-                    />
-                    <span>至</span>
-                    <input
-                      type="time"
-                      value={quietWorkEnd}
-                      disabled={!quietHoursEnabled}
-                      onChange={(e) => setQuietWorkEnd(e.target.value)}
-                      className="rounded border border-zinc-200 bg-white px-2 py-0.5 text-xs disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900"
-                    />
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={quietWeekends}
-                      disabled={!quietHoursEnabled}
-                      onChange={(e) => setQuietWeekends(e.target.checked)}
-                    />
-                    周末自动免打扰
-                  </label>
-                  <label className="inline-flex items-center gap-1.5">
-                    <input
-                      type="checkbox"
-                      checked={quietAllowUrgentMentions}
-                      onChange={(e) => setQuietAllowUrgentMentions(e.target.checked)}
-                    />
-                    允许 @我 与高优消息穿透静音
-                  </label>
-                </div>
-              </div>
-              <div className="col-span-2 space-y-2 rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-3 dark:border-emerald-500/30 dark:bg-emerald-500/10">
-                <label className="inline-flex items-center gap-2 font-medium text-zinc-700 dark:text-zinc-200">
-                  <input
-                    type="checkbox"
-                    checked={appendAiGeneratedTag}
-                    onChange={(e) => setAppendAiGeneratedTag(e.target.checked)}
-                  />
-                  回复附带 AI 生成标记：发送副驾草稿或 /ai 同步回复时自动附加标记（默认开启）
-                </label>
-                <div className="flex flex-wrap items-center gap-2 pl-5 text-[11px] text-zinc-600 dark:text-zinc-300">
-                  <span className="text-zinc-500 dark:text-zinc-400">标记文案：</span>
-                  <input
-                    value={aiGeneratedTagText}
-                    disabled={!appendAiGeneratedTag}
-                    onChange={(e) => setAiGeneratedTagText(e.target.value)}
-                    placeholder={DEFAULT_AI_GENERATED_TAG}
-                    className="min-w-[180px] flex-1 rounded border border-emerald-200 bg-white px-2 py-0.5 text-xs outline-none disabled:opacity-50 dark:border-emerald-500/30 dark:bg-zinc-900"
-                  />
-                </div>
-              </div>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={webHeadlessSend}
-                  onChange={(e) => setWebHeadlessSend(e.target.checked)}
-                />
-                后台无头静默发送（平时不弹浏览器窗口、不抢前台焦点；仅首次登录弹窗）
-              </label>
-              <label className="col-span-2 inline-flex items-center gap-2 text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={webAutoFillOnly}
-                  onChange={(e) => setWebAutoFillOnly(e.target.checked)}
-                />
-                安全确认模式：网页版仅自动定位会话并填入草稿（不自动按回车发送）
-              </label>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium">副驾系统提示词</label>
-              <textarea
-                rows={3}
-                value={systemPrompt}
-                onChange={(e) => setSystemPrompt(e.target.value)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs leading-relaxed outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={busy !== null}
-                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {busy === "save-cfg" ? "保存中..." : "保存副驾配置"}
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-
-      {/* Background Daemon & Autostart Strip */}
-      {serviceStatus && (
-        <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-start gap-3">
-            <div className="mt-0.5 rounded-lg bg-emerald-50 p-2 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300">
-              <Power className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-sm font-semibold">后台无终端常驻与开机自启</span>
-                <Badge tone={serviceStatus.autostartInstalled ? "live" : "neutral"}>
-                  {serviceStatus.autostartInstalled ? "已开启开机自启" : "未开启开机自启"}
-                </Badge>
-              </div>
-              <div className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                {serviceStatus.autostartLabel} · 当前 PID <code>{serviceStatus.pid}</code> ·
-                已运行 {Math.floor(serviceStatus.uptimeSeconds / 60)} 分钟 · 日志：
-                <code className="text-[11px]">{serviceStatus.logPath}</code>
-              </div>
-            </div>
-          </div>
-          {serviceStatus.autostartSupported && (
-            <div className="flex items-center gap-2.5">
-              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
-                登录自动后台运行
+            <Icon className="hidden size-4 sm:block" />
+            {title}
+            {id === "inbox" && !!counts?.pending && (
+              <span className="rounded-full bg-blue-50 px-2 text-xs text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
+                {counts.pending}
               </span>
-              <Switch
-                checked={serviceStatus.autostartInstalled}
-                disabled={busy !== null}
-                onChange={(next) => void handleToggleAutostart(next)}
-              />
-            </div>
+            )}
+            {id !== "inbox" && hasCopilotChanges(id) && (
+              <span title="未保存" aria-label="未保存" className="size-2 rounded-full bg-amber-500" />
+            )}
+          </button>
+        ))}
+      </nav>
+      {loadError && (
+        <div
+          role="alert"
+          className="rounded-xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300"
+        >
+          加载失败 · {loadError}
+          <button onClick={() => void loadCopilot()} className="ml-4 underline">
+            重试
+          </button>
+        </div>
+      )}
+      {setupNeeded && (
+        <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-blue-200 bg-blue-50 p-4 text-sm text-blue-800 dark:border-blue-500/30 dark:bg-blue-500/10 dark:text-blue-200">
+          {!auth?.authorized
+            ? "连接飞书账号，自动检查未读消息并起草回复。"
+            : !auth.tokenValid
+              ? "飞书授权已过期，请重新授权。"
+              : "部分飞书权限缺失，请补齐后重新授权。"}
+          {(!config?.feishu.appId || !config.feishu.hasAppSecret) && onNavigate ? (
+            <button className={primaryButton} onClick={() => onNavigate("/settings#feishu")}>
+              配置飞书应用
+            </button>
+          ) : (
+            section !== "channels" && (
+              <button className={primaryButton} onClick={() => selectTab("channels")}>
+                前往授权
+              </button>
+            )
           )}
         </div>
       )}
+      {section === "channels" && (
+        <>
+          <div className="grid gap-4 xl:grid-cols-2 [&>div]:min-w-0">
+            {/* User OAuth Card */}
+            <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <KeyRound className="h-4 w-4 text-blue-600" />
+                  <h2 tabIndex={-1} id="copilot-auth" className="text-base font-semibold">
+                    飞书账号授权
+                  </h2>
+                </div>
+                <Badge tone={auth?.authorized && auth.tokenValid ? "live" : "standby"}>
+                  {auth?.authorized ? (auth.tokenValid ? "已授权有效" : "Token 已过期") : "待授权"}
+                </Badge>
+              </div>
 
-      {/* Collapsible Draft Inbox (default collapsed, placed at bottom) */}
-      <div className="rounded-xl border border-zinc-200 bg-white shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div
-          role="button"
-          tabIndex={0}
-          onClick={() => setDraftInboxOpen((v) => !v)}
-          onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === " ") {
-              e.preventDefault();
-              setDraftInboxOpen((v) => !v);
-            }
-          }}
-          className="flex cursor-pointer flex-wrap items-center justify-between gap-3 px-5 py-4 transition-colors hover:bg-zinc-50/80 dark:hover:bg-zinc-800/40"
-        >
-          <div className="flex flex-wrap items-center gap-2.5">
-            {draftInboxOpen ? (
-              <ChevronDown className="h-4 w-4 text-zinc-500" />
-            ) : (
-              <ChevronRight className="h-4 w-4 text-zinc-500" />
-            )}
-            <Inbox className="h-4 w-4 text-blue-600" />
-            <h2 className="text-base font-semibold">草稿收件箱（Draft Inbox）</h2>
-            <Badge tone="neutral">共 {status?.counts.total ?? drafts.length} 条</Badge>
-            {(status?.counts.pending ?? 0) > 0 && (
-              <Badge tone="standby">待确认 {status?.counts.pending}</Badge>
-            )}
-            {(status?.counts.sent ?? 0) > 0 && (
-              <Badge tone="forwarded">已发送 {status?.counts.sent}</Badge>
-            )}
-            {(status?.counts.dismissed ?? 0) > 0 && (
-              <Badge tone="filtered">已忽略 {status?.counts.dismissed}</Badge>
-            )}
-            <span className="inline-flex items-center gap-1 text-[11px] text-zinc-400">
-              <Clock className="h-3 w-3" />
-              {(config?.feishuCopilot.draftRetentionHours ?? 24) > 0
-                ? `超 ${config?.feishuCopilot.draftRetentionHours ?? 24}h 自动清理`
-                : "不自动清理"}
-            </span>
-          </div>
-          <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
-            {draftInboxOpen ? "收起列表" : "点击展开"}
-          </span>
-        </div>
+              {auth?.authorized ? (
+                <div className="mt-3 space-y-1.5 rounded-lg bg-zinc-50 p-3 text-xs dark:bg-zinc-950">
+                  <div>
+                    <span className="text-zinc-500">已绑定用户：</span>
+                    <span className="font-semibold">{auth.userName || "(未知姓名)"}</span>
+                    {auth.email && <span className="ml-2 text-zinc-500">({auth.email})</span>}
+                  </div>
+                  <div className="font-mono text-xs text-zinc-500">open_id: {auth.openId || "-"}</div>
+                  <div className="text-zinc-500">
+                    自动续期（refresh_token）：
+                    <span className={auth.hasRefreshToken ? "text-emerald-600" : "text-amber-600"}>
+                      {auth.hasRefreshToken ? "已启用" : "未获取（约 2 小时后需重新登录）"}
+                    </span>
+                  </div>
+                  <div className="flex flex-wrap items-center justify-between gap-1.5 text-zinc-500">
+                    <div>
+                      飞书历史消息只读检索：
+                      <span
+                        className={
+                          auth.canSearchMessagesViaOpenApi
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-zinc-500 dark:text-zinc-400"
+                        }
+                      >
+                        {auth.canSearchMessagesViaOpenApi
+                          ? "已授权（支持自动翻查既往结论/链接）"
+                          : "未开通（可选：需 search:message 权限）"}
+                      </span>
+                    </div>
+                    <div>
+                      飞书日历只读：
+                      <span
+                        className={
+                          auth.canReadCalendarViaOpenApi
+                            ? "text-emerald-600 dark:text-emerald-400"
+                            : "text-zinc-500 dark:text-zinc-400"
+                        }
+                      >
+                        {auth.canReadCalendarViaOpenApi
+                          ? "已授权（支持日程感知起草 & 晨报日程）"
+                          : "未开通（可选：补齐权限后重新登录即可）"}
+                      </span>
+                    </div>
+                    {auth.canReadCalendarViaOpenApi && (
+                      <button
+                        type="button"
+                        disabled={busy !== null}
+                        onClick={() => void handlePreviewCalendar()}
+                        className="inline-flex items-center gap-1 rounded border border-zinc-200 bg-white px-2 py-0.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                      >
+                        <Calendar className="h-3 w-3" />
+                        {busy === "cal-preview" ? "拉取中..." : "预览 3 天日程"}
+                      </button>
+                    )}
+                  </div>
+                  {calendarPreview && (
+                    <div className="mt-1.5 space-y-1 rounded border border-zinc-200/80 bg-white p-2 text-xs dark:border-zinc-800 dark:bg-zinc-900">
+                      {calendarPreview.events.length === 0 ? (
+                        <div className="text-zinc-500 dark:text-zinc-400">未来 3 天暂无已安排会议</div>
+                      ) : (
+                        calendarPreview.events.slice(0, 6).map((ev) => {
+                          const startStr = ev.isAllDay
+                            ? `${new Date(ev.startMs).toLocaleDateString("zh-CN", { month: "2-digit", day: "2-digit" })} 全天`
+                            : `${new Date(ev.startMs).toLocaleString("zh-CN", {
+                                month: "2-digit",
+                                day: "2-digit",
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                hour12: false,
+                              })}`;
+                          return (
+                            <div
+                              key={ev.eventId}
+                              className="flex items-center justify-between gap-2 text-zinc-700 dark:text-zinc-200"
+                            >
+                              <span className="truncate font-medium">{ev.summary}</span>
+                              <span className="shrink-0 font-mono text-[10px] text-zinc-500 dark:text-zinc-400">
+                                {startStr}
+                              </span>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  )}
+                  {auth.missingScopes.length > 0 && (
+                    <div className="pt-1 text-amber-600 dark:text-amber-400">
+                      尚缺用户权限：{auth.missingScopes.join(", ")}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  先点「一键补齐应用消息权限与回调」为你的 CyberStar 独立应用开通用户态消息读写与{" "}
+                  <code>card.action.trigger</code>，再完成一次设备码或网页 OAuth 授权。
+                </p>
+              )}
 
-        {draftInboxOpen && (
-          <div className="border-t border-zinc-200 px-5 pb-5 pt-4 dark:border-zinc-800">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">
-                每条草稿均可在飞书卡片内或此处编辑确认后，以你本人身份回复原对话；超时后会自动从收件箱清理且不会重复推送。
+              <div className="mt-3.5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleStartUpgrade()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 px-3 py-1.5 text-xs font-semibold text-blue-700 hover:bg-blue-100 disabled:opacity-50 dark:border-blue-500/30 dark:bg-blue-500/15 dark:text-blue-300 dark:hover:bg-blue-500/25"
+                >
+                  <ShieldPlus className="h-3.5 w-3.5" />
+                  {busy === "upgrade" ? "生成中..." : "一键补齐消息权限与回调"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleStartDeviceAuth()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  <KeyRound className="h-3.5 w-3.5" />
+                  {busy === "device-auth" ? "发起中..." : "设备码授权（推荐）"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleWebOAuth()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
+                >
+                  <ExternalLink className="h-3.5 w-3.5" />
+                  网页 OAuth 授权
+                </button>
+                {auth?.authorized && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => setConfirmAction("logout")}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 px-3 py-1.5 text-xs font-medium text-rose-600 hover:bg-rose-50 disabled:opacity-50 dark:border-rose-500/30 dark:hover:bg-rose-500/10"
+                  >
+                    <LogOut className="h-3.5 w-3.5" />
+                    退出授权
+                  </button>
+                )}
+              </div>
+
+              {upgradeSession && upgradeSession.url && (
+                <div className="mt-3 rounded-lg border border-blue-200 bg-blue-50/60 p-3 text-xs dark:border-blue-500/30 dark:bg-blue-500/10">
+                  <div className="font-semibold text-blue-700 dark:text-blue-300">
+                    {upgradeSession.status === "completed"
+                      ? "✅ 应用权限与回调已升级完成"
+                      : upgradeSession.status === "pending"
+                        ? "请打开下方链接确认补齐 CyberStar 消息权限与卡片回调："
+                        : `升级结束：${upgradeSession.error || upgradeSession.status}`}
+                  </div>
+                  <a
+                    href={upgradeSession.url}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mt-1.5 inline-flex items-center gap-1 break-all font-mono text-xs text-blue-600 underline dark:text-blue-400"
+                  >
+                    {upgradeSession.url}
+                    <ExternalLink className="h-3 w-3 shrink-0" />
+                  </a>
+                </div>
+              )}
+
+              {deviceSession && (
+                <div className="mt-3 rounded-lg border border-emerald-200 bg-emerald-50/60 p-3 text-xs dark:border-emerald-500/30 dark:bg-emerald-500/10">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                      {deviceSession.status === "authorized"
+                        ? "✅ 设备码授权已完成"
+                        : deviceSession.status === "pending"
+                          ? "等待你在浏览器/飞书中确认授权..."
+                          : `授权结束：${deviceSession.error || deviceSession.status}`}
+                    </span>
+                    {deviceSession.userCode && (
+                      <code className="rounded bg-white px-2 py-0.5 font-mono text-xs font-bold text-zinc-900 dark:bg-zinc-900 dark:text-zinc-100">
+                        {deviceSession.userCode}
+                      </code>
+                    )}
+                  </div>
+                  {deviceSession.status === "pending" && (
+                    <a
+                      href={deviceSession.verificationUriComplete}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="mt-1.5 inline-flex items-center gap-1 break-all font-mono text-xs text-emerald-700 underline dark:text-emerald-300"
+                    >
+                      {deviceSession.verificationUriComplete}
+                      <ExternalLink className="h-3 w-3 shrink-0" />
+                    </a>
+                  )}
+                </div>
+              )}
+
+              {status?.redirectCallbackUrl && (
+                <div className="mt-2.5 text-xs text-zinc-400">
+                  网页 OAuth 回调地址：<code className="break-all">{status.redirectCallbackUrl}</code>
+                </div>
+              )}
+            </div>
+
+            {/* WSClient Card */}
+            <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Radio className="h-4 w-4 text-emerald-600" />
+                  <h2 tabIndex={-1} id="copilot-ws" className="text-base font-semibold">
+                    卡片回调
+                  </h2>
+                </div>
+                <Badge tone={wsMeta.tone}>{wsMeta.label}</Badge>
+              </div>
+
+              <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                通过官方 SDK <code>WSClient</code> 建立本地出站长连接（无需公网域名），接收飞书 Card 2.0
+                草稿卡片的「确认以本人身份发送 / 忽略」按钮回调（<code>card.action.trigger</code>）。
               </p>
-              <div className="flex flex-wrap items-center gap-2">
-                {(["all", "pending", "sent", "dismissed", "failed"] as const).map((st) => (
-                  <button
-                    key={st}
-                    type="button"
-                    onClick={() => setStatusFilter(st)}
-                    className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                      statusFilter === st
-                        ? "bg-blue-600 text-white"
-                        : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-                    }`}
-                  >
-                    {st === "all" ? "全部" : DRAFT_STATUS_LABELS[st]}
-                  </button>
-                ))}
-                {(config?.feishuCopilot.draftRetentionHours ?? 24) > 0 && (
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => void handlePruneDrafts()}
-                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-blue-300 hover:text-blue-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-blue-500/50 dark:hover:text-blue-400"
-                  >
-                    <Clock className="h-3 w-3" />
-                    清理过期
-                  </button>
+
+              <div className="mt-3 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
+                <div>最近巡检：{status?.lastScanSummary || "尚未执行"}</div>
+                <div className="mt-0.5 text-xs text-zinc-500">
+                  低优待汇总队列：
+                  <span className="font-semibold text-indigo-600">
+                    {status?.counts.digestQueued ?? 0}
+                  </span>{" "}
+                  条
+                  {status?.lastDigestAt
+                    ? ` · 上次汇总 ${new Date(status.lastDigestAt).toLocaleTimeString("zh-CN", { hour12: false })}`
+                    : ""}
+                </div>
+                {status?.wsError && (
+                  <div className="mt-1 text-rose-600 dark:text-rose-400">长连接异常：{status.wsError}</div>
                 )}
-                {drafts.length > 0 && (
-                  <button
-                    type="button"
-                    disabled={busy !== null}
-                    onClick={() => setConfirmAction("clear-drafts")}
-                    className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
-                  >
-                    <Trash2 className="h-3 w-3" />
-                    清空
-                  </button>
-                )}
+              </div>
+
+              <div className="mt-3.5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleWsConnect(true)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
+                >
+                  <Radio className="h-3.5 w-3.5" />
+                  建立/重连 WSClient
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleFlushDigest()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+                >
+                  <Inbox className="h-3.5 w-3.5" />
+                  {busy === "flush-digest" ? "推送中..." : "立即推送汇总卡"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleWsConnect(false)}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-3 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                >
+                  断开长连接
+                </button>
               </div>
             </div>
 
-            {drafts.length === 0 ? (
-              <div className="mt-4 rounded-lg border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-400 dark:border-zinc-800">
-                暂无副驾草稿。你可以使用上方「副驾全链路模拟器」发一张真实交互草稿卡片到飞书体验，或完成用户态 OAuth 后点击「立即扫描未读」。
+            {/* Web Browser Sender Card (Option A) */}
+            <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Globe className="h-4 w-4 text-indigo-600" />
+                  <h2 tabIndex={-1} id="copilot-webLogin" className="text-base font-semibold">
+                    网页版发送
+                  </h2>
+                </div>
+                <Badge tone={webMeta.tone}>{webMeta.label}</Badge>
               </div>
-            ) : (
-              <div className="mt-4 space-y-3">
-                {drafts.map((d) => {
-                  const isSim = d.feishuMessageId.startsWith("sim_");
-                  const editable = d.status === "pending" || d.status === "failed";
-                  const currentText = editMap[d.id] ?? d.editedReply ?? d.suggestedReply;
-                  return (
-                    <div
-                      key={d.id}
-                      className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/70"
+
+              <p className="mt-2.5 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                企业租户未开放 <code>im:message.send_as_user</code>{" "}
+                时，通过本机独立持久化浏览器窗口登录飞书网页版，确认草稿后单条自动定位原会话并以你本人身份发出。
+              </p>
+
+              <div className="mt-3 space-y-1 rounded-lg bg-zinc-50 p-2.5 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
+                <div>
+                  运行模式：
+                  {webSender?.state === "closed"
+                    ? "未启动"
+                    : webSender?.headless
+                      ? "后台无头静默（无窗口、不抢焦点）"
+                      : webSender?.browserLabel || "可见登录窗口"}
+                </div>
+                {webSender?.currentUrl && (
+                  <div className="truncate font-mono text-xs text-zinc-500">
+                    页面：{webSender.currentUrl}
+                  </div>
+                )}
+                {webSender?.lastSentAt && (
+                  <div className="text-xs text-emerald-600">
+                    最近发送：{new Date(webSender.lastSentAt).toLocaleString("zh-CN", { hour12: false })}
+                  </div>
+                )}
+                {webSender?.lastError && (
+                  <div className="text-rose-600 dark:text-rose-400">错误：{webSender.lastError}</div>
+                )}
+              </div>
+
+              <div className="mt-3.5 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleOpenWebLogin()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+                >
+                  <Globe className="h-3.5 w-3.5" />
+                  {busy === "web-open" ? "启动中..." : "打开飞书网页版登录"}
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleCheckWebLogin()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs font-medium hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-800 dark:hover:bg-zinc-700"
+                >
+                  检测登录
+                </button>
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleSwitchHeadless()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
+                >
+                  {busy === "web-headless" ? "切换中..." : "切后台静默"}
+                </button>
+                {webSender?.state !== "closed" && (
+                  <button
+                    type="button"
+                    disabled={busy !== null}
+                    onClick={() => void handleCloseWebBrowser()}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    关闭浏览器
+                  </button>
+                )}
+              </div>
+
+              <details className="mt-3 rounded-lg border border-zinc-200 px-3 py-2 text-xs dark:border-zinc-800">
+                <summary className="cursor-pointer font-medium text-zinc-700 dark:text-zinc-300">
+                  定向测试网页版发送
+                </summary>
+                <form onSubmit={handleTestWebSend} className="mt-2.5 space-y-2">
+                  <input
+                    value={testChatName}
+                    onChange={(e) => setTestChatName(e.target.value)}
+                    placeholder="目标会话名（如你自己的名字 / 测试群）"
+                    className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                  <input
+                    value={testText}
+                    onChange={(e) => setTestText(e.target.value)}
+                    placeholder="测试消息内容"
+                    className="w-full rounded-md border border-zinc-200 bg-zinc-50 px-2.5 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-1.5 text-xs text-zinc-500">
+                      <input
+                        type="checkbox"
+                        checked={testFillOnly}
+                        onChange={(e) => setTestFillOnly(e.target.checked)}
+                      />
+                      仅填入输入框（不回车）
+                    </label>
+                    <button
+                      type="submit"
+                      disabled={busy !== null}
+                      className="rounded-md bg-indigo-600 px-2.5 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                     >
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-semibold text-sm">
-                            {d.senderName || "未知发送人"}
-                          </span>
-                          <Badge tone="neutral">
-                            {d.chatType === "p2p" ? "单聊" : `群聊 · ${d.chatName}`}
-                          </Badge>
-                          <Badge tone={d.urgency === "high" ? "high" : "neutral"}>
-                            {d.urgency === "high" ? "高优" : d.urgency === "low" ? "低优" : "普通"}
-                          </Badge>
-                          <Badge
-                            tone={
-                              d.status === "sent"
-                                ? "forwarded"
-                                : d.status === "failed"
-                                  ? "failed"
-                                  : d.status === "pending"
-                                    ? "standby"
-                                    : "filtered"
-                            }
-                          >
-                            {DRAFT_STATUS_LABELS[d.status] ?? d.status}
-                          </Badge>
-                          {isSim && <Badge tone="dry_run">模拟演练</Badge>}
-                          {d.digestState === "queued" && <Badge tone="standby">待低优汇总</Badge>}
-                          {d.reactionSent && (() => {
-                            const rp = getFeishuReactionPreset(d.reactionSent);
-                            return (
-                              <Badge tone="live">
-                                已表情回复 {rp ? `${rp.emoji} ${rp.label}` : d.reactionSent}
-                              </Badge>
-                            );
-                          })()}
-                          {editable && d.suggestedReaction && (() => {
-                            const sp = getFeishuReactionPreset(d.suggestedReaction);
-                            return sp ? (
-                              <Badge tone="standby">
-                                推荐表情：{sp.emoji} {sp.label}
-                              </Badge>
-                            ) : null;
-                          })()}
+                      {busy === "web-test-send"
+                        ? "执行中..."
+                        : testFillOnly
+                          ? "仅填入测试"
+                          : "发送真实消息"}
+                    </button>
+                  </div>
+                </form>
+              </details>
+            </div>
+            <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex items-center gap-2">
+                <Sparkles className="h-4 w-4 text-blue-600" />
+                <h2 tabIndex={-1} id="copilot-simulator" className="text-base font-semibold">
+                  副驾全链路模拟器
+                </h2>
+              </div>
+              <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                生成一条模拟草稿，可在收件箱中演练回复。默认不向飞书推送卡片。
+              </p>
+
+              <form onSubmit={handleSimulate} className="mt-4 space-y-3">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <div>
+                    <label className="mb-1 block text-xs font-medium">会话类型</label>
+                    <select
+                      aria-label="会话类型"
+                      value={simChatType}
+                      onChange={(e) => setSimChatType(e.target.value as CopilotChatType)}
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    >
+                      <option value="p2p">单聊（P2P）</option>
+                      <option value="group">群聊</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-xs font-medium">发送人</label>
+                    <input
+                      aria-label="发送人"
+                      value={simSender}
+                      onChange={(e) => setSimSender(e.target.value)}
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                </div>
+
+                {simChatType === "group" && (
+                  <div>
+                    <label className="mb-1 block text-xs font-medium">群聊名称</label>
+                    <input
+                      aria-label="群聊名称"
+                      value={simChatName}
+                      onChange={(e) => setSimChatName(e.target.value)}
+                      placeholder="项目发布同步群"
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                )}
+
+                <div>
+                  <label className="mb-1 block text-xs font-medium">模拟未读消息内容</label>
+                  <textarea
+                    rows={3}
+                    aria-label="模拟未读消息内容"
+                    value={simMessage}
+                    onChange={(e) => setSimMessage(e.target.value)}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+                  <div className="flex flex-col gap-1">
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
+                      <input
+                        type="checkbox"
+                        checked={simSendCard}
+                        onChange={(e) => setSimSendCard(e.target.checked)}
+                      />
+                      同步向飞书推送真实卡片
+                    </label>
+                    <label className="inline-flex items-center gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                      <input
+                        type="checkbox"
+                        disabled={!simSendCard}
+                        checked={simSendCard && simRespectDigest}
+                        onChange={(e) => setSimRespectDigest(e.target.checked)}
+                      />
+                      低优群消息走「定时汇总队列」（验证防打扰汇总卡）
+                    </label>
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={busy !== null}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    <Send className="h-3.5 w-3.5" />
+                    {busy === "simulate" ? "生成中..." : simSendCard ? "生成并推送卡片" : "生成模拟草稿"}
+                  </button>
+                </div>
+              </form>
+            </div>
+          </div>{" "}
+          {!serviceStatus && route.fieldName === "autostart" && (
+            <p
+              role="status"
+              tabIndex={-1}
+              id="copilot-autostart"
+              className="text-sm text-zinc-500 dark:text-zinc-400"
+            >
+              暂未获取到开机自启状态，请检查后台服务是否运行。
+            </p>
+          )}
+          {serviceStatus && (
+            <div className="flex flex-wrap items-center justify-between gap-4 rounded-xl border border-zinc-200 bg-white px-5 py-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="flex items-start gap-3">
+                <div className="mt-0.5 rounded-lg bg-emerald-50 p-2 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-300">
+                  <Power className="h-4 w-4" />
+                </div>
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-semibold" id="copilot-autostart" tabIndex={-1}>
+                      后台无终端常驻与开机自启
+                    </span>
+                    <Badge tone={serviceStatus.autostartInstalled ? "live" : "neutral"}>
+                      {serviceStatus.autostartInstalled ? "已开启开机自启" : "未开启开机自启"}
+                    </Badge>
+                  </div>
+                  <div className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                    {serviceStatus.autostartLabel} · 当前 PID <code>{serviceStatus.pid}</code> · 已运行{" "}
+                    {Math.floor(serviceStatus.uptimeSeconds / 60)} 分钟 · 日志：
+                    <code className="text-xs">{serviceStatus.logPath}</code>
+                  </div>
+                </div>
+              </div>
+              {serviceStatus.autostartSupported && (
+                <div className="flex items-center gap-2.5">
+                  <span className="text-xs font-medium text-zinc-600 dark:text-zinc-300">
+                    登录自动后台运行
+                  </span>
+                  <Switch
+                    label="登录自动后台运行"
+                    checked={serviceStatus.autostartInstalled}
+                    disabled={busy !== null}
+                    onChange={(next) => void handleToggleAutostart(next)}
+                  />
+                </div>
+              )}
+            </div>
+          )}
+        </>
+      )}
+      {cfg && (
+        <CopilotPreferences
+          navigate={selectTab}
+          section={section}
+          saved={cfg}
+          busy={busy}
+          onBusy={setBusy}
+          onUnsavedChange={refreshView}
+          onToast={onToast}
+          reload={async () => {
+            await Promise.all([loadCopilotRef.current(), onReloadApp()]);
+          }}
+        />
+      )}
+
+      {draftInboxOpen && (
+        <>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div
+              className="flex flex-wrap items-center gap-0.5 sm:gap-1"
+              role="group"
+              aria-label="筛选草稿"
+            >
+              {FILTERS.map((key) => {
+                const count = counts?.[key === "all" ? "total" : key];
+                return (
+                  <button
+                    key={key}
+                    aria-pressed={statusFilter === key}
+                    onClick={() => selectTab(key === "pending" ? "inbox" : key)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-2 text-xs font-medium sm:gap-1.5 sm:px-2 sm:text-sm xl:px-3 ${
+                      statusFilter === key
+                        ? "bg-blue-50 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
+                        : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                    }`}
+                  >
+                    {DRAFT_STATUS_LABELS[key]}
+                    {count !== undefined && (
+                      <span
+                        className={`text-xs tabular-nums ${key === "failed" && count > 0 ? "text-rose-600 dark:text-rose-400" : ""}`}
+                      >
+                        {count}
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+            <div className="flex w-full min-w-0 flex-wrap items-center gap-2 min-[900px]:w-[344px] lg:w-auto">
+              <label className="flex min-w-0 flex-1 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 focus-within:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900">
+                <Search className="size-4 shrink-0 text-zinc-500" />
+                <input
+                  type="search"
+                  aria-label="搜索草稿"
+                  className="w-full min-w-0 text-sm outline-none lg:w-28 xl:w-36"
+                  placeholder="搜索会话、消息"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                />
+              </label>
+              <div
+                role="group"
+                aria-label="专注静音"
+                className="inline-flex min-h-9 items-stretch divide-x divide-zinc-200 rounded-lg border border-zinc-200 bg-white text-xs font-medium dark:divide-zinc-700 dark:border-zinc-700 dark:bg-zinc-900"
+              >
+                {[60, 120].map((minutes) => (
+                  <button
+                    key={minutes}
+                    type="button"
+                    aria-label={`专注 ${minutes / 60} 小时`}
+                    title={`从现在起专注 ${minutes / 60} 小时，普通消息暂存汇总队列`}
+                    disabled={busy !== null}
+                    onClick={() => void handleSetFocusMute(minutes)}
+                    className="inline-flex items-center gap-1 rounded-lg px-2 hover:bg-zinc-100 disabled:opacity-50 sm:px-3 dark:hover:bg-zinc-800"
+                  >
+                    {minutes === 60 && (
+                      <>
+                        <BellOff className="size-3.5" />
+                        专注
+                      </>
+                    )}
+                    <span className="hidden sm:inline">{minutes / 60} 小时</span>
+                    <span className="sm:hidden">{minutes / 60}h</span>
+                  </button>
+                ))}
+              </div>
+              {shortcuts.trigger}
+            </div>
+          </div>
+          {focus?.active && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-xs text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <span className="font-medium">
+                  {focus.reason === "manual"
+                    ? `专注中 · 剩余约 ${focus.remainingMinutes} 分钟`
+                    : focus.reason === "weekend"
+                      ? "周末自动免打扰"
+                      : `非工作时段免打扰（${cfg?.quietWorkStart}–${cfg?.quietWorkEnd} 为工作时间）`}
+                </span>
+                <span>
+                  {cfg?.quietAllowUrgentMentions
+                    ? "普通消息暂存汇总，@我 和高优消息仍会提醒"
+                    : "所有新消息暂存汇总"}
+                </span>
+              </div>
+              {focus.reason === "manual" ? (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handleSetFocusMute(0)}
+                  className="rounded-lg border border-amber-300 px-3 py-1.5 font-medium hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/50 dark:hover:bg-amber-500/10"
+                >
+                  结束专注
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  className="py-1.5 font-medium underline"
+                  onClick={() => selectTab("strategy/quietHoursEnabled")}
+                >
+                  调整免打扰
+                </button>
+              )}
+            </div>
+          )}
+          {shortcuts.editor}
+          {loaded && draftId && !drafts.some((d) => d.id === draftId) && !query && (
+            <p className="text-sm text-zinc-500" role="status">
+              未找到草稿 #{draftId}，可能已被清理。
+              <button className="ml-2 text-blue-600 dark:text-blue-400" onClick={() => selectTab("inbox")}>
+                返回待确认
+              </button>
+            </p>
+          )}
+          {!loaded ? (
+            !loadError && (
+              <p role="status" className="py-12 text-center text-sm text-zinc-500">
+                加载草稿中…
+              </p>
+            )
+          ) : drafts.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 rounded-2xl border border-zinc-200 bg-white px-6 py-14 text-center dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="mb-2 flex size-12 items-center justify-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-300">
+                {query ? <Search /> : <CheckCheck />}
+              </div>
+              <h2 className="font-semibold">
+                {query
+                  ? "未找到匹配的草稿"
+                  : statusFilter === "pending"
+                    ? "暂无待确认的回复"
+                    : "当前筛选下暂无记录"}
+              </h2>
+              <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                {query
+                  ? "试试更短的关键词，或切换筛选条件。"
+                  : setupNeeded
+                    ? "连接飞书后，新的回复草稿会显示在这里。"
+                    : pluginEnabled
+                      ? "需要你回复的消息会在巡检后显示在这里。"
+                      : "你可以手动扫描，也可以开启后台巡检。"}
+              </p>
+              <button
+                onClick={() => (query ? setSearch("") : selectTab("channels"))}
+                className="mt-2 text-sm font-medium text-blue-600 dark:text-blue-400"
+              >
+                {query ? "清空搜索" : "查看通道与模拟器"}
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-4">
+              {drafts.map((d) => {
+                const isSim = d.feishuMessageId.startsWith("sim_");
+                const filled = d.replyMessageId.startsWith("web_fill_") && d.status === "pending";
+                const editable = !filled && (d.status === "pending" || d.status === "failed");
+                const cached = replyEdits.get(d.id);
+                const modified = editable && cached && cached.messageId === d.feishuMessageId;
+                const currentText = modified ? cached.text : d.editedReply || d.suggestedReply;
+                const showTools = editable && openTools === d.id;
+                return (
+                  <article
+                    key={d.id}
+                    id={`draft-${d.id}`}
+                    className={`min-w-0 scroll-mt-5 rounded-2xl border bg-white p-3.5 shadow-xs sm:p-5 dark:bg-zinc-900 ${
+                      draftId === d.id
+                        ? "border-blue-400 ring-2 ring-blue-500/10"
+                        : "border-zinc-200 dark:border-zinc-800"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2">
+                        <div
+                          aria-hidden
+                          className="mr-1 grid size-9 place-items-center rounded-xl bg-blue-50 font-semibold text-blue-700 dark:bg-blue-500/15 dark:text-blue-300"
+                        >
+                          {Array.from(d.senderName || "?")[0]}
                         </div>
-                        <span className="text-[11px] text-zinc-400">
-                          #{d.id} ·{" "}
-                          {new Date(d.messageCreatedAt).toLocaleString("zh-CN", { hour12: false })}
+                        <h2 className="font-semibold">{d.senderName || "未知发送人"}</h2>
+                        <span className="text-sm text-zinc-500 dark:text-zinc-400">
+                          {d.chatType === "p2p" ? "单聊" : d.chatName}
                         </span>
-                      </div>
-
-                      <div className="mt-2.5 space-y-1 text-xs">
-                        {d.aiSummary && (
-                          <div>
-                            <span className="font-medium text-blue-600 dark:text-blue-400">
-                              AI 摘要：
-                            </span>
-                            <span>{d.aiSummary}</span>
-                          </div>
+                        {d.urgency === "high" && <Badge tone="high">高优先级</Badge>}
+                        {d.urgency === "low" && <Badge tone="neutral">低优先级</Badge>}
+                        {filled ? (
+                          <Badge tone="standby">待手动发送</Badge>
+                        ) : (
+                          (statusFilter === "all" || d.status !== "pending") && (
+                            <Badge
+                              tone={
+                                d.status === "sent"
+                                  ? "forwarded"
+                                  : d.status === "failed"
+                                    ? "failed"
+                                    : "neutral"
+                              }
+                            >
+                              {DRAFT_STATUS_LABELS[d.status]}
+                            </Badge>
+                          )
                         )}
-                        <div className="whitespace-pre-wrap rounded-lg bg-white p-2.5 text-zinc-700 dark:bg-zinc-900 dark:text-zinc-200">
-                          {d.originalText}
+                        {isSim && <Badge tone="dry_run">模拟演练</Badge>}
+                        {d.digestState === "queued" && <Badge tone="standby">待汇总</Badge>}
+                        {d.reactionSent && (
+                          <Badge tone="live">
+                            已回复 {getFeishuReactionPreset(d.reactionSent)?.label || d.reactionSent}
+                          </Badge>
+                        )}
+                      </div>
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                        #{d.id} ·{" "}
+                        {new Date(d.messageCreatedAt).toLocaleString("zh-CN", {
+                          month: "numeric",
+                          day: "numeric",
+                          hour: "2-digit",
+                          minute: "2-digit",
+                        })}
+                      </span>
+                    </div>
+
+                    <div className="mt-3 space-y-2 text-sm leading-relaxed">
+                      {d.aiSummary && (
+                        <p className="flex items-start gap-2 font-medium">
+                          <Sparkles className="mt-1 size-4 shrink-0 text-blue-600 dark:text-blue-400" />
+                          {d.aiSummary}
+                        </p>
+                      )}
+                      {d.aiSummary && d.originalText?.length > 150 ? (
+                        <details className="text-zinc-600 dark:text-zinc-400">
+                          <summary className="cursor-pointer text-xs">查看原消息</summary>
+                          <p className="mt-1.5 whitespace-pre-wrap">{d.originalText}</p>
+                        </details>
+                      ) : (
+                        d.originalText && (
+                          <p className="whitespace-pre-wrap text-zinc-600 dark:text-zinc-400">
+                            {d.originalText}
+                          </p>
+                        )
+                      )}
+                      {d.aiReason && (
+                        <details
+                          className="text-xs text-zinc-500 dark:text-zinc-400"
+                          open={!d.aiSummary || !d.originalText || d.aiReason.length <= 150}
+                        >
+                          <summary className="cursor-pointer">判断依据</summary>
+                          <p className="mt-1 whitespace-pre-wrap leading-relaxed">{d.aiReason}</p>
+                        </details>
+                      )}
+                      {d.errorMessage && (
+                        <p role="alert" className="text-rose-600 dark:text-rose-400">
+                          {d.errorMessage}
+                        </p>
+                      )}
+                    </div>
+
+                    {editable ? (
+                      <div className="mt-4">
+                        <div className="mb-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-zinc-500 dark:text-zinc-400">
+                          <label
+                            htmlFor={`reply-${d.id}`}
+                            className="font-medium text-zinc-700 dark:text-zinc-200"
+                          >
+                            回复草稿
+                          </label>
+                          {modified && (
+                            <button
+                              onClick={() => editReply(d, d.editedReply || d.suggestedReply)}
+                              className="inline-flex items-center gap-1 hover:text-blue-600"
+                            >
+                              <Undo2 className="size-3" />
+                              已修改 · 恢复原稿
+                            </button>
+                          )}
+                          {cfg?.appendAiGeneratedTag && (
+                            <span>发送时附加 {cfg.aiGeneratedTagText || DEFAULT_AI_GENERATED_TAG}</span>
+                          )}
                         </div>
-                        {d.aiReason && (
-                          <div className="text-[11px] text-zinc-500">依据：{d.aiReason}</div>
-                        )}
-                        {d.errorMessage && (
-                          <div className="text-rose-600 dark:text-rose-400">
-                            错误：{d.errorMessage}
-                          </div>
-                        )}
-                      </div>
-
-                      <div className="mt-3">
-                        <label className="mb-1 block text-[11px] font-medium text-zinc-500">
-                          {editable
-                            ? (config?.feishuCopilot.appendAiGeneratedTag ?? true)
-                              ? `建议回复草稿（可编辑，发送时自动附带 ${config?.feishuCopilot.aiGeneratedTagText || DEFAULT_AI_GENERATED_TAG}）`
-                              : "建议回复草稿（可编辑后以本人身份发送）"
-                            : "回复内容"}
-                        </label>
                         <textarea
                           rows={2}
-                          disabled={!editable}
+                          id={`reply-${d.id}`}
                           value={currentText}
-                          onChange={(e) => {
-                            dirtyEditIdsRef.current.add(d.id);
-                            setEditMap((prev) => ({ ...prev, [d.id]: e.target.value }));
-                          }}
-                          className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs outline-none focus:border-blue-500 disabled:opacity-65 dark:border-zinc-700 dark:bg-zinc-900"
+                          readOnly={busy !== null}
+                          aria-invalid={!currentText.trim()}
+                          onChange={(e) => editReply(d, e.target.value)}
+                          className="block w-full rounded-xl border border-zinc-200 bg-zinc-50 px-3 py-2.5 text-sm leading-relaxed outline-none focus:border-blue-500 focus:ring-2 focus:ring-blue-500/10 dark:border-zinc-700 dark:bg-zinc-950"
                         />
+                        {!currentText.trim() && (
+                          <p className="mt-1 text-xs text-rose-600 dark:text-rose-400">
+                            请输入回复内容后再发送。
+                          </p>
+                        )}
                       </div>
+                    ) : (
+                      currentText && (
+                        <p className="mt-3 whitespace-pre-wrap rounded-xl bg-zinc-50 p-3 text-sm dark:bg-zinc-950">
+                          {currentText}
+                        </p>
+                      )
+                    )}
+                    {filled && (
+                      <p role="status" className="mt-3 text-sm text-amber-700 dark:text-amber-300">
+                        已填入飞书网页版，请前往会话确认发送。完成后可将此条移至已忽略。
+                      </p>
+                    )}
+                    {editable && draftShortcuts(d)}
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex flex-wrap items-center gap-2 max-sm:[&>button]:px-2 max-sm:[&>button]:text-xs">
+                        {editable && (
+                          <>
+                            <button
+                              className={primaryButton}
+                              disabled={busy !== null || !currentText.trim()}
+                              onClick={() => void handleSendDraft(d, currentText)}
+                            >
+                              <Send className="size-4" />
+                              {busy === `send-${d.id}`
+                                ? "处理中…"
+                                : isSim
+                                  ? "确认发送（演练）"
+                                  : fillOnly
+                                    ? "填入飞书网页版"
+                                    : "确认以本人身份发送"}
+                            </button>
+                            <button
+                              className={secondaryButton}
+                              disabled={busy !== null}
+                              onClick={() => void dismissDraft(d.id)}
+                            >
+                              忽略
+                            </button>
+                            <button
+                              className={secondaryButton}
+                              aria-expanded={showTools}
+                              onClick={() => setOpenTools(showTools ? null : d.id)}
+                            >
+                              <MoreHorizontal className="size-4" />
+                              更多操作
+                            </button>
+                          </>
+                        )}
+                        {filled && (
+                          <button
+                            className={secondaryButton}
+                            disabled={busy !== null}
+                            onClick={() => void dismissDraft(d.id, true)}
+                          >
+                            移至已忽略
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-3 text-xs text-zinc-400">
+                        {d.cardMessageId && <span>卡片已推送</span>}
+                        {d.chatId.startsWith("oc_") && (
+                          <a
+                            href={`https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(d.chatId)}`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400"
+                          >
+                            打开飞书原对话
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
+                    </div>
 
-                      {editable && (
-                        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-violet-200/80 bg-violet-50/40 p-2 dark:border-violet-500/30 dark:bg-violet-500/10">
+                    {showTools && (
+                      <div className="mt-4 border-t border-zinc-100 pt-2 dark:border-zinc-800">
+                        <div className="mt-2.5 flex flex-wrap items-center gap-2 rounded-lg border border-blue-200/80 bg-blue-50/40 p-2 dark:border-blue-500/30 dark:bg-blue-500/10">
                           <select
-                            value={refineProjectMap[d.id] ?? "auto"}
+                            aria-label="改写参考工程"
+                            value={refineChoice(d.id)}
                             disabled={busy !== null}
                             onChange={(e) =>
                               setRefineProjectMap((prev) => ({
@@ -2287,18 +2145,22 @@ export function CopilotPage({
                                 [d.id]: e.target.value,
                               }))
                             }
-                            className="rounded-md border border-violet-200 bg-white px-2 py-1 text-xs outline-none disabled:opacity-50 dark:border-violet-500/30 dark:bg-zinc-900"
+                            className="min-w-0 max-w-full rounded-md border border-blue-200 bg-white px-2 py-1 text-xs outline-none disabled:opacity-50 dark:border-blue-500/30 dark:bg-zinc-900"
                           >
-                            <option value="auto">自动判断（追问 / 换工程）</option>
+                            {allowAutoInvestigation && (
+                              <option value="auto">自动判断（追问 / 换工程）</option>
+                            )}
                             <option value="none">不查工程（仅按指示改写）</option>
                             {localProjects.map((p) => (
                               <option key={p.id} value={`project:${p.id}`}>
-                                📁 {p.name}
+                                {p.name}
                               </option>
                             ))}
                           </select>
                           <input
                             type="text"
+                            id={"refine-" + d.id}
+                            aria-label="补充改写指示"
                             value={refineInputMap[d.id] ?? ""}
                             disabled={busy !== null}
                             onChange={(e) =>
@@ -2308,342 +2170,331 @@ export function CopilotPage({
                               }))
                             }
                             onKeyDown={(e) => {
-                              if (e.key === "Enter" && !e.shiftKey) {
+                              if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey && !busy) {
                                 e.preventDefault();
                                 void handleRefineDraft(d);
                               }
                             }}
-                            placeholder="对结果不满意？补充指示继续推进（如：找错工程了，查下 Client_Demo / 别问对方要脚本）..."
-                            className="min-w-[220px] flex-1 rounded-md border border-violet-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-violet-400 disabled:opacity-50 dark:border-violet-500/30 dark:bg-zinc-900"
+                            placeholder="补充指示，或选择工程重新排查"
+                            className="min-w-0 basis-48 flex-1 rounded-md border border-blue-200 bg-white px-2.5 py-1 text-xs outline-none focus:border-blue-400 disabled:opacity-50 dark:border-blue-500/30 dark:bg-zinc-900"
                           />
                           <button
                             type="button"
                             disabled={busy !== null}
                             onClick={() => void handleRefineDraft(d)}
-                            className="inline-flex items-center gap-1 rounded-md bg-violet-600 px-3 py-1 text-xs font-semibold text-white hover:bg-violet-700 disabled:opacity-50"
+                            className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                           >
-                            {busy === `refine-${d.id}` ? "推进中..." : "💬 继续推进"}
+                            {busy === `refine-${d.id}` ? "处理中…" : "继续追问"}
                           </button>
                         </div>
-                      )}
-
-                      {editable && (
-                        <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                          <span className="text-[11px] text-zinc-500">快捷表情回复：</span>
-                          {(() => {
-                            const rec = d.suggestedReaction
-                              ? getFeishuReactionPreset(d.suggestedReaction)
-                              : null;
-                            const quickList = [
-                              ...(rec ? [rec] : []),
-                              ...FEISHU_REACTION_PRESETS.filter(
-                                (p) =>
-                                  ["THUMBSUP", "Get", "OK", "OnIt", "THANKS", "APPLAUSE"].includes(
-                                    p.emojiType,
-                                  ) && p.emojiType !== rec?.emojiType,
-                              ).slice(0, rec ? 5 : 6),
-                            ];
-                            return quickList.map((p) => {
-                              const isRec = p.emojiType === rec?.emojiType;
-                              return (
+                        {draftShortcuts(d, true)}
+                        <div className="mt-3 flex flex-wrap gap-2">
+                          {enableLinkResolution && /https?:\/\//i.test(d.originalText) && (
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() =>
+                                void handleResolveDraftLinks(d, d.aiReason.includes("🔗 已解析"))
+                              }
+                              className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
+                            >
+                              {busy === `links-${d.id}`
+                                ? "Agent 解析中..."
+                                : d.aiReason.includes("🔗 已解析")
+                                  ? "刷新链接解析"
+                                  : "Agent 解析链接"}
+                            </button>
+                          )}
+                          {actionPlansEnabled &&
+                            (/https?:\/\/[^\s]*\/(?:base|sheets|docx|wiki|task|approval)\//i.test(
+                              d.originalText,
+                            ) ||
+                              /资产盘点|资产台账|更新状态|填表|多维表格|电子表格|飞书表格|台账|第\s*[一二三四五六七八九十\d]+\s*列/i.test(
+                                d.originalText,
+                              )) && (
+                              <div className="flex flex-wrap items-center gap-2">
                                 <button
-                                  key={p.emojiType}
                                   type="button"
-                                  disabled={busy !== null}
-                                  onClick={() => void handleReactDraft(d, p.emojiType)}
-                                  title={`${p.label}（${p.emojiType}）：${p.usage}`}
-                                  className={`inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-[11px] font-medium transition-colors disabled:opacity-50 ${
-                                    isRec
-                                      ? "border border-emerald-300 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/40 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
-                                      : "border border-zinc-200 bg-white text-zinc-700 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                                  }`}
+                                  disabled={busy !== null || requiresConfirmationPolicy}
+                                  aria-describedby={
+                                    requiresConfirmationPolicy ? `action-policy-${d.id}` : undefined
+                                  }
+                                  onClick={() => void handleDispatchDraftActionPlan(d)}
+                                  className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100 disabled:opacity-50 dark:border-teal-500/30 dark:bg-teal-500/15 dark:text-teal-300 dark:hover:bg-teal-500/25"
                                 >
-                                  <span>{p.emoji}</span>
-                                  <span>{isRec ? `推荐 · ${p.label}` : p.label}</span>
+                                  <Bot className="h-3.5 w-3.5" />
+                                  {busy === `action-${d.id}`
+                                    ? "派发中…"
+                                    : autonomousActions
+                                      ? "Agent 自主执行（可能直接写入）"
+                                      : "Agent 拟定代写方案"}
                                 </button>
-                              );
-                            });
-                          })()}
-                        </div>
-                      )}
-
-                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-                        <div className="flex flex-wrap gap-2">
-                          {editable && (
+                                {requiresConfirmationPolicy && (
+                                  <p
+                                    className="text-xs text-amber-700 dark:text-amber-300"
+                                    id={`action-policy-${d.id}`}
+                                  >
+                                    办公模式仅支持先拟定方案。请在研发模式的「AI 任务 →
+                                    执行策略」中切换为「写入前确认」。
+                                  </p>
+                                )}
+                              </div>
+                            )}
+                          {enableQuickNetworkProbe &&
+                            /\b(?:ping|mtr|tracert|nslookup|dns)\b|丢包|延迟|解析|接口|502|503|504|通不通/i.test(
+                              `${d.originalText} ${d.aiSummary}`,
+                            ) && (
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleProbeDraft(d)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
+                              >
+                                {busy === `probe-${d.id}` ? "探测中..." : "只读网络自检"}
+                              </button>
+                            )}
+                          {isDeveloperMode && (
                             <>
                               <button
                                 type="button"
                                 disabled={busy !== null}
-                                onClick={() => void handleSendDraft(d)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                                onClick={() => void handleInvestigateDraft(d)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
                               >
-                                <Send className="h-3.5 w-3.5" />
-                                {isSim ? "确认发送（演练）" : "确认以本人身份发送"}
+                                <Code2 className="h-3.5 w-3.5" />
+                                {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
                               </button>
                               <button
                                 type="button"
                                 disabled={busy !== null}
-                                onClick={() => void handleRegenerate(d.id, "concise")}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                                onClick={() => void handleDispatchDraftToAi(d)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
                               >
-                                ⚡ 更简短
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => void handleRegenerate(d.id, "polite")}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
-                              >
-                                🤝 更委婉
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => void handleRegenerate(d.id, "defer")}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
-                              >
-                                ⏰ 稍后处理
-                              </button>
-                              {enableLinkResolution && /https?:\/\//i.test(d.originalText) && (
-                                <button
-                                  type="button"
-                                  disabled={busy !== null}
-                                  onClick={() =>
-                                    void handleResolveDraftLinks(
-                                      d,
-                                      d.aiReason.includes("🔗 已解析"),
-                                    )
-                                  }
-                                  className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
-                                >
-                                  {busy === `links-${d.id}`
-                                    ? "Agent 解析中..."
-                                    : d.aiReason.includes("🔗 已解析")
-                                      ? "🔗 刷新链接解析"
-                                      : "🔗 Agent 解析链接"}
-                                </button>
-                              )}
-                              {config?.aiCommand?.enabled !== false &&
-                                config?.aiCommand?.allowExternalActionExecution !== false &&
-                                (/https?:\/\/[^\s]*\/(?:base|sheets|docx|wiki|task|approval)\//i.test(
-                                  d.originalText,
-                                ) ||
-                                  /资产盘点|资产台账|更新状态|填表|多维表格|电子表格|飞书表格|台账|第\s*[一二三四五六七八九十\d]+\s*列/i.test(
-                                    d.originalText,
-                                  )) && (
-                                  <button
-                                    type="button"
-                                    disabled={busy !== null}
-                                    onClick={() => void handleDispatchDraftActionPlan(d)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-teal-200 bg-teal-50 px-2.5 py-1.5 text-xs font-medium text-teal-800 hover:bg-teal-100 disabled:opacity-50 dark:border-teal-500/30 dark:bg-teal-500/15 dark:text-teal-300 dark:hover:bg-teal-500/25"
-                                  >
-                                    <Bot className="h-3.5 w-3.5" />
-                                    {busy === `action-${d.id}`
-                                      ? "拟定方案中..."
-                                      : "Agent 拟定代写方案"}
-                                  </button>
-                                )}
-                              {enableQuickNetworkProbe &&
-                                /\b(?:ping|mtr|tracert|nslookup|dns)\b|丢包|延迟|解析|接口|502|503|504|通不通/i.test(
-                                  `${d.originalText} ${d.aiSummary}`,
-                                ) && (
-                                  <button
-                                    type="button"
-                                    disabled={busy !== null}
-                                    onClick={() => void handleProbeDraft(d)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
-                                  >
-                                    {busy === `probe-${d.id}` ? "探测中..." : "🧪 只读网络自检"}
-                                  </button>
-                                )}
-                              {isDeveloperMode && (
-                                <>
-                                  <button
-                                    type="button"
-                                    disabled={busy !== null}
-                                    onClick={() => void handleInvestigateDraft(d)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
-                                  >
-                                    <Code2 className="h-3.5 w-3.5" />
-                                    {busy === `inv-${d.id}` ? "排查中..." : "AI 查本地工程"}
-                                  </button>
-                                  <button
-                                    type="button"
-                                    disabled={busy !== null}
-                                    onClick={() => void handleDispatchDraftToAi(d)}
-                                    className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1.5 text-xs font-medium text-emerald-700 hover:bg-emerald-100 disabled:opacity-50 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
-                                  >
-                                    <Terminal className="h-3.5 w-3.5" />
-                                    {busy === `aicmd-${d.id}` ? "派发中..." : "/ai 直接修复"}
-                                  </button>
-                                </>
-                              )}
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() => void dismissDraft(d.id)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1.5 text-xs font-medium text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
-                              >
-                                <XCircle className="h-3.5 w-3.5" />
-                                忽略
+                                <Terminal className="h-3.5 w-3.5" />
+                                {busy === `aicmd-${d.id}` ? "派发中..." : "/ai 直接修复"}
                               </button>
                             </>
-                          )}
-                        </div>
-                        <div className="flex items-center gap-3 text-[11px] text-zinc-400">
-                          {d.cardMessageId && <span>卡片已推送</span>}
-                          {d.chatId.startsWith("oc_") && (
-                            <a
-                              href={`https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(d.chatId)}`}
-                              target="_blank"
-                              rel="noopener noreferrer"
-                              className="inline-flex items-center gap-1 text-blue-600 hover:underline dark:text-blue-400"
-                            >
-                              打开飞书原对话
-                              <ExternalLink className="h-3 w-3" />
-                            </a>
                           )}
                         </div>
                       </div>
-
-                      {linkResolveMap[d.id] && (
-                        <div className="mt-3 space-y-2 rounded-lg border border-sky-200/80 bg-sky-50/40 p-3 text-xs dark:border-sky-500/30 dark:bg-sky-500/10">
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <span className="font-semibold text-sky-900 dark:text-sky-200">
-                              🔗 本地 Agent 链接解析结果（{linkResolveMap[d.id].engineUsed}）
+                    )}
+                    {linkResolveMap[d.id] && (
+                      <div className="mt-3 space-y-2 rounded-lg border border-sky-200/80 bg-sky-50/40 p-3 text-xs dark:border-sky-500/30 dark:bg-sky-500/10">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-semibold text-sky-900 dark:text-sky-200">
+                            🔗 本地 Agent 链接解析结果（{linkResolveMap[d.id].engineUsed}）
+                          </span>
+                          {linkResolveMap[d.id].error && (
+                            <span className="text-xs text-rose-600 dark:text-rose-400">
+                              {linkResolveMap[d.id].error}
                             </span>
-                            {linkResolveMap[d.id].error && (
-                              <span className="text-[11px] text-rose-600 dark:text-rose-400">
-                                {linkResolveMap[d.id].error}
-                              </span>
-                            )}
-                          </div>
-                          {linkResolveMap[d.id].results.map((item) => (
-                            <div
-                              key={item.normalizedUrl || item.url}
-                              className="space-y-1 rounded-md border border-sky-200/70 bg-white/80 p-2.5 dark:border-sky-500/20 dark:bg-zinc-900/60"
-                            >
-                              <div className="flex flex-wrap items-center gap-2">
-                                <span className="font-semibold text-zinc-800 dark:text-zinc-100">
-                                  {item.title || item.sourceType || "链接内容"}
-                                </span>
-                                {item.sourceType && <Badge tone="neutral">{item.sourceType}</Badge>}
-                                {item.toolUsed && <Badge tone="live">{item.toolUsed}</Badge>}
-                                {item.cached && <Badge tone="standby">缓存命中</Badge>}
-                                {!item.ok && <Badge tone="error">未解析</Badge>}
-                              </div>
-                              <div className="truncate font-mono text-[11px] text-zinc-400">
-                                {item.url}
-                              </div>
-                              {item.ok ? (
-                                <>
-                                  {item.summary && (
-                                    <p className="leading-relaxed text-zinc-700 dark:text-zinc-300">
-                                      {item.summary}
-                                    </p>
-                                  )}
-                                  {item.keyPoints.length > 0 && (
-                                    <ul className="list-disc space-y-0.5 pl-4 text-[11px] text-zinc-600 dark:text-zinc-400">
-                                      {item.keyPoints.map((kp, i) => (
-                                        <li key={i}>{kp}</li>
-                                      ))}
-                                    </ul>
-                                  )}
-                                  {item.actionItems.length > 0 && (
-                                    <div className="text-[11px] font-medium text-amber-700 dark:text-amber-300">
-                                      待确认：{item.actionItems.join("；")}
-                                    </div>
-                                  )}
-                                </>
-                              ) : (
-                                <div className="text-[11px] text-rose-600 dark:text-rose-400">
-                                  原因：{item.error || "无可用内容"}
-                                </div>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {investigateMap[d.id] && (
-                        <div className="mt-3 space-y-2 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 text-xs dark:border-indigo-500/30 dark:bg-indigo-500/10">
-                          {!investigateMap[d.id].ok ? (
-                            <div className="text-rose-600 dark:text-rose-400">
-                              排查失败：{investigateMap[d.id].error}
-                            </div>
-                          ) : (
-                            <>
-                              <div className="flex flex-wrap items-center justify-between gap-2">
-                                <span className="font-semibold text-indigo-900 dark:text-indigo-200">
-                                  🔍 {investigateMap[d.id].summary}
-                                </span>
-                                {investigateMap[d.id].suggestedReply && editable && (
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      dirtyEditIdsRef.current.add(d.id);
-                                      setEditMap((prev) => ({
-                                        ...prev,
-                                        [d.id]: investigateMap[d.id].suggestedReply,
-                                      }));
-                                      onToast("已将排查建议填入回复框", "ok");
-                                    }}
-                                    className="rounded bg-indigo-600 px-2 py-0.5 text-[11px] font-medium text-white hover:bg-indigo-700"
-                                  >
-                                    填入回复框
-                                  </button>
-                                )}
-                              </div>
-                              <div className="whitespace-pre-wrap text-[11px] text-zinc-700 dark:text-zinc-200">
-                                {investigateMap[d.id].analysis}
-                              </div>
-                              {investigateMap[d.id].locations.length > 0 && (
-                                <div className="flex flex-wrap gap-1.5">
-                                  {investigateMap[d.id].locations.map((loc, idx) => (
-                                    <button
-                                      key={`${loc.absPath}-${loc.line}-${idx}`}
-                                      type="button"
-                                      onClick={() =>
-                                        void api
-                                          .openProjectInEditor({
-                                            absPath: loc.absPath,
-                                            line: loc.line,
-                                            editor: "vscode",
-                                          })
-                                          .then(() =>
-                                            onToast(
-                                              `已在 VS Code 打开 ${loc.relPath}:${loc.line}`,
-                                              "ok",
-                                            ),
-                                          )
-                                          .catch((err) =>
-                                            onToast(
-                                              err instanceof Error ? err.message : String(err),
-                                              "err",
-                                            ),
-                                          )
-                                      }
-                                      className="inline-flex items-center gap-1 rounded bg-blue-600 px-2 py-0.5 font-mono text-[11px] font-medium text-white hover:bg-blue-700"
-                                    >
-                                      <Code2 className="h-3 w-3" />
-                                      {loc.project}/{loc.relPath}:{loc.line}
-                                    </button>
-                                  ))}
-                                </div>
-                              )}
-                            </>
                           )}
                         </div>
-                      )}
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        )}
-      </div>
+                        {linkResolveMap[d.id].results.map((item) => (
+                          <div
+                            key={item.normalizedUrl || item.url}
+                            className="space-y-1 rounded-md border border-sky-200/70 bg-white/80 p-2.5 dark:border-sky-500/20 dark:bg-zinc-900/60"
+                          >
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-zinc-800 dark:text-zinc-100">
+                                {item.title || item.sourceType || "链接内容"}
+                              </span>
+                              {item.sourceType && <Badge tone="neutral">{item.sourceType}</Badge>}
+                              {item.toolUsed && <Badge tone="live">{item.toolUsed}</Badge>}
+                              {item.cached && <Badge tone="standby">缓存命中</Badge>}
+                              {!item.ok && <Badge tone="error">未解析</Badge>}
+                            </div>
+                            <div className="truncate font-mono text-xs text-zinc-400">{item.url}</div>
+                            {item.ok ? (
+                              <>
+                                {item.summary && (
+                                  <p className="leading-relaxed text-zinc-700 dark:text-zinc-300">
+                                    {item.summary}
+                                  </p>
+                                )}
+                                {item.keyPoints.length > 0 && (
+                                  <ul className="list-disc space-y-0.5 pl-4 text-xs text-zinc-600 dark:text-zinc-400">
+                                    {item.keyPoints.map((kp, i) => (
+                                      <li key={i}>{kp}</li>
+                                    ))}
+                                  </ul>
+                                )}
+                                {item.actionItems.length > 0 && (
+                                  <div className="text-xs font-medium text-amber-700 dark:text-amber-300">
+                                    待确认：{item.actionItems.join("；")}
+                                  </div>
+                                )}
+                              </>
+                            ) : (
+                              <div className="text-xs text-rose-600 dark:text-rose-400">
+                                原因：{item.error || "无可用内容"}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
 
+                    {investigateMap[d.id] && (
+                      <div className="mt-3 space-y-2 rounded-lg border border-indigo-200/80 bg-indigo-50/40 p-3 text-xs dark:border-indigo-500/30 dark:bg-indigo-500/10">
+                        {!investigateMap[d.id].ok ? (
+                          <div className="text-rose-600 dark:text-rose-400">
+                            排查失败：{investigateMap[d.id].error}
+                          </div>
+                        ) : (
+                          <>
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <span className="font-semibold text-indigo-900 dark:text-indigo-200">
+                                🔍 {investigateMap[d.id].summary}
+                              </span>
+                              {investigateMap[d.id].suggestedReply && editable && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    editReply(d, investigateMap[d.id].suggestedReply);
+                                    onToast("已将排查建议填入回复框", "ok");
+                                  }}
+                                  className="rounded bg-indigo-600 px-2 py-0.5 text-xs font-medium text-white hover:bg-indigo-700"
+                                >
+                                  填入回复框
+                                </button>
+                              )}
+                            </div>
+                            <div className="whitespace-pre-wrap text-xs text-zinc-700 dark:text-zinc-200">
+                              {investigateMap[d.id].analysis}
+                            </div>
+                            {investigateMap[d.id].locations.length > 0 && (
+                              <div className="flex flex-wrap gap-1.5">
+                                {investigateMap[d.id].locations.map((loc, idx) => (
+                                  <button
+                                    key={`${loc.absPath}-${loc.line}-${idx}`}
+                                    type="button"
+                                    onClick={() =>
+                                      void api
+                                        .openProjectInEditor({
+                                          absPath: loc.absPath,
+                                          line: loc.line,
+                                          editor: "vscode",
+                                        })
+                                        .then(() =>
+                                          onToast(`已在 VS Code 打开 ${loc.relPath}:${loc.line}`, "ok"),
+                                        )
+                                        .catch((err) =>
+                                          onToast(err instanceof Error ? err.message : String(err), "err"),
+                                        )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded bg-blue-600 px-2 py-0.5 font-mono text-xs font-medium text-white hover:bg-blue-700"
+                                  >
+                                    <Code2 className="h-3 w-3" />
+                                    {loc.project}/{loc.relPath}:{loc.line}
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </>
+                        )}
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+              {drafts.length === 50 && (
+                <p className="text-center text-xs text-zinc-500">
+                  已显示 {drafts.length} 条草稿，可使用搜索缩小范围。
+                </p>
+              )}
+            </div>
+          )}
+          <details className="text-sm text-zinc-500 dark:text-zinc-400">
+            <summary className="cursor-pointer">保留与清理</summary>
+            <div className="mt-2 flex flex-wrap items-center gap-2">
+              <span>
+                {cfg?.draftRetentionHours
+                  ? `已处理保留 ${cfg.draftRetentionHours} 小时，待确认与失败保留 ${cfg.pendingDraftRetentionHours ?? 72} 小时`
+                  : "已关闭自动清理"}
+              </span>
+              {(config?.feishuCopilot.draftRetentionHours ?? 24) > 0 && (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => void handlePruneDrafts()}
+                  className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-blue-300 hover:text-blue-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-blue-500/50 dark:hover:text-blue-400"
+                >
+                  <Clock className="h-3 w-3" />
+                  清理过期
+                </button>
+              )}
+              {(counts?.total ?? 0) > 0 && (
+                <button
+                  type="button"
+                  disabled={busy !== null}
+                  onClick={() => setConfirmAction("clear-drafts")}
+                  className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
+                >
+                  <Trash2 className="h-3 w-3" />
+                  清空全部草稿
+                </button>
+              )}
+            </div>
+          </details>
+        </>
+      )}
+      {pendingReaction && (
+        <div className="fixed inset-x-3 bottom-4 z-40 mx-auto flex w-fit max-w-[calc(100%-1.5rem)] items-center gap-3 rounded-xl bg-zinc-900 px-4 py-2 text-sm text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-900">
+          <span role="status">
+            {seconds} 秒后向「
+            {pendingReaction.draft.chatName || pendingReaction.draft.senderName || "原会话"}」发送表情{" "}
+            {getFeishuReactionPreset(pendingReaction.emoji)?.emoji}
+          </span>
+          <button
+            className="shrink-0 rounded-lg border border-current px-3 py-1.5 font-medium"
+            onClick={cancelReaction}
+          >
+            撤销发送
+          </button>
+        </div>
+      )}
+      {draftConfirm && (
+        <ConfirmDialog
+          open
+          title={draftConfirm.kind === "rewrite" ? "覆盖手动编辑的草稿？" : "确认回复表情？"}
+          description={
+            draftConfirm.kind === "rewrite"
+              ? "AI 将重新生成回复并更新飞书卡片，当前手动编辑的文字会被替换。"
+              : (draftConfirm.reaction.draft.feishuMessageId.startsWith("sim_")
+                  ? "这是模拟草稿，演练后将标为已处理。"
+                  : `表情会直接发到「${draftConfirm.reaction.draft.chatName || draftConfirm.reaction.draft.senderName || "原会话"}」并标记为已发送。${fillOnly ? "网页版仅填入设置只适用于文字回复。" : ""}`) +
+                (draftConfirm.edited ? "手动编辑的文字不会发送，也不会保留。" : "")
+          }
+          confirmLabel={
+            draftConfirm.kind === "rewrite"
+              ? "确认改写"
+              : "确认回复 " + getFeishuReactionPreset(draftConfirm.reaction.emoji)?.emoji
+          }
+          busy={busy !== null}
+          danger={false}
+          onCancel={() => setDraftConfirm(null)}
+          onConfirm={() => {
+            const draft =
+              draftConfirm.kind === "rewrite" ? draftConfirm.draft : draftConfirm.reaction.draft;
+            const current = drafts.find(
+              (item) => item.id === draft.id && item.feishuMessageId === draft.feishuMessageId,
+            );
+            setDraftConfirm(null);
+            if (
+              !loaded ||
+              !current ||
+              !["pending", "failed"].includes(current.status) ||
+              current.replyMessageId.startsWith("web_fill_")
+            ) {
+              onToast("草稿状态已变化，请重新检查。", "err");
+              return;
+            }
+            if (draftConfirm.kind === "rewrite") void handleRegenerate(draft.id, draftConfirm.style);
+            else scheduleReaction(draftConfirm.reaction);
+          }}
+        />
+      )}
       <ConfirmDialog
         open={confirmAction !== null}
         title={confirmAction === "logout" ? "退出飞书用户态授权？" : "清空全部副驾草稿？"}

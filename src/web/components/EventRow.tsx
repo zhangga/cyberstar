@@ -9,14 +9,14 @@ function fmtTime(iso: string): string {
 
 export function EventRow({ item }: { item: EventRecord }) {
   return (
-    <div className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3.5 dark:border-zinc-800 dark:bg-zinc-900/60">
+    <div className="border-zinc-200 py-3.5 [overflow-wrap:anywhere] dark:border-zinc-700">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
           <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
             {item.sender}
             {item.subtitle ? ` · ${item.subtitle}` : ""}
           </span>
-          <Badge tone="neutral">{item.source === "simulator" ? "模拟" : item.source}</Badge>
+          <Badge tone="neutral">{item.source === "simulator" ? "模拟" : item.source === "mac_wechat" ? "微信通知" : item.source}</Badge>
           {item.urgency === "high" && <Badge tone="high">高优</Badge>}
         </div>
         <div className="flex items-center gap-2">

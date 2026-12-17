@@ -13,7 +13,9 @@ import {
   Send,
   ShieldCheck,
   Square,
-  Terminal,
+  Search,
+  Plus,
+  ListChecks,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -28,7 +30,9 @@ import type {
   LocalProjectRecord,
   SafeAppConfig,
 } from "../../shared/schemas.js";
+import { AI_COMMAND_FILTERS } from "../../shared/aiCommandFilters.js";
 import { api } from "../lib/api";
+import { focusSetting } from "../lib/settingsSearch";
 import { Badge, Switch } from "../components/Badge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -40,33 +44,80 @@ const STATUS_META: Record<string, { label: string; tone: string }> = {
   executing: { label: "动作执行中", tone: "standby" },
   committed: { label: "已提交", tone: "live" },
   completed: { label: "已完成", tone: "forwarded" },
-  reverted: { label: "已撤销", tone: "filtered" },
+  reverted: { label: "已回退", tone: "filtered" },
   cancelled: { label: "已取消", tone: "filtered" },
   failed: { label: "失败", tone: "failed" },
 };
 
 const ENGINE_LABELS: Record<AiCommandEngine, string> = {
-  codex_cli: "Codex CLI (codex exec)",
-  agy_cli: "Antigravity CLI (agy)",
+  codex_cli: "Codex CLI",
+  agy_cli: "Antigravity CLI",
   openai_tools: "OpenAI API + 本地工具",
 };
+
+const filters = [{ status: "all", count: "total" }, ...AI_COMMAND_FILTERS] as const;
+const sections = [
+  { id: "history", label: "任务记录", Icon: ListChecks },
+  { id: "new", label: "新建任务", Icon: Plus },
+  { id: "config", label: "执行策略", Icon: ShieldCheck },
+] as const;
+
+function getLocation() {
+  const hash = location.hash.slice(1);
+  const field = /^config\/(\w+)$/.exec(hash)?.[1];
+  const section = field ? "config" : sections.find((tab) => tab.id === hash)?.id ?? "history";
+  const commandId = /^command-\d+$/.test(hash) ? Number(hash.slice(8)) : null;
+  const statusFilter =
+    hash === "pending" ? "awaiting_confirm" : hash === "active" || Object.hasOwn(STATUS_META, hash) ? hash : "all";
+  return { section, statusFilter, commandId, field };
+}
+
+function replyFor(cmd: AiCommandRecord) {
+  return (
+    cmd.suggestedChatReply ||
+    (cmd.commitHash ? `${cmd.summary || "问题已修复"}（已提交 ${cmd.commitHash}）。` : cmd.summary)
+  );
+}
+
+function clearEdit(id: number) {
+  return (prev: Record<number, string>) => {
+    const next = { ...prev };
+    delete next[id];
+    return next;
+  };
+}
 
 export function AiCommandPage({
   config,
   refreshSignal,
+  contextSignal = 0,
   onReloadApp,
   onToast,
 }: {
   config: SafeAppConfig | null;
   refreshSignal: number;
+  contextSignal?: number;
   onReloadApp: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [commands, setCommands] = useState<AiCommandRecord[]>([]);
-  const [counts, setCounts] = useState<AiCommandCounts | null>(null);
+  const [results, setResults] = useState<{ counts: AiCommandCounts; totalAll: number; query: string }>();
   const [projects, setProjects] = useState<LocalProjectRecord[]>([]);
   const [recentDrafts, setRecentDrafts] = useState<CopilotDraftRecord[]>([]);
-  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [route, setLocation] = useState(getLocation);
+  const { section, statusFilter, commandId, field } = route;
+  const [search, setSearch] = useState("");
+  const [query, setQuery] = useState("");
+  const [loadedKey, setLoadedKey] = useState("");
+  const [loadError, setLoadError] = useState("");
+  const [configDirty, setConfigDirty] = useState(false);
+  const [contextRefresh, setContextRefresh] = useState(0);
+  const revision = useRef(0);
+  const loadKey = JSON.stringify([statusFilter, commandId, query]);
+  const loaded = loadedKey === loadKey && query === search.trim();
+  const counts = search.trim() === results?.query ? results.counts : null;
+  const selectedFilter = filters.find(filter => filter.status === statusFilter);
+  const selectedCount = selectedFilter && counts ? counts[selectedFilter.count] : undefined;
   const [expandedDiff, setExpandedDiff] = useState<Record<number, boolean>>({});
   const [commitMsgMap, setCommitMsgMap] = useState<Record<number, string>>({});
   const [actionNoteMap, setActionNoteMap] = useState<Record<number, string>>({});
@@ -80,9 +131,6 @@ export function AiCommandPage({
     | { type: "execute-action"; cmd: AiCommandRecord }
     | { type: "revert"; cmd: AiCommandRecord }
   >(null);
-  const dirtyCommitIdsRef = useRef<Set<number>>(new Set());
-  const dirtyActionNoteIdsRef = useRef<Set<number>>(new Set());
-  const dirtyReplyIdsRef = useRef<Set<number>>(new Set());
 
   // Manual trigger / test form
   const [cmdText, setCmdText] = useState("");
@@ -96,8 +144,7 @@ export function AiCommandPage({
   const [prefix, setPrefix] = useState("/ai");
   const [engine, setEngine] = useState<AiCommandEngine>("codex_cli");
   const [commitMode, setCommitMode] = useState<AiCommandCommitMode>("confirm_before_commit");
-  const [executionPolicy, setExecutionPolicy] =
-    useState<AiCommandExecutionPolicy>("confirm_before_write");
+  const [executionPolicy, setExecutionPolicy] = useState<AiCommandExecutionPolicy>("confirm_before_write");
   const [enableFullLocalCapabilities, setEnableFullLocalCapabilities] = useState(true);
   const [allowDirectCommitKeyword, setAllowDirectCommitKeyword] = useState(false);
   const [allowExternalActionExecution, setAllowExternalActionExecution] = useState(true);
@@ -109,9 +156,14 @@ export function AiCommandPage({
   const [extraSystemPrompt, setExtraSystemPrompt] = useState("");
 
   useEffect(() => {
+    if (field) focusSetting(`aiCommand.${field}`);
+  }, [route, field]);
+
+  useEffect(() => {
     if (!config?.aiCommand) return;
     const c = config.aiCommand;
     setEnabled(c.enabled);
+    if (configDirty) return;
     setPrefix(c.prefix || "/ai");
     setEngine(c.engine);
     setCommitMode(c.commitMode);
@@ -125,72 +177,96 @@ export function AiCommandPage({
     setCodexModel(c.codexModel);
     setAgyModel(c.agyModel);
     setExtraSystemPrompt(c.extraSystemPrompt);
-  }, [config]);
+  }, [config, configDirty]);
+
+  const unsaved = Boolean(
+    cmdText ||
+      configDirty ||
+      Object.keys(commitMsgMap).length ||
+      Object.keys(actionNoteMap).length ||
+      Object.keys(replyTextMap).length ||
+      Object.values(followupTextMap).some(Boolean),
+  );
+
+  useEffect(() => {
+    const navigate = () => {
+      const next = getLocation();
+      setLocation(next);
+      if (next.section !== "history" || next.commandId) {
+        setSearch("");
+        setQuery("");
+      }
+    };
+    window.addEventListener("hashchange", navigate);
+    window.addEventListener("popstate", navigate);
+    return () => {
+      window.removeEventListener("hashchange", navigate);
+      window.removeEventListener("popstate", navigate);
+    };
+  }, []);
+
+  function show(hash: string) {
+    const previous = location.href;
+    if (location.hash !== "#" + hash) history.pushState(null, "", "#" + hash);
+    window.dispatchEvent(new HashChangeEvent("hashchange", { oldURL: previous, newURL: location.href }));
+    window.scrollTo(0, 0);
+  }
+
+  useEffect(() => {
+    if (section !== "new") return;
+    let active = true;
+    void Promise.all([api.listLocalProjects(), api.listCopilotDrafts({ limit: 10 })])
+      .then(([projectList, draftList]) => {
+        if (!active) return;
+        setProjects(projectList.items);
+        setRecentDrafts(draftList.items);
+      })
+      .catch((err) => {
+        if (active) onToast(err instanceof Error ? err.message : String(err), "err");
+      });
+    return () => {
+      active = false;
+    };
+  }, [section, contextRefresh, contextSignal, refreshSignal, onToast]);
+
+  const missingProject = selectedTaskMode !== "action" && selectedProjectId > 0 &&
+    !projects.some(p => p.id === selectedProjectId);
+  const missingDraft = selectedDraftId > 0 && !recentDrafts.some(d => d.id === selectedDraftId);
+
+  useEffect(() => {
+    const timer = window.setTimeout(() => setQuery(search.trim()), 220);
+    return () => window.clearTimeout(timer);
+  }, [search]);
 
   const loadData = useCallback(async () => {
+    const id = ++revision.current;
     try {
-      const [cmdRes, projRes, draftRes] = await Promise.all([
-        api.listAiCommands({ status: statusFilter, limit: 50 }),
-        api.listLocalProjects(),
-        api.listCopilotDrafts({ limit: 10 }),
-      ]);
-      setCommands(cmdRes.items);
-      setCounts(cmdRes.counts);
-      setProjects(projRes.items);
-      setRecentDrafts(draftRes.items);
-      const liveIds = new Set<number>(cmdRes.items.map((item) => item.id));
-      setCommitMsgMap((prev) => {
-        const next: Record<number, string> = {};
-        for (const item of cmdRes.items) {
-          if (dirtyCommitIdsRef.current.has(item.id) && item.id in prev) {
-            next[item.id] = prev[item.id];
-          } else if (item.commitMessage) {
-            next[item.id] = item.commitMessage;
-          }
-        }
-        for (const id of Array.from(dirtyCommitIdsRef.current)) {
-          if (!liveIds.has(id)) dirtyCommitIdsRef.current.delete(id);
-        }
-        return next;
+      const { items, counts, totalAll } = await api.listAiCommands({
+        status: statusFilter,
+        search: query,
+        limit: 50,
       });
-      setActionNoteMap((prev) => {
-        const next: Record<number, string> = {};
-        for (const item of cmdRes.items) {
-          if (dirtyActionNoteIdsRef.current.has(item.id) && item.id in prev) {
-            next[item.id] = prev[item.id];
-          } else if (item.actionUserNote) {
-            next[item.id] = item.actionUserNote;
-          }
-        }
-        for (const id of Array.from(dirtyActionNoteIdsRef.current)) {
-          if (!liveIds.has(id)) dirtyActionNoteIdsRef.current.delete(id);
-        }
-        return next;
-      });
-      setReplyTextMap((prev) => {
-        const next: Record<number, string> = {};
-        for (const item of cmdRes.items) {
-          if (dirtyReplyIdsRef.current.has(item.id) && item.id in prev) {
-            next[item.id] = prev[item.id];
-          } else {
-            const fallback =
-              item.suggestedChatReply ||
-              (item.commitHash
-                ? `${item.summary || "问题已修复"}（已提交 ${item.commitHash}）。`
-                : item.summary);
-            if (fallback) next[item.id] = fallback;
-          }
-        }
-        for (const id of Array.from(dirtyReplyIdsRef.current)) {
-          if (!liveIds.has(id)) dirtyReplyIdsRef.current.delete(id);
-        }
-        return next;
-      });
+      if (commandId && !query && !items.some((item) => item.id === commandId)) {
+        const detail = await api.getAiCommand(commandId).catch(() => null);
+        if (detail?.item) items.unshift(detail.item);
+      }
+      if (revision.current !== id) return;
+      setCommands(items);
+      setResults({ counts, totalAll, query });
+      setLoadedKey(loadKey);
+      setLoadError("");
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
+      if (id === revision.current) setLoadError(err instanceof Error ? err.message : String(err));
     }
-  }, [statusFilter, onToast]);
+  }, [loadKey, statusFilter, commandId, query]);
 
+  useEffect(() => {
+    if (!loaded || !commandId || query) return;
+    document.getElementById(`command-${commandId}`)?.scrollIntoView({ block: "start" });
+  }, [loaded, commandId, query]);
+
+  const loadRef = useRef(loadData);
+  loadRef.current = loadData;
   useEffect(() => {
     void loadData();
   }, [loadData, refreshSignal]);
@@ -200,7 +276,7 @@ export function AiCommandPage({
     try {
       await api.updateConfig({ aiCommand: { enabled: next } });
       setEnabled(next);
-      onToast(`/ai 聊天指令监听已${next ? "开启" : "关闭"}`, "ok");
+      onToast(`${activePrefix} 聊天指令监听已${next ? "开启" : "关闭"}`, "ok");
       await onReloadApp();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -215,7 +291,6 @@ export function AiCommandPage({
     try {
       await api.updateConfig({
         aiCommand: {
-          enabled,
           prefix: prefix.trim() || "/ai",
           engine,
           commitMode,
@@ -231,7 +306,8 @@ export function AiCommandPage({
           extraSystemPrompt: extraSystemPrompt.trim(),
         },
       });
-      onToast("/ai 代码助手配置已保存并生效", "ok");
+      onToast("AI 任务执行策略已保存并生效", "ok");
+      setConfigDirty(false);
       await onReloadApp();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -242,8 +318,12 @@ export function AiCommandPage({
 
   async function handleRunCommand(e: FormEvent) {
     e.preventDefault();
+    if (missingProject || missingDraft) {
+      onToast("可选工程或最近草稿已变化，请重新选择后再提交。", "err");
+      return;
+    }
     if (!cmdText.trim()) {
-      onToast("请输入要执行的 /ai 指令", "err");
+      onToast("请输入任务内容", "err");
       return;
     }
     setBusy("run");
@@ -257,10 +337,10 @@ export function AiCommandPage({
       });
       setCmdText("");
       onToast(
-        `已派发${res.item.taskMode === "action" ? "动作规划" : "代码"}任务 #${res.item.id}（${ENGINE_LABELS[res.item.engine]}）`,
+        `已创建${res.item.taskMode === "action" ? "办公" : "代码"}任务 #${res.item.id}（${ENGINE_LABELS[res.item.engine]}）`,
         "ok",
       );
-      await loadData();
+      show(`command-${res.item.id}`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -273,17 +353,17 @@ export function AiCommandPage({
     try {
       const userNote = (actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? "").trim();
       const res = await api.executeAiCommandAction(cmd.id, { userNote });
-      dirtyActionNoteIdsRef.current.delete(cmd.id);
+      setActionNoteMap(clearEdit(cmd.id));
       onToast(
         res.item.actionExecuted
           ? `任务 #${cmd.id} 已确认执行并验收：${res.item.summary}`
           : res.item.errorMessage || `任务 #${cmd.id} 执行未完成`,
         res.item.actionExecuted ? "ok" : "err",
       );
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
-      await loadData();
+      await loadRef.current();
     } finally {
       setBusy(null);
       setConfirmState(null);
@@ -295,9 +375,9 @@ export function AiCommandPage({
     try {
       const userNote = (actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? "").trim();
       await api.replanAiCommandAction(cmd.id, { userNote });
-      dirtyActionNoteIdsRef.current.delete(cmd.id);
-      onToast(`已按补充要求重新调研拟定任务 #${cmd.id}`, "ok");
-      await loadData();
+      setActionNoteMap(clearEdit(cmd.id));
+      onToast(`正在为任务 #${cmd.id} 重新拟定方案`, "ok");
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -313,10 +393,10 @@ export function AiCommandPage({
       const res = await api.followupAiCommand(cmd.id, message);
       setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: "" }));
       onToast(
-        `已向任务 #${cmd.id} 派发第 ${res.item.turnCount} 轮追问${cmd.agentSessionId ? "（自动 Resume 原会话）" : ""}`,
+        `已发送任务 #${cmd.id} 的第 ${res.item.turnCount} 轮追问${cmd.agentSessionId ? "（已继续原会话）" : ""}`,
         "ok",
       );
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -329,17 +409,17 @@ export function AiCommandPage({
     try {
       const msg = (commitMsgMap[cmd.id] ?? cmd.commitMessage).trim();
       const res = await api.commitAiCommand(cmd.id, { commitMessage: msg, push });
-      dirtyCommitIdsRef.current.delete(cmd.id);
+      setCommitMsgMap(clearEdit(cmd.id));
       onToast(
         res.item.pushed
           ? `任务 #${cmd.id} 已提交并推送（${res.item.commitHash}）`
           : res.item.errorMessage || `任务 #${cmd.id} 已本地提交（${res.item.commitHash}）`,
         res.item.errorMessage ? "err" : "ok",
       );
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
-      await loadData();
+      await loadRef.current();
     } finally {
       setBusy(null);
       setConfirmState(null);
@@ -351,10 +431,10 @@ export function AiCommandPage({
     try {
       await api.pushAiCommand(cmd.id);
       onToast(`任务 #${cmd.id} 已成功推送到远端`, "ok");
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
-      await loadData();
+      await loadRef.current();
     } finally {
       setBusy(null);
     }
@@ -365,7 +445,7 @@ export function AiCommandPage({
     try {
       await api.revertAiCommand(cmd.id);
       onToast(`已撤销任务 #${cmd.id} 的本次代码改动`, "ok");
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -379,7 +459,7 @@ export function AiCommandPage({
     try {
       await api.cancelAiCommand(cmd.id);
       onToast(`已取消任务 #${cmd.id}`, "ok");
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -392,7 +472,7 @@ export function AiCommandPage({
     try {
       await api.retryAiCommand(cmd.id);
       onToast(`已重新启动任务 #${cmd.id}`, "ok");
-      await loadData();
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -401,13 +481,20 @@ export function AiCommandPage({
   }
 
   async function handleNotifyChat(cmd: AiCommandRecord) {
+    const text = (replyTextMap[cmd.id] ?? replyFor(cmd)).trim();
+    if (!text || busy || cmd.replySent || cmd.replyFilled) return;
     setBusy(`notify-${cmd.id}`);
     try {
-      const text = (replyTextMap[cmd.id] ?? cmd.suggestedChatReply).trim();
-      await api.notifyAiCommandChat(cmd.id, text);
-      dirtyReplyIdsRef.current.delete(cmd.id);
-      onToast(`已将修复结果同步发送到「${cmd.linkedChatName || "原会话"}」`, "ok");
-      await loadData();
+      const { item } = await api.notifyAiCommandChat(cmd.id, text);
+      setReplyTextMap(clearEdit(cmd.id));
+      setCommands((prev) => prev.map((c) => (c.id === item.id ? item : c)));
+      onToast(
+        item.replySent
+          ? `已同步发送到「${cmd.linkedChatName || "原会话"}」`
+          : "已填入飞书网页版，请手动确认发送。",
+        "ok",
+      );
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -419,15 +506,13 @@ export function AiCommandPage({
     setBusy("clear");
     try {
       const res = await api.clearAiCommands();
-      dirtyCommitIdsRef.current.clear();
-      dirtyActionNoteIdsRef.current.clear();
-      dirtyReplyIdsRef.current.clear();
+      setFollowupTextMap({});
       setCommitMsgMap({});
       setActionNoteMap({});
       setReplyTextMap({});
       setExpandedDiff({});
-      onToast(`已清空 ${res.deleted} 条 /ai 任务历史`, "ok");
-      await loadData();
+      onToast(`已清空 ${res.deleted} 条 AI 任务记录`, "ok");
+      await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -436,116 +521,129 @@ export function AiCommandPage({
     }
   }
 
+  const activePrefix = config?.aiCommand.prefix || "/ai";
+  const savedPolicy = config?.aiCommand;
+  const canWriteOffice = savedPolicy?.allowExternalActionExecution;
+  const autoWrite = canWriteOffice && savedPolicy?.executionPolicy === "autonomous";
+  const fillOnly =
+    config?.feishuCopilot.webAutoFillOnly && config.feishuCopilot.replyDeliveryMode === "web_browser";
+
   return (
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+    <div className="min-w-0 space-y-5 [overflow-wrap:anywhere]" data-dirty={unsaved}>
+      <header className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <div className="flex items-center gap-2">
-            <Terminal className="h-6 w-6 text-emerald-600" />
-            <h1 className="text-2xl font-bold tracking-tight">/ai 聊天指令 · 代码修复与动作代执行</h1>
-          </div>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            在飞书机器人私聊直接发消息（或在任意会话发 <code>{prefix || "/ai"}</code>），CyberStar
-            自动分流：<strong>表格/办公动作</strong>先只读核验拟定方案 → 卡片确认后再实际写入验收；
-            <strong>本地工程代码任务</strong>改代码验证 → 卡片审查 Diff 后再 Commit/Push。
+          <h1 className="text-2xl font-bold tracking-tight">AI 任务</h1>
+          <p className="mt-1.5 text-sm text-zinc-500 dark:text-zinc-400">
+            {section === "history"
+              ? "跟踪办公动作和代码任务，审查写入方案与代码变更。"
+              : section === "new"
+                ? "提交任务后，可在任务记录中查看进度并审查结果。"
+                : "设置任务触发方式、引擎权限与写入前的确认步骤。"}
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 dark:border-zinc-800 dark:bg-zinc-900">
-            <span className="text-xs font-medium">监听我的 {prefix || "/ai"} 消息</span>
+          <div id="aiCommand.enabled" className="flex items-center gap-2 rounded-lg text-sm">
+            监听 {activePrefix} 指令
             <Switch
+              label="监听 AI 指令"
               checked={enabled}
-              disabled={busy !== null}
+              disabled={!config || busy !== null}
               onChange={(next) => void handleToggleEnabled(next)}
             />
           </div>
+          {section !== "config" && (
+            <button
+              type="button"
+              disabled={busy !== null}
+              aria-label={section === "history" ? "刷新任务列表" : "刷新工程和草稿"}
+              onClick={() => section === "history" ? void loadData() : setContextRefresh(v => v + 1)}
+              className="inline-flex items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+            >
+              <RefreshCw className="size-4" />
+              刷新
+            </button>
+          )}
+        </div>
+      </header>
+      <nav
+        aria-label="AI 任务分区"
+        className="grid grid-cols-3 gap-x-1 border-b border-zinc-200 sm:flex sm:flex-wrap sm:gap-x-5 dark:border-zinc-800"
+      >
+        {sections.map(({ id, label, Icon }) => (
           <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void loadData()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+            key={id}
+            aria-current={section === id ? "page" : undefined}
+            className={`-mb-px inline-flex items-center gap-2 border-b-2 px-0.5 py-3 text-sm font-medium ${
+              section === id
+                ? "border-blue-600 text-blue-600 dark:text-blue-400"
+                : "border-transparent text-zinc-600 hover:text-blue-600 dark:text-zinc-400"
+            }`}
+            onClick={() => show(id)}
           >
-            <RefreshCw className="h-4 w-4" />
-            刷新
+            <Icon className="hidden size-4 sm:block" />
+            {label}
+            {((id === "config" && configDirty) || (id === "new" && cmdText.trim())) && (
+              <span title="未保存" aria-label="未保存" className="size-2 rounded-full bg-amber-500" />
+            )}
           </button>
-        </div>
-      </div>
-
-      {/* KPI Strip */}
-      <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">待确认执行 / 提交</div>
-          <div className="mt-1 text-2xl font-bold text-amber-600">{counts?.awaitingConfirm ?? 0}</div>
-        </div>
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">执行 / 排队中</div>
-          <div className="mt-1 text-2xl font-bold text-blue-600">{counts?.running ?? 0}</div>
-        </div>
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">已提交代码</div>
-          <div className="mt-1 text-2xl font-bold text-emerald-600">{counts?.committed ?? 0}</div>
-        </div>
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">累计指令数</div>
-          <div className="mt-1 text-2xl font-bold text-zinc-800 dark:text-zinc-100">
-            {counts?.total ?? 0}
-          </div>
-        </div>
-      </div>
-
-      {/* Top Grid: Manual Workbench + Config */}
-      <div className="grid gap-4 lg:grid-cols-2">
-        {/* Manual Dispatch / Simulator */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+        ))}
+      </nav>
+      {section === "new" && (
+        <div className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-zinc-800 dark:bg-zinc-900">
           <div className="flex items-center gap-2">
-            <Play className="h-4 w-4 text-emerald-600" />
-            <h2 className="text-base font-semibold">控制台直接下发 / 联调 /ai 指令</h2>
+            <Play className="h-4 w-4 text-blue-600" />
+            <h2 className="text-base font-semibold">任务详情</h2>
           </div>
-          <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-            等价于在飞书里发送 <code>{prefix || "/ai"} ...</code>。可关联某条副驾草稿（如报错定位草稿）并指定目标本地工程。
+          <p className="mt-2 text-sm text-zinc-500 dark:text-zinc-400">
+            可以整理表格、更新文档，也可以在本地工程中修改代码。任务使用已保存的执行策略。
           </p>
 
-          <form onSubmit={handleRunCommand} className="mt-4 space-y-3">
-            <div className="grid gap-3 sm:grid-cols-3">
+          <form onSubmit={handleRunCommand} className="mt-5 space-y-5">
+            <div className="grid gap-4 md:grid-cols-3 [&>div]:min-w-0">
               <div>
-                <label className="mb-1 block text-xs font-medium">任务模式</label>
+                <label htmlFor="command-mode" className="mb-1.5 block text-sm font-medium">任务模式</label>
                 <select
+                  id="command-mode"
+                  aria-label="任务模式"
                   value={selectedTaskMode}
-                  onChange={(e) =>
-                    setSelectedTaskMode(e.target.value as "auto" | AiCommandTaskMode)
-                  }
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  onChange={(e) => setSelectedTaskMode(e.target.value as "auto" | AiCommandTaskMode)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
                 >
                   <option value="auto">自动识别（推荐）</option>
-                  <option value="action">表格/办公动作（先方案后确认写入）</option>
-                  <option value="code">本地工程代码修复（Diff 确认提交）</option>
+                  <option value="action">办公动作（表格、文档等）</option>
+                  <option value="code">本地代码任务</option>
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium">指定本地工程（代码模式可选）</label>
+                <label htmlFor="command-project" className="mb-1.5 block text-sm font-medium">本地工程（可选）</label>
                 <select
+                  id="command-project"
+                  aria-label="指定本地工程（代码模式可选）"
                   value={selectedProjectId}
                   disabled={selectedTaskMode === "action"}
                   onChange={(e) => setSelectedProjectId(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-950"
                 >
-                  <option value={0}>自动匹配关联工程</option>
+                  <option value={0}>{selectedTaskMode === "action" ? "办公动作无需工程" : "自动匹配关联工程"}</option>
+                  {missingProject && <option disabled value={selectedProjectId}>原工程已移除，请重新选择</option>}
                   {projects.map((p) => (
                     <option key={p.id} value={p.id}>
-                      {p.name} ({p.gitBranch || "目录"})
+                      {p.name} ({p.gitBranch || "目录"}){p.enabled ? "" : " · 未启用自动匹配"}
                     </option>
                   ))}
                 </select>
               </div>
               <div>
-                <label className="mb-1 block text-xs font-medium">关联副驾草稿上下文（可选）</label>
+                <label htmlFor="command-draft" className="mb-1.5 block text-sm font-medium">关联草稿（可选）</label>
                 <select
+                  id="command-draft"
+                  aria-label="关联副驾草稿上下文（可选）"
                   value={selectedDraftId}
                   onChange={(e) => setSelectedDraftId(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
                 >
                   <option value={0}>自动识别最近草稿 / 不关联</option>
+                  {missingDraft && <option disabled value={selectedDraftId}>原草稿不在最近列表，请重新选择</option>}
                   {recentDrafts.map((d) => (
                     <option key={d.id} value={d.id}>
                       #{d.id} · {d.senderName || d.chatName}: {(d.aiSummary || d.originalText).slice(0, 28)}
@@ -556,808 +654,922 @@ export function AiCommandPage({
             </div>
 
             <div>
-              <label className="mb-1 block text-xs font-medium">指令内容</label>
+              <label htmlFor="command-text" className="mb-1.5 block text-sm font-medium">任务内容</label>
               <textarea
+                id="command-text"
                 rows={4}
                 value={cmdText}
+                readOnly={busy === "run"}
                 onChange={(e) => setCmdText(e.target.value)}
-                placeholder={`${prefix || "/ai"} 把上面定位到的空指针报错修复，并运行单元测试验证`}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950"
+                placeholder={selectedTaskMode === "code"
+                  ? "修复上面提到的空指针报错，并运行单元测试验证"
+                  : "整理本周项目进展，列出需要更新的表格行和依据"}
+                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
+              <div className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-sm text-zinc-600 dark:text-zinc-400">
+                {selectedTaskMode !== "code" && (
+                  <span className={autoWrite ? "font-medium text-amber-800 dark:text-amber-300" : undefined}>
+                    {!canWriteOffice ? "办公动作写入已关闭" : autoWrite ? "办公动作可能直接写入" : "办公动作写入前需确认"}
+                  </span>
+                )}
+                {selectedTaskMode !== "action" && (
+                  <span>{savedPolicy?.commitMode === "auto_commit_and_push"
+                    ? "代码可能自动提交并推送"
+                    : savedPolicy?.commitMode === "auto_local_commit"
+                      ? "Git 自动本地提交"
+                      : "代码提交前需确认"}
+                    {savedPolicy?.allowDirectCommitKeyword && "（允许关键词跳过确认）"}
+                  </span>
+                )}
+                <button type="button" className="text-blue-600 dark:text-blue-400" onClick={() => show("config")}>
+                  查看执行策略
+                </button>
+              </div>
             </div>
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <label className="inline-flex items-center gap-2 text-xs text-zinc-600 dark:text-zinc-300">
-                <input
-                  type="checkbox"
-                  checked={sendCard}
-                  onChange={(e) => setSendCard(e.target.checked)}
-                />
-                同步在飞书机器人窗口推送进度与 Diff 确认卡片
+              <label className="inline-flex items-center gap-2 text-sm text-zinc-600 dark:text-zinc-300">
+                <input type="checkbox" checked={sendCard} onChange={(e) => setSendCard(e.target.checked)} />
+                在飞书机器人会话中接收进度和确认卡片
               </label>
               <button
                 type="submit"
-                disabled={busy !== null}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3.5 py-2 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
+                disabled={busy !== null || !cmdText.trim() || !config || missingProject || missingDraft}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
               >
                 <Send className="h-3.5 w-3.5" />
-                {busy === "run" ? "派发中..." : "执行 /ai 指令"}
+                {busy === "run" ? "正在提交…" : "启动任务"}
               </button>
             </div>
           </form>
 
-          <div className="mt-4 rounded-lg border border-zinc-200/80 bg-zinc-50 p-3 text-[11px] leading-relaxed text-zinc-600 dark:border-zinc-800 dark:bg-zinc-950 dark:text-zinc-400">
-            <div className="font-semibold text-zinc-800 dark:text-zinc-200">飞书聊天里怎么用？</div>
-            <ul className="mt-1 list-disc space-y-0.5 pl-4">
-              <li>
-                在 <strong>CyberStar 机器人窗口</strong>直接回复草稿卡片或发{" "}
-                <code>{prefix || "/ai"} 帮我把上面那个问题改好并提交</code>（自动继承刚才那条定位草稿与原群聊）。
-              </li>
-              <li>
-                在 <strong>任意群聊 / 同事单聊</strong> 发 <code>{prefix || "/ai"} ...</code>，进度和 Diff
-                卡片只会<strong>私发给你本人</strong>，提交完可一键将修复结果同步回原群。
-              </li>
-              <li>
-                双通道触发：零配置轮询自动生效；若在飞书副驾页点过「一键补齐二期权限与回调」开启{" "}
-                <code>im.message.receive_v1</code>，机器人私聊发 <code>{prefix || "/ai"}</code> 秒级响应。
-              </li>
-            </ul>
-          </div>
+          <details className="mt-5 border-t border-zinc-200 pt-4 text-sm dark:border-zinc-800">
+            <summary className="cursor-pointer font-medium">如何从飞书发起任务</summary>
+            <p className="mt-2 leading-relaxed">
+              在会话里发送 <code>{activePrefix} 帮我查下最近提交</code>
+              。引用机器人发出的草稿卡片还可关联上下文。
+              {config?.aiCommand.allowBareBotDm && "在机器人私聊里也可直接发送任务，无需指令前缀。"}
+            </p>
+          </details>
         </div>
-
-        {/* Strategy & Safety Config */}
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="flex items-center gap-2">
-            <ShieldCheck className="h-4 w-4 text-blue-600" />
-            <h2 className="text-base font-semibold">执行引擎与提交安全策略</h2>
-          </div>
-
-          <form onSubmit={handleSaveConfig} className="mt-3 space-y-3">
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium">触发前缀</label>
-                <input
-                  value={prefix}
-                  onChange={(e) => setPrefix(e.target.value)}
-                  placeholder="/ai"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">本地代码执行引擎</label>
-                <select
-                  value={engine}
-                  onChange={(e) => setEngine(e.target.value as AiCommandEngine)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="codex_cli">Codex CLI（codex exec，全能力推荐）</option>
-                  <option value="agy_cli">Antigravity CLI（agy --mode auto）</option>
-                  <option value="openai_tools">OpenAI API + 本地代码工具</option>
-                </select>
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium">
-                外部动作执行策略（表格 / 文档 / 浏览器 / 桌面）
-              </label>
-              <select
-                value={executionPolicy}
-                onChange={(e) => setExecutionPolicy(e.target.value as AiCommandExecutionPolicy)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="confirm_before_write">
-                  写前确认模式（推荐）：先只读调研拟定方案 → 本人点击确认后再写入并回读验收
-                </option>
-                <option value="autonomous">
-                  全自主模式（对齐本地 CLI）：单轮端到端直接调动本机全部工具完成并回读验收
-                </option>
-              </select>
-            </div>
-
-            <label className="flex items-start gap-2 rounded-lg border border-violet-200/80 bg-violet-50/50 p-2.5 text-xs text-zinc-700 dark:border-violet-500/30 dark:bg-violet-500/10 dark:text-zinc-200">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={enableFullLocalCapabilities}
-                onChange={(e) => setEnableFullLocalCapabilities(e.target.checked)}
-              />
-              <span>
-                <strong>对齐本机 CLI 全能力（推荐开启）：</strong>允许 Codex / AGY 完整使用本机已装{" "}
-                <code>Skills</code>、<code>MCP</code>、<code>lark-cli</code> / <code>bytedcli</code> /{" "}
-                <code>gamecli</code>、浏览器自动化（<code>agent-browser</code> / <code>browser_use</code>）与桌面操作（
-                <code>computer_use</code>）；关闭后退回受限 <code>workspace-write</code> 沙箱
-              </span>
-            </label>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium">修改代码后的提交策略</label>
-              <select
-                value={commitMode}
-                onChange={(e) => setCommitMode(e.target.value as AiCommandCommitMode)}
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              >
-                <option value="confirm_before_commit">
-                  先改代码并验证 → 卡片审查 Diff，点按钮再 Commit/Push（推荐，最安全）
-                </option>
-                <option value="auto_local_commit">
-                  自动本地 git commit，点卡片按钮再 push（SVN 仍需卡片确认）
-                </option>
-                <option value="auto_commit_and_push">
-                  全自动闭环：改完验证通过直接 commit 并 push（含 SVN commit）
-                </option>
-              </select>
-            </div>
-
-            <label className="flex items-start gap-2 rounded-lg border border-amber-200/80 bg-amber-50/50 p-2.5 text-xs text-zinc-700 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-zinc-200">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={allowDirectCommitKeyword}
-                onChange={(e) => setAllowDirectCommitKeyword(e.target.checked)}
-              />
-              <span>
-                <strong>关键词快捷放行（仅限代码模式）：</strong>当我在 <code>{prefix || "/ai"}</code>{" "}
-                指令里明确写「直接提交 / 自动提交 / 直接push」时，允许跳过卡片确认直接执行提交并推送
-              </span>
-            </label>
-
-            <label className="flex items-start gap-2 rounded-lg border border-emerald-200/80 bg-emerald-50/50 p-2.5 text-xs text-zinc-700 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-zinc-200">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={allowExternalActionExecution}
-                onChange={(e) => setAllowExternalActionExecution(e.target.checked)}
-              />
-              <span>
-                <strong>确认后执行外部动作 / 代写飞书表格：</strong>允许 Agent
-                在只读核验并经你本人点击确认卡片后，调用本机 CLI（如 <code>lark-cli</code>）代为更新飞书多维表格、文档、任务或内部单据（写入前强制人工确认，绝不自动写入）
-              </span>
-            </label>
-
-            <label className="flex items-start gap-2 rounded-lg border border-sky-200/80 bg-sky-50/50 p-2.5 text-xs text-zinc-700 dark:border-sky-500/30 dark:bg-sky-500/10 dark:text-zinc-200">
-              <input
-                type="checkbox"
-                className="mt-0.5"
-                checked={allowBareBotDm}
-                onChange={(e) => setAllowBareBotDm(e.target.checked)}
-              />
-              <span>
-                <strong>机器人私聊免前缀直聊：</strong>在 CyberStar 机器人 1 对 1 私聊窗口中，本人直接发送任务或转发带表格链接的消息即可触发（无需手打 <code>{prefix || "/ai"}</code> 前缀；群聊与其他私聊仍严格要求前缀）
-              </span>
-            </label>
-
-            <div className="grid grid-cols-2 gap-3">
-              <div>
-                <label className="mb-1 block text-xs font-medium">单任务超时（秒）</label>
-                <input
-                  type="number"
-                  min={30}
-                  max={1800}
-                  value={timeoutSeconds}
-                  onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">指令回溯窗口（分钟）</label>
-                <input
-                  type="number"
-                  min={1}
-                  max={120}
-                  value={lookbackMinutes}
-                  onChange={(e) => setLookbackMinutes(Number(e.target.value))}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">Codex 指定模型（留空用默认）</label>
-                <input
-                  value={codexModel}
-                  onChange={(e) => setCodexModel(e.target.value)}
-                  placeholder="留空沿用本机 Codex 默认模型"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-[11px] outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-medium">AGY 指定模型（留空用默认）</label>
-                <input
-                  value={agyModel}
-                  onChange={(e) => setAgyModel(e.target.value)}
-                  placeholder="留空沿用本机 AGY 默认模型"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 font-mono text-[11px] outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-medium">附加工程规范 / 提交约束（可选）</label>
-              <textarea
-                rows={2}
-                value={extraSystemPrompt}
-                onChange={(e) => setExtraSystemPrompt(e.target.value)}
-                placeholder="例如：修改代码后务必运行 npm test 或对应的构建命令；commit message 使用 Conventional Commits（feat/fix）。"
-                className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-950"
-              />
-            </div>
-
-            <div className="flex justify-end">
-              <button
-                type="submit"
-                disabled={busy !== null}
-                className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-              >
-                {busy === "save-cfg" ? "保存中..." : "保存 /ai 策略配置"}
-              </button>
-            </div>
-          </form>
-        </div>
-      </div>
-
-      {/* Task History & Diff Review */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
-            <GitCommitHorizontal className="h-4 w-4 text-emerald-600" />
-            <h2 className="text-base font-semibold">/ai 任务记录 · 方案确认与 Diff 审查</h2>
-          </div>
-          <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                ["all", "全部"],
-                ["awaiting_confirm", "待确认"],
-                ["running", "执行中"],
-                ["committed", "已提交"],
-                ["completed", "已完成"],
-                ["failed", "失败"],
-              ] as const
-            ).map(([val, label]) => (
-              <button
-                key={val}
-                type="button"
-                onClick={() => setStatusFilter(val)}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                  statusFilter === val
-                    ? "bg-emerald-600 text-white"
-                    : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
-                }`}
-              >
-                {label}
-              </button>
-            ))}
-            {commands.length > 0 && (
-              <button
-                type="button"
-                disabled={busy !== null}
-                onClick={() => setConfirmState({ type: "clear" })}
-                className="inline-flex items-center gap-1 rounded-full border border-zinc-200 px-2.5 py-1 text-xs text-zinc-500 hover:border-rose-300 hover:text-rose-600 dark:border-zinc-700 dark:text-zinc-400 dark:hover:border-rose-500/50 dark:hover:text-rose-400"
-              >
-                <Trash2 className="h-3 w-3" />
-                清空
-              </button>
-            )}
-          </div>
-        </div>
-
-        {commands.length === 0 ? (
-          <div className="mt-4 rounded-lg border border-dashed border-zinc-200 py-10 text-center text-xs text-zinc-400 dark:border-zinc-800">
-            暂无 /ai 任务记录。你可以直接在飞书里发送 <code>{prefix || "/ai"} 帮我查下最近提交</code>{" "}
-            或在上方控制台下发一条指令试试。
-          </div>
-        ) : (
-          <div className="mt-4 space-y-4">
-            {commands.map((cmd) => {
-              const meta = STATUS_META[cmd.status] ?? { label: cmd.status, tone: "neutral" };
-              const showDiff = Boolean(expandedDiff[cmd.id] ?? cmd.status === "awaiting_confirm");
-              const commitVal = commitMsgMap[cmd.id] ?? cmd.commitMessage;
-              const replyVal =
-                replyTextMap[cmd.id] ??
-                cmd.suggestedChatReply ??
-                (cmd.commitHash ? `${cmd.summary}（已提交 ${cmd.commitHash}）。` : cmd.summary);
-
-              return (
-                <div
-                  key={cmd.id}
-                  className="rounded-xl border border-zinc-200 bg-zinc-50/70 p-4 dark:border-zinc-800 dark:bg-zinc-950/70"
-                >
-                  {/* Top Row */}
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="font-mono text-xs font-bold text-zinc-500">#{cmd.id}</span>
-                      <Badge tone={meta.tone}>{meta.label}</Badge>
-                      {cmd.taskMode === "action" ? (
-                        <Badge tone="live">
-                          <span className="inline-flex items-center gap-1">
-                            <Bot className="h-3 w-3" />
-                            表格/动作执行
-                            {cmd.actionExecuted ? " · 已验收" : ""}
-                          </span>
-                        </Badge>
-                      ) : (
-                        cmd.projectName && (
-                          <Badge tone="neutral">
-                            <span className="inline-flex items-center gap-1">
-                              <GitBranch className="h-3 w-3" />
-                              {cmd.projectName}
-                              {cmd.vcsBranch ? ` · ${cmd.vcsBranch}` : ""}
-                              {cmd.vcsType !== "none" ? ` (${cmd.vcsType})` : ""}
-                            </span>
-                          </Badge>
-                        )
-                      )}
-                      <Badge tone="neutral">{ENGINE_LABELS[cmd.engine] ?? cmd.engine}</Badge>
-                      {(cmd.turnCount > 1 || cmd.agentSessionId) && (
-                        <Badge tone="standby">
-                          {cmd.turnCount > 1 ? `多轮会话 · 第 ${cmd.turnCount} 轮` : "可续聊会话"}
-                        </Badge>
-                      )}
-                      {cmd.linkedDraftId > 0 && (
-                        <Badge tone="standby">关联草稿 #{cmd.linkedDraftId}</Badge>
-                      )}
-                      {cmd.commitHash && (
-                        <Badge tone="live">
-                          {cmd.commitHash}
-                          {cmd.pushed ? " · 已推送" : " · 仅本地"}
-                        </Badge>
-                      )}
-                    </div>
-                    <span className="text-[11px] text-zinc-400">
-                      {cmd.isBotDm ? "机器人私聊" : cmd.chatName || "控制台"}
-                      {cmd.durationMs > 0 ? ` · ${(cmd.durationMs / 1000).toFixed(1)}s` : ""} ·{" "}
-                      {new Date(cmd.createdAt).toLocaleString("zh-CN", { hour12: false })}
-                    </span>
-                  </div>
-
-                  {/* Instruction & Analysis */}
-                  <div className="mt-2.5 space-y-1.5 text-xs">
-                    <div className="rounded-lg bg-white px-3 py-2 font-medium text-zinc-800 dark:bg-zinc-900 dark:text-zinc-100">
-                      <span className="mr-1.5 font-mono text-emerald-600">{prefix || "/ai"}</span>
-                      {cmd.instruction}
-                    </div>
-                    {cmd.summary && (
-                      <div>
-                        <span className="font-semibold text-blue-600 dark:text-blue-400">结论：</span>
-                        <span>{cmd.summary}</span>
-                      </div>
-                    )}
-                    {cmd.analysis && (
-                      <div className="whitespace-pre-wrap rounded-lg bg-white/80 p-2.5 text-[11px] leading-relaxed text-zinc-700 dark:bg-zinc-900/70 dark:text-zinc-300">
-                        {cmd.analysis}
-                      </div>
-                    )}
-                    {cmd.taskMode === "action" && cmd.actionExecutionResult && (
-                      <div className="whitespace-pre-wrap rounded-lg border border-emerald-200/70 bg-emerald-50/50 p-2.5 text-[11px] leading-relaxed text-emerald-900 dark:border-emerald-500/30 dark:bg-emerald-500/10 dark:text-emerald-200">
-                        <div className="mb-1 font-semibold">✅ 执行与回读结果：</div>
-                        {cmd.actionExecutionResult}
-                      </div>
-                    )}
-                    {cmd.verification && (
-                      <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
-                        验证：{cmd.verification}
-                      </div>
-                    )}
-                    {cmd.errorMessage && (
-                      <div className="text-rose-600 dark:text-rose-400">
-                        异常：{cmd.errorMessage}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Changed Files + Collapsible Diff */}
-                  {cmd.changedFiles.length > 0 && (
-                    <div className="mt-3 rounded-lg border border-zinc-200 bg-white p-3 dark:border-zinc-800 dark:bg-zinc-900">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExpandedDiff((prev) => ({ ...prev, [cmd.id]: !showDiff }))
-                        }
-                        className="flex w-full items-center justify-between text-left text-xs font-semibold text-zinc-700 dark:text-zinc-200"
-                      >
-                        <span className="inline-flex items-center gap-1.5">
-                          {showDiff ? (
-                            <ChevronDown className="h-3.5 w-3.5" />
-                          ) : (
-                            <ChevronRight className="h-3.5 w-3.5" />
-                          )}
-                          改动文件（{cmd.changedFiles.length} 个）
-                        </span>
-                        <span className="text-[11px] font-normal text-blue-600">
-                          {showDiff ? "收起 Diff" : "展开 Diff"}
-                        </span>
-                      </button>
-
-                      <div className="mt-2 flex flex-wrap gap-1.5">
-                        {cmd.changedFiles.map((f) => (
-                          <span
-                            key={f.relPath}
-                            className="inline-flex items-center gap-1 rounded bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
-                          >
-                            <span className="font-bold text-amber-600">{f.status}</span>
-                            {f.relPath}
-                          </span>
-                        ))}
-                      </div>
-
-                      {showDiff && cmd.diffPreview && (
-                        <pre className="mt-2.5 max-h-72 overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-[11px] leading-relaxed text-zinc-100">
-                          {cmd.diffPreview}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Structured Action Plan & Confirmation Area (action mode) */}
-                  {cmd.taskMode === "action" && cmd.actionPlan && (
-                    <div className="mt-3 space-y-2.5 rounded-lg border border-amber-200/80 bg-amber-50/40 p-3 dark:border-amber-500/30 dark:bg-amber-500/10">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <div className="text-xs font-semibold text-amber-900 dark:text-amber-200">
-                          📋 拟执行方案：{cmd.actionPlan.title}
-                        </div>
-                        <div className="flex items-center gap-1.5">
-                          <Badge
-                            tone={
-                              cmd.actionPlan.riskLevel === "high"
-                                ? "error"
-                                : cmd.actionPlan.riskLevel === "low"
-                                  ? "live"
-                                  : "high"
-                            }
-                          >
-                            {cmd.actionPlan.riskLevel === "high"
-                              ? "高风险"
-                              : cmd.actionPlan.riskLevel === "low"
-                                ? "低风险"
-                                : "中风险"}
-                          </Badge>
-                          {cmd.actionPlan.toolHint && (
-                            <Badge tone="neutral">{cmd.actionPlan.toolHint}</Badge>
-                          )}
-                        </div>
-                      </div>
-
-                      {cmd.actionPlan.targetSummary && (
-                        <div className="text-[11px] text-zinc-700 dark:text-zinc-300">
-                          <span className="font-semibold">目标对象：</span>
-                          {cmd.actionPlan.targetSummary}
-                        </div>
-                      )}
-
-                      {cmd.actionPlan.changes.length > 0 && (
-                        <div className="overflow-x-auto rounded-md border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
-                          <table className="w-full text-left text-[11px]">
-                            <thead className="bg-zinc-50 text-zinc-500 dark:bg-zinc-800/70 dark:text-zinc-400">
-                              <tr>
-                                <th className="px-2.5 py-1.5 font-medium">项目</th>
-                                <th className="px-2.5 py-1.5 font-medium">变更前</th>
-                                <th className="px-2.5 py-1.5 font-medium">拟变更后</th>
-                                <th className="px-2.5 py-1.5 font-medium">核验依据</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
-                              {cmd.actionPlan.changes.map((ch, idx) => (
-                                <tr key={`${ch.item}-${idx}`}>
-                                  <td className="px-2.5 py-1.5 font-medium text-zinc-800 dark:text-zinc-100">
-                                    {ch.item}
-                                  </td>
-                                  <td className="px-2.5 py-1.5 font-mono text-zinc-500">
-                                    {ch.before || "-"}
-                                  </td>
-                                  <td className="px-2.5 py-1.5 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
-                                    {ch.after}
-                                  </td>
-                                  <td className="px-2.5 py-1.5 text-zinc-600 dark:text-zinc-400">
-                                    {ch.reason || "-"}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                        </div>
-                      )}
-
-                      {cmd.actionPlan.executionSteps.length > 0 && (
-                        <div className="text-[11px] text-zinc-700 dark:text-zinc-300">
-                          <div className="font-semibold">执行步骤：</div>
-                          <ol className="mt-0.5 list-decimal space-y-0.5 pl-4">
-                            {cmd.actionPlan.executionSteps.map((st, idx) => (
-                              <li key={idx}>{st}</li>
-                            ))}
-                          </ol>
-                        </div>
-                      )}
-
-                      {cmd.actionPlan.warnings.length > 0 && (
-                        <div className="rounded bg-amber-100/70 px-2.5 py-1.5 text-[11px] text-amber-900 dark:bg-amber-500/20 dark:text-amber-200">
-                          ⚠️ 注意：{cmd.actionPlan.warnings.join("；")}
-                        </div>
-                      )}
-
-                      {cmd.status === "awaiting_confirm" && !cmd.actionExecuted && (
-                        <div className="space-y-2 pt-1">
-                          <div>
-                            <label className="mb-1 block text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                              可选：补充微调意见（留空则严格按上述方案执行）
-                            </label>
-                            <input
-                              value={actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? ""}
-                              onChange={(e) => {
-                                dirtyActionNoteIdsRef.current.add(cmd.id);
-                                setActionNoteMap((prev) => ({
-                                  ...prev,
-                                  [cmd.id]: e.target.value,
-                                }));
-                              }}
-                              placeholder="例如：DEMO-002 改成计划归还，其余确认继续使用"
-                              className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
-                            />
-                          </div>
-                          <div className="flex flex-wrap gap-2">
-                            <button
-                              type="button"
-                              disabled={busy !== null}
-                              onClick={() => setConfirmState({ type: "execute-action", cmd })}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                            >
-                              <CheckCircle2 className="h-3.5 w-3.5" />
-                              确认并执行（实际写入）
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy !== null}
-                              onClick={() => void handleReplanAction(cmd)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
-                            >
-                              <RefreshCw className="h-3.5 w-3.5" />
-                              按补充意见重新拟定
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy !== null}
-                              onClick={() => void handleCancel(cmd)}
-                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
-                            >
-                              <Square className="h-3 w-3" />
-                              取消不执行
-                            </button>
-                          </div>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Commit Confirmation Area */}
-                  {cmd.taskMode !== "action" && cmd.status === "awaiting_confirm" && cmd.changedFiles.length > 0 && (
-                    <div className="mt-3 space-y-2 rounded-lg border border-amber-200/80 bg-amber-50/40 p-3 dark:border-amber-500/30 dark:bg-amber-500/10">
-                      {cmd.vcsType !== "none" && (
-                        <div>
-                          <label className="mb-1 block text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-                            Commit Message（确认无误后点击下方按钮提交）
-                          </label>
-                          <input
-                            value={commitVal}
-                            onChange={(e) => {
-                              dirtyCommitIdsRef.current.add(cmd.id);
-                              setCommitMsgMap((prev) => ({ ...prev, [cmd.id]: e.target.value }));
-                            }}
-                            className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-1.5 font-mono text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
-                          />
-                        </div>
-                      )}
-                      <div className="flex flex-wrap gap-2">
-                        {cmd.vcsType !== "none" && (
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => setConfirmState({ type: "commit-push", cmd })}
-                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                          >
-                            <CheckCircle2 className="h-3.5 w-3.5" />
-                            {cmd.vcsType === "svn" ? "确认 SVN Commit" : "确认 Commit 并 Push"}
-                          </button>
-                        )}
-                        {cmd.vcsType === "git" && (
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void handleCommit(cmd, false)}
-                            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
-                          >
-                            <GitCommitHorizontal className="h-3.5 w-3.5" />
-                            仅本地 Commit
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => setConfirmState({ type: "revert", cmd })}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          撤销本次改动
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Optional Push or Notify Linked Chat */}
-                  {(cmd.status === "committed" || cmd.status === "completed") && (
-                    <div className="mt-3 space-y-2">
-                      {cmd.status === "committed" && cmd.vcsType === "git" && !cmd.pushed && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => void handlePush(cmd)}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                        >
-                          <Upload className="h-3.5 w-3.5" />
-                          推送本地提交到远端 (git push)
-                        </button>
-                      )}
-
-                      {cmd.linkedChatId && !cmd.replySent && (
-                        <div className="flex flex-col gap-2 rounded-lg border border-blue-200/70 bg-blue-50/40 p-3 sm:flex-row sm:items-center dark:border-blue-500/30 dark:bg-blue-500/10">
-                          <input
-                            value={replyVal}
-                            onChange={(e) => {
-                              dirtyReplyIdsRef.current.add(cmd.id);
-                              setReplyTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }));
-                            }}
-                            placeholder={`输入要同步到「${cmd.linkedChatName}」的修复说明...`}
-                            className="flex-1 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs outline-none dark:border-zinc-700 dark:bg-zinc-900"
-                          />
-                          <button
-                            type="button"
-                            disabled={busy !== null}
-                            onClick={() => void handleNotifyChat(cmd)}
-                            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                          >
-                            <MessageSquareShare className="h-3.5 w-3.5" />
-                            同步结果到「{cmd.linkedChatName || "原会话"}」
-                          </button>
-                        </div>
-                      )}
-
-                      {cmd.replySent && cmd.linkedChatName && (
-                        <div className="text-[11px] font-medium text-emerald-600">
-                          ✅ 已以本人身份同步修复结果到「{cmd.linkedChatName}」
-                        </div>
-                      )}
-                    </div>
-                  )}
-
-                  {/* Running / Executing / Failed Controls */}
-                  {(cmd.status === "queued" || cmd.status === "running" || cmd.status === "executing") && (
-                    <div className="mt-3 space-y-2">
-                      {cmd.progressLog && (
-                        <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-2.5">
-                          <div className="mb-1 text-[10px] font-semibold uppercase tracking-wider text-zinc-400">
-                            实时执行进度
-                          </div>
-                          <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-emerald-300">
-                            {cmd.progressLog}
-                          </pre>
-                        </div>
-                      )}
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() => void handleCancel(cmd)}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-                      >
-                        <Square className="h-3 w-3" />
-                        {cmd.status === "executing" ? "取消执行" : "取消任务"}
-                      </button>
-                    </div>
-                  )}
-
-                  {/* Inline Multi-Turn Follow-up (Resume Session) */}
-                  {(cmd.status === "awaiting_confirm" ||
-                    cmd.status === "completed" ||
-                    cmd.status === "committed" ||
-                    cmd.status === "failed" ||
-                    cmd.status === "cancelled") && (
-                    <div className="mt-3 flex flex-col gap-2 rounded-lg border border-zinc-200 bg-white p-2.5 sm:flex-row sm:items-center dark:border-zinc-800 dark:bg-zinc-900">
-                      <input
-                        value={followupTextMap[cmd.id] ?? ""}
-                        onChange={(e) =>
-                          setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
-                        }
-                        onKeyDown={(e) => {
-                          if (e.key === "Enter" && !e.shiftKey) {
-                            e.preventDefault();
-                            if ((followupTextMap[cmd.id] ?? "").trim() && busy === null) {
-                              void handleFollowup(cmd);
-                            }
-                          }
-                        }}
-                        placeholder={
-                          cmd.agentSessionId
-                            ? "在同一会话中继续追问、微调或追加操作（自动 Resume 上下文）..."
-                            : "基于本任务上下文继续追问或追加操作..."
-                        }
-                        className="flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950"
-                      />
-                      <button
-                        type="button"
-                        disabled={busy !== null || !(followupTextMap[cmd.id] ?? "").trim()}
-                        onClick={() => void handleFollowup(cmd)}
-                        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-100 dark:text-zinc-900 dark:hover:bg-zinc-200"
-                      >
-                        <Send className="h-3.5 w-3.5" />
-                        {busy === `followup-${cmd.id}`
-                          ? "派发中..."
-                          : cmd.agentSessionId
-                            ? "继续追问 (Resume)"
-                            : "继续追问"}
-                      </button>
-                    </div>
-                  )}
-
-                  {(cmd.status === "failed" || cmd.status === "cancelled") && (
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      {cmd.taskMode === "action" && cmd.actionPlan && !cmd.actionExecuted && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => setConfirmState({ type: "execute-action", cmd })}
-                          className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50"
-                        >
-                          <CheckCircle2 className="h-3.5 w-3.5" />
-                          重试执行已确认方案
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        disabled={busy !== null}
-                        onClick={() => void handleRetry(cmd)}
-                        className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                      >
-                        <RefreshCw className="h-3.5 w-3.5" />
-                        {cmd.taskMode === "action" ? "重新核验拟定" : "重新执行"}
-                      </button>
-                      {cmd.changedFiles.length > 0 && (
-                        <button
-                          type="button"
-                          disabled={busy !== null}
-                          onClick={() => setConfirmState({ type: "revert", cmd })}
-                          className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-xs font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
-                        >
-                          <RotateCcw className="h-3.5 w-3.5" />
-                          清理残留改动
-                        </button>
-                      )}
-                    </div>
+      )}
+      {section === "config" && (
+        <div className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-zinc-800 dark:bg-zinc-900">
+          <form
+            onSubmit={handleSaveConfig}
+            onChange={() => setConfigDirty(true)}
+            className="space-y-6"
+          >
+            <section className="space-y-4">
+              <h2 className="text-base font-semibold">指令与执行权限</h2>
+              <div className="grid gap-4 sm:grid-cols-2 [&>div]:min-w-0">
+                <div>
+                  <label htmlFor="aiCommand.prefix" className="mb-1.5 block text-sm font-medium">触发前缀</label>
+                  <input
+                    id="aiCommand.prefix"
+                    value={prefix}
+                    onChange={(e) => setPrefix(e.target.value)}
+                    placeholder="/ai"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="aiCommand.engine" className="mb-1.5 block text-sm font-medium">执行引擎</label>
+                  <select
+                    id="aiCommand.engine"
+                    value={engine}
+                    onChange={(e) => setEngine(e.target.value as AiCommandEngine)}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  >
+                    <option value="codex_cli">Codex CLI（推荐）</option>
+                    <option value="agy_cli">Antigravity CLI</option>
+                    <option value="openai_tools">OpenAI API + 本地代码工具</option>
+                  </select>
+                  {engine !== "openai_tools" && (
+                    <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                      使用 <code>{engine === "codex_cli" ? "codex exec" : "agy --mode auto"}</code> 运行
+                    </p>
                   )}
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+              </div>
+              <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
+                <input
+                  id="aiCommand.allowBareBotDm"
+                  type="checkbox"
+                  className="mt-1"
+                  checked={allowBareBotDm}
+                  onChange={(e) => setAllowBareBotDm(e.target.checked)}
+                />
+                <span>
+                  <strong>机器人私聊免前缀</strong> · 在机器人私聊中直接发送任务即可触发。其他会话仍需前缀。
+                </span>
+              </label>
+              <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
+                <input
+                  id="aiCommand.enableFullLocalCapabilities"
+                  type="checkbox"
+                  className="mt-1"
+                  checked={enableFullLocalCapabilities}
+                  onChange={(e) => setEnableFullLocalCapabilities(e.target.checked)}
+                />
+                <span>
+                  <strong>完整本机工具权限</strong> ·
+                  允许使用本机技能、命令行、浏览器和桌面操作。关闭后仅在受限工作区内运行。
+                </span>
+              </label>
+            </section>
 
+            <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
+              <h2 className="text-base font-semibold">办公动作</h2>
+              <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
+                <input
+                  id="aiCommand.allowExternalActionExecution"
+                  type="checkbox"
+                  className="mt-1"
+                  checked={allowExternalActionExecution}
+                  onChange={(e) => setAllowExternalActionExecution(e.target.checked)}
+                />
+                <span>
+                  <strong>允许办公动作写入</strong> · 使用本机工具更新飞书表格、文档、任务或内部单据。
+                  {allowExternalActionExecution && (executionPolicy === "autonomous" ? "当前为自主执行，可能直接写入。" : "写入前需人工确认。")}
+                </span>
+              </label>
+              <div>
+                <label htmlFor="aiCommand.executionPolicy" className="mb-1.5 block text-sm font-medium">
+                  写入策略（表格、文档、浏览器和桌面）
+                </label>
+                <select
+                  id="aiCommand.executionPolicy"
+                  value={executionPolicy}
+                  onChange={(e) => setExecutionPolicy(e.target.value as AiCommandExecutionPolicy)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="confirm_before_write">写入前确认（推荐）</option>
+                  <option value="autonomous">自主执行，可能直接写入</option>
+                </select>
+              </div>
+            </section>
+
+            <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
+              <h2 className="text-base font-semibold">代码提交</h2>
+              <div>
+                <label htmlFor="aiCommand.commitMode" className="mb-1.5 block text-sm font-medium">修改代码后的提交策略</label>
+                <select
+                  id="aiCommand.commitMode"
+                  value={commitMode}
+                  onChange={(e) => setCommitMode(e.target.value as AiCommandCommitMode)}
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                >
+                  <option value="confirm_before_commit">审查改动后确认提交（推荐）</option>
+                  <option value="auto_local_commit">Git 自动本地提交</option>
+                  <option value="auto_commit_and_push">验证后自动提交并推送</option>
+                </select>
+                {commitMode !== "confirm_before_commit" && (
+                  <p className="mt-2 text-sm text-amber-800 dark:text-amber-300">
+                    {commitMode === "auto_local_commit"
+                      ? "推送和 SVN 提交仍需确认。"
+                      : "此模式会直接写入远端仓库，包括 SVN 提交。"}
+                  </p>
+                )}
+              </div>
+              <label className="flex items-start gap-2.5 rounded-lg bg-amber-50 p-3 text-sm leading-relaxed text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
+                <input
+                  id="aiCommand.allowDirectCommitKeyword"
+                  type="checkbox"
+                  className="mt-1"
+                  checked={allowDirectCommitKeyword}
+                  onChange={(e) => setAllowDirectCommitKeyword(e.target.checked)}
+                />
+                <span>
+                  <strong>允许关键词跳过确认</strong> · 在 <code>{prefix || "/ai"}</code>{" "}
+                  指令中写明「直接提交」「自动提交」或「直接push」时，允许跳过卡片确认，直接提交并推送。
+                </span>
+              </label>
+            </section>
+
+            <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
+              <h2 className="text-base font-semibold">运行时间与模型</h2>
+              <div className="grid gap-4 sm:grid-cols-2 [&>div]:min-w-0">
+                <div>
+                  <label htmlFor="aiCommand.timeoutSeconds" className="mb-1.5 block text-sm font-medium">单任务超时（秒）</label>
+                  <input
+                    id="aiCommand.timeoutSeconds"
+                    type="number"
+                    min={30}
+                    max={1800}
+                    value={timeoutSeconds}
+                    onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="aiCommand.lookbackMinutes" className="mb-1.5 block text-sm font-medium">指令回溯窗口（分钟）</label>
+                  <input
+                    id="aiCommand.lookbackMinutes"
+                    type="number"
+                    min={1}
+                    max={120}
+                    value={lookbackMinutes}
+                    onChange={(e) => setLookbackMinutes(Number(e.target.value))}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="aiCommand.codexModel" className="mb-1.5 block text-sm font-medium">Codex 指定模型（留空用默认）</label>
+                  <input
+                    id="aiCommand.codexModel"
+                    value={codexModel}
+                    onChange={(e) => setCodexModel(e.target.value)}
+                    placeholder="留空沿用本机 Codex 默认模型"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="aiCommand.agyModel" className="mb-1.5 block text-sm font-medium">AGY 指定模型（留空用默认）</label>
+                  <input
+                    id="aiCommand.agyModel"
+                    value={agyModel}
+                    onChange={(e) => setAgyModel(e.target.value)}
+                    placeholder="留空沿用本机 AGY 默认模型"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+              </div>
+              <div>
+                <label htmlFor="aiCommand.extraSystemPrompt" className="mb-1.5 block text-sm font-medium">附加工程规范 / 提交约束（可选）</label>
+                <textarea
+                  id="aiCommand.extraSystemPrompt"
+                  rows={2}
+                  value={extraSystemPrompt}
+                  onChange={(e) => setExtraSystemPrompt(e.target.value)}
+                  placeholder="修改代码后运行 npm test，并按 Conventional Commits 规范填写提交说明。"
+                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                />
+              </div>
+            </section>
+
+            <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-zinc-200 bg-white px-4 py-4 text-sm sm:-mx-6 sm:-mb-6 sm:px-6 dark:border-zinc-700 dark:bg-zinc-900">
+              <span className="text-sm text-zinc-500 dark:text-zinc-400">
+                {configDirty ? "本页有未保存的修改" : "设置已同步"}
+              </span>
+              <div className="flex items-center gap-3">
+                {configDirty && (
+                  <button type="button" disabled={busy !== null} onClick={() => setConfigDirty(false)}>
+                    撤销修改
+                  </button>
+                )}
+                <button
+                  type="submit"
+                  disabled={busy !== null || !configDirty}
+                  className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                >
+                  {busy === "save-cfg" ? "保存中…" : "保存执行策略"}
+                </button>
+              </div>
+            </div>
+          </form>
+        </div>
+      )}
+      {section === "history" && (
+        <>
+          <div className="flex flex-wrap items-center gap-3">
+            <div role="group" aria-label="筛选任务" className="flex flex-wrap items-center gap-1">
+              {filters.map(({ status, count }) => (
+                <button
+                  key={status}
+                  aria-pressed={statusFilter === status}
+                  onClick={() => show(status === "awaiting_confirm" ? "pending" : status)}
+                  title={status === "active" ? "排队中、执行中、动作执行中和提交中" : undefined}
+                  className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-2 text-sm font-medium ${
+                    statusFilter === status
+                      ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
+                      : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
+                  }`}
+                >
+                  {status === "all" ? "全部" : status === "active" ? "进行中" : STATUS_META[status].label}
+                  <span className={`text-xs tabular-nums ${status === "failed" && counts?.failed ? "text-rose-600 dark:text-rose-400" : ""}`}>
+                    {counts?.[count] ?? "–"}
+                  </span>
+                </button>
+              ))}
+            </div>
+            <label className="flex min-w-0 grow basis-48 items-center gap-2 rounded-lg border border-zinc-200 bg-white px-3 py-2 focus-within:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900">
+              <Search className="size-4 text-zinc-500" />
+              <input
+                type="search"
+                aria-label="搜索任务"
+                className="min-w-0 flex-1 text-sm outline-none"
+                placeholder="搜索任务、工程或会话"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </label>
+          </div>
+          {!selectedFilter && (
+            <p className="text-sm text-zinc-600 dark:text-zinc-400">
+              仅查看「{STATUS_META[statusFilter].label}」的任务
+              <button className="ml-3 text-blue-600 dark:text-blue-400" onClick={() => show("active")}>查看所有进行中任务</button>
+            </p>
+          )}
+          {loaded && query && counts && (
+            <p role="status" className="text-sm text-zinc-600 dark:text-zinc-400">
+              共匹配 {counts.total} 条任务，各状态数量已按搜索词统计。
+              <button className="ml-2 text-blue-600 dark:text-blue-400" onClick={() => setSearch("")}>清空搜索</button>
+            </p>
+          )}
+          {loadError && (
+            <div
+              role="alert"
+              className="rounded-xl bg-rose-50 p-4 text-sm text-rose-700 dark:bg-rose-500/10 dark:text-rose-300"
+            >
+              任务加载失败 · {loadError}{" "}
+              <button className="ml-3 underline" onClick={() => void loadData()}>
+                重试
+              </button>
+            </div>
+          )}
+          {loaded && commandId && !query && !commands.some((c) => c.id === commandId) && (
+            <p role="status" className="text-sm text-zinc-500">
+              未找到任务 #{commandId}，可能已被清理。
+            </p>
+          )}
+          {!loaded ? (
+            !loadError && (
+              <p role="status" className="py-12 text-center text-sm text-zinc-500">
+                加载任务中…
+              </p>
+            )
+          ) : commands.length === 0 ? (
+            <div className="flex flex-col items-center gap-2 rounded-2xl border border-zinc-200 bg-white px-6 py-14 text-center dark:border-zinc-800 dark:bg-zinc-900">
+              <div className="mb-2 grid size-12 place-items-center rounded-2xl bg-blue-50 text-blue-600 dark:bg-blue-500/15 dark:text-blue-300">
+                <ListChecks />
+              </div>
+              <h2 className="font-semibold">
+                {query ? "未找到匹配任务" : statusFilter === "all" ? "还没有任务" : "当前筛选下暂无任务"}
+              </h2>
+              <p className="text-sm text-zinc-500 dark:text-zinc-400">
+                {query
+                  ? "试试更短的关键词，或切换筛选条件。"
+                  : "从这里或飞书发起任务后，可在此查看进展、审查改动和确认操作。"}
+              </p>
+              {(!query || statusFilter !== "all") && (
+                <button
+                  className="mt-2 text-sm font-medium text-blue-600 dark:text-blue-400"
+                  onClick={() => show(statusFilter !== "all" ? "all" : "new")}
+                >
+                  {statusFilter !== "all" ? "查看全部状态" : "新建任务"}
+                </button>
+              )}
+            </div>
+          ) : (
+            <div className="mt-4 space-y-4">
+              {commands.map((cmd) => {
+                const meta = STATUS_META[cmd.status] ?? { label: cmd.status, tone: "neutral" };
+                const showDiff = Boolean(expandedDiff[cmd.id] ?? cmd.status === "awaiting_confirm");
+                const commitVal = commitMsgMap[cmd.id] ?? cmd.commitMessage;
+
+                const replyVal = replyTextMap[cmd.id] ?? replyFor(cmd);
+                return (
+                  <div
+                    key={cmd.id}
+                    id={`command-${cmd.id}`}
+                    className={`min-w-0 rounded-2xl border bg-white p-4 sm:p-5 dark:bg-zinc-900 ${
+                      commandId === cmd.id
+                        ? "border-blue-400 ring-2 ring-blue-500/10"
+                        : "border-zinc-200 dark:border-zinc-800"
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 text-xs text-zinc-500 dark:text-zinc-400">
+                      <div className="flex min-w-0 flex-wrap items-center gap-2.5">
+                        <Badge tone={meta.tone}>{meta.label}</Badge>
+                        <span className="inline-flex items-center gap-1.5 font-medium text-zinc-700 dark:text-zinc-200">
+                          {cmd.taskMode === "action" ? (
+                            <><Bot className="size-4 shrink-0" />办公动作{cmd.actionExecuted ? " · 已验收" : ""}</>
+                          ) : (
+                            <><GitBranch className="size-4 shrink-0" />{cmd.projectName || "代码任务"}
+                              {cmd.vcsBranch ? ` · ${cmd.vcsBranch}` : ""}
+                              {cmd.vcsType !== "none" ? ` (${cmd.vcsType})` : ""}</>
+                          )}
+                        </span>
+                        <span className="tabular-nums">#{cmd.id}</span>
+                      </div>
+                      <time dateTime={cmd.createdAt} className="tabular-nums">
+                        {cmd.sourceChannel === "console" ? "控制台" : cmd.isBotDm ? "机器人私聊" : cmd.chatName || "飞书"}
+                        {cmd.durationMs > 0 ? ` · ${(cmd.durationMs / 1000).toFixed(1)} 秒` : ""} ·{" "}
+                        {new Date(cmd.createdAt).toLocaleString("zh-CN", { hour12: false })}
+                      </time>
+                    </div>
+
+                    <h2 className="mt-3 whitespace-pre-wrap text-base font-semibold leading-relaxed">{cmd.instruction}</h2>
+                    <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-zinc-500 dark:text-zinc-400">
+                      <span>{ENGINE_LABELS[cmd.engine] ?? cmd.engine}</span>
+                      {(cmd.turnCount > 1 || cmd.agentSessionId) && (
+                        <span>{cmd.turnCount > 1 ? `多轮会话 · 第 ${cmd.turnCount} 轮` : "可继续原会话"}</span>
+                      )}
+                      {cmd.linkedDraftId > 0 && <span>关联草稿 #{cmd.linkedDraftId}</span>}
+                      {cmd.commitHash && (
+                        <span className="text-emerald-700 dark:text-emerald-400">
+                          {cmd.commitHash}{cmd.pushed ? " · 已推送" : " · 仅本地"}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="mt-3 space-y-3 text-sm leading-relaxed text-zinc-700 empty:hidden dark:text-zinc-300">
+                      {cmd.summary && (
+                        <div>
+                          <span className="mr-2 font-semibold text-zinc-800 dark:text-zinc-100">结果</span>
+                          <span>{cmd.summary}</span>
+                        </div>
+                      )}
+                      {cmd.analysis && (
+                        <details>
+                          <summary className="cursor-pointer text-sm text-zinc-600 dark:text-zinc-400">
+                            分析详情
+                          </summary>
+                          <p className="mt-1.5 whitespace-pre-wrap text-sm leading-relaxed text-zinc-700 dark:text-zinc-300">
+                            {cmd.analysis}
+                          </p>
+                        </details>
+                      )}
+                      {cmd.taskMode === "action" && cmd.actionExecutionResult && (
+                        <div className="whitespace-pre-wrap rounded-lg bg-emerald-50/70 px-4 py-3 text-sm leading-relaxed text-emerald-900 dark:bg-emerald-500/10 dark:text-emerald-200">
+                          <div className="mb-1 font-semibold">写入和核验结果</div>
+                          {cmd.actionExecutionResult}
+                        </div>
+                      )}
+                      {cmd.verification && (
+                        <div className="text-sm text-emerald-700 dark:text-emerald-400">
+                          <strong className="mr-2">验证</strong>{cmd.verification}
+                        </div>
+                      )}
+                      {cmd.errorMessage && (
+                        <div className="text-rose-600 dark:text-rose-400"><strong className="mr-2">异常</strong>{cmd.errorMessage}</div>
+                      )}
+                    </div>
+
+                    {/* Changed Files + Collapsible Diff */}
+                    {cmd.changedFiles.length > 0 && (
+                      <div className="mt-4 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+                        <button
+                          type="button"
+                          aria-expanded={showDiff}
+                          onClick={() => setExpandedDiff((prev) => ({ ...prev, [cmd.id]: !showDiff }))}
+                          className="flex w-full items-center justify-between text-left text-sm font-semibold text-zinc-700 dark:text-zinc-200"
+                        >
+                          <span className="inline-flex items-center gap-1.5">
+                            {showDiff ? (
+                              <ChevronDown className="h-3.5 w-3.5" />
+                            ) : (
+                              <ChevronRight className="h-3.5 w-3.5" />
+                            )}
+                            改动文件（{cmd.changedFiles.length} 个）
+                          </span>
+                          <span className="text-sm font-normal text-blue-600 dark:text-blue-400">
+                            {showDiff ? "收起差异" : "查看差异"}
+                          </span>
+                        </button>
+
+                        <div className="mt-2 flex flex-wrap gap-1.5">
+                          {cmd.changedFiles.map((f) => (
+                            <span
+                              key={f.relPath}
+                              className="inline-flex max-w-full items-center gap-1 rounded bg-zinc-100 px-2 py-0.5 font-mono text-xs text-zinc-700 dark:bg-zinc-800 dark:text-zinc-200"
+                            >
+                              <span className="font-bold text-amber-600">{f.status}</span>
+                              {f.relPath}
+                            </span>
+                          ))}
+                        </div>
+
+                        {showDiff && !cmd.diffPreview && <p className="mt-2 text-sm text-zinc-500">暂无差异预览。</p>}
+                        {showDiff && cmd.diffPreview && (
+                          <pre className="mt-2.5 max-h-72 overflow-auto rounded-lg bg-zinc-950 p-3 font-mono text-xs leading-relaxed text-zinc-100">
+                            {cmd.diffPreview}
+                          </pre>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Structured Action Plan & Confirmation Area (action mode) */}
+                    {cmd.taskMode === "action" && cmd.actionPlan && (
+                      <div className="mt-4 space-y-3 border-t border-zinc-200 pt-4 text-sm dark:border-zinc-800">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-sm font-semibold">
+                            <span className="mr-2 text-zinc-500">{cmd.actionExecuted ? "已执行方案" : "执行方案"}</span>{cmd.actionPlan.title}
+                          </div>
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <Badge
+                              tone={
+                                cmd.actionPlan.riskLevel === "high"
+                                  ? "error"
+                                  : cmd.actionPlan.riskLevel === "low"
+                                    ? "live"
+                                    : "high"
+                              }
+                            >
+                              {cmd.actionPlan.riskLevel === "high"
+                                ? "高风险"
+                                : cmd.actionPlan.riskLevel === "low"
+                                  ? "低风险"
+                                  : "中风险"}
+                            </Badge>
+                            {cmd.actionPlan.toolHint && (
+                              <Badge tone="neutral">{cmd.actionPlan.toolHint}</Badge>
+                            )}
+                          </div>
+                        </div>
+
+                        {cmd.actionPlan.targetSummary && (
+                          <div className="text-sm text-zinc-700 dark:text-zinc-300">
+                            <span className="mr-2 font-medium text-zinc-500">目标</span>
+                            {cmd.actionPlan.targetSummary}
+                          </div>
+                        )}
+
+                        {cmd.actionPlan.changes.length > 0 && (
+                          <div className="overflow-x-auto rounded-lg">
+                            <table className="w-full text-left text-sm">
+                              <thead className="bg-zinc-50 text-zinc-600 max-sm:sr-only dark:bg-zinc-800/70 dark:text-zinc-300">
+                                <tr>
+                                  <th className="px-3 py-2 font-medium">项目</th>
+                                  <th className="px-3 py-2 font-medium">变更前</th>
+                                  <th className="px-3 py-2 font-medium">拟变更后</th>
+                                  <th className="px-3 py-2 font-medium">核验依据</th>
+                                </tr>
+                              </thead>
+                              <tbody className="divide-y divide-zinc-100 dark:divide-zinc-800">
+                                {cmd.actionPlan.changes.map((ch, idx) => (
+                                  <tr key={`${ch.item}-${idx}`} className="max-sm:grid max-sm:gap-1 max-sm:bg-zinc-50 max-sm:py-2 max-sm:[&>td]:py-1 dark:max-sm:bg-zinc-800">
+                                    <td className="px-3 py-2 font-medium text-zinc-800 dark:text-zinc-100">
+                                      {ch.item}
+                                    </td>
+                                    <td className="px-3 py-2 font-mono text-zinc-500">
+                                      <span aria-hidden className="mr-2 inline-block w-16 font-sans sm:hidden">变更前</span>
+                                      {ch.before || "-"}
+                                    </td>
+                                    <td className="px-3 py-2 font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                                      <span aria-hidden className="mr-2 inline-block w-16 font-sans sm:hidden">拟变更后</span>
+                                      {ch.after}
+                                    </td>
+                                    <td className="px-3 py-2 text-zinc-600 dark:text-zinc-400">
+                                      <span aria-hidden className="mr-2 inline-block w-16 font-sans sm:hidden">核验依据</span>
+                                      {ch.reason || "-"}
+                                    </td>
+                                  </tr>
+                                ))}
+                              </tbody>
+                            </table>
+                          </div>
+                        )}
+
+                        {cmd.actionPlan.executionSteps.length > 0 && (
+                          <div className="text-sm text-zinc-700 dark:text-zinc-300">
+                            <div className="font-semibold">执行步骤</div>
+                            <ol className="mt-1.5 list-decimal space-y-1 pl-5">
+                              {cmd.actionPlan.executionSteps.map((st, idx) => (
+                                <li key={idx}>{st}</li>
+                              ))}
+                            </ol>
+                          </div>
+                        )}
+
+                        {cmd.actionPlan.warnings.length > 0 && (
+                          <div className="rounded-lg bg-amber-50 px-3 py-2 text-sm text-amber-900 dark:bg-amber-500/20 dark:text-amber-200">
+                            <strong className="mr-2">请留意</strong>{cmd.actionPlan.warnings.join(" · ")}
+                          </div>
+                        )}
+
+                        {cmd.status === "awaiting_confirm" && !cmd.actionExecuted && (
+                          <div className="space-y-3 pt-1">
+                            <div>
+                              <label htmlFor={`action-note-${cmd.id}`} className="mb-1.5 block text-sm font-medium">
+                                补充要求（可选，留空将按上述方案执行）
+                              </label>
+                              <input
+                                id={`action-note-${cmd.id}`}
+                                readOnly={busy !== null}
+                                value={actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? ""}
+                                onChange={(e) => {
+                                  setActionNoteMap((prev) => ({
+                                    ...prev,
+                                    [cmd.id]: e.target.value,
+                                  }));
+                                }}
+                                placeholder="例如，将第一项改为计划归还，其余继续使用"
+                                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
+                              />
+                            </div>
+                            <div className="flex flex-wrap gap-2">
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => setConfirmState({ type: "execute-action", cmd })}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                确认写入
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleReplanAction(cmd)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                              >
+                                <RefreshCw className="h-3.5 w-3.5" />
+                                重新拟定方案
+                              </button>
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleCancel(cmd)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                              >
+                                <Square className="h-3 w-3" />
+                                取消任务
+                              </button>
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Commit Confirmation Area */}
+                    {cmd.taskMode !== "action" &&
+                      cmd.status === "awaiting_confirm" &&
+                      cmd.changedFiles.length > 0 && (
+                        <div className="mt-4 space-y-3">
+                          {cmd.vcsType !== "none" && (
+                            <div>
+                              <label htmlFor={`commit-message-${cmd.id}`} className="mb-1.5 block text-sm font-medium">
+                                提交说明
+                              </label>
+                              <input
+                                id={`commit-message-${cmd.id}`}
+                                readOnly={busy !== null}
+                                value={commitVal}
+                                onChange={(e) => {
+                                  setCommitMsgMap((prev) => ({ ...prev, [cmd.id]: e.target.value }));
+                                }}
+                                className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-sm outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
+                              />
+                            </div>
+                          )}
+                          <div className="flex flex-wrap gap-2">
+                            {cmd.vcsType !== "none" && (
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => setConfirmState({ type: "commit-push", cmd })}
+                                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                              >
+                                <CheckCircle2 className="h-3.5 w-3.5" />
+                                {cmd.vcsType === "svn" ? "提交到 SVN" : "提交并推送"}
+                              </button>
+                            )}
+                            {cmd.vcsType === "git" && (
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                onClick={() => void handleCommit(cmd, false)}
+                                className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+                              >
+                                <GitCommitHorizontal className="h-3.5 w-3.5" />
+                                仅本地提交
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={busy !== null}
+                              onClick={() => setConfirmState({ type: "revert", cmd })}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                            >
+                              <RotateCcw className="h-3.5 w-3.5" />
+                              撤销本次改动
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Optional Push or Notify Linked Chat */}
+                    {(cmd.status === "committed" || cmd.status === "completed") && (
+                      <div className="mt-3 space-y-2">
+                        {cmd.status === "committed" && cmd.vcsType === "git" && !cmd.pushed && (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => void handlePush(cmd)}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                          >
+                            <Upload className="h-3.5 w-3.5" />
+                            推送到远端
+                          </button>
+                        )}
+
+                        {cmd.linkedChatId &&
+                          !cmd.replySent &&
+                          (cmd.replyFilled ? (
+                            <p className="text-sm text-amber-700 dark:text-amber-300">
+                              已填入「{cmd.linkedChatName || "原会话"}」。请在飞书网页版确认是否已手动发送。
+                            </p>
+                          ) : (
+                            <div className="space-y-2 border-t border-zinc-200 pt-4 dark:border-zinc-800">
+                              <label className="block text-sm font-medium" htmlFor={`notify-${cmd.id}`}>
+                                同步结果到「{cmd.linkedChatName || "原会话"}」
+                              </label>
+                              <textarea
+                                id={`notify-${cmd.id}`}
+                                rows={2}
+                                value={replyVal}
+                                readOnly={busy !== null}
+                                aria-invalid={!replyVal.trim()}
+                                onChange={(e) =>
+                                  setReplyTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                                }
+                                className="block w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
+                              />
+                              <div className="flex flex-wrap items-center justify-between gap-3">
+                                <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                                  {!replyVal.trim()
+                                    ? "请输入同步内容后再发送。"
+                                    : config?.feishuCopilot.appendAiGeneratedTag &&
+                                      `发送时附加 ${config.feishuCopilot.aiGeneratedTagText}`}
+                                </span>
+                                <button
+                                  disabled={busy !== null || !replyVal.trim()}
+                                  onClick={() => void handleNotifyChat(cmd)}
+                                  className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
+                                >
+                                  <MessageSquareShare className="size-4" />
+                                  {busy === `notify-${cmd.id}`
+                                    ? "处理中…"
+                                    : fillOnly
+                                      ? "填入飞书网页版"
+                                      : "确认同步到原会话"}
+                                </button>
+                              </div>
+                            </div>
+                          ))}
+                        {cmd.replySent && cmd.linkedChatName && (
+                          <div className="text-sm font-medium text-emerald-600">
+                            已用本人账号将结果发到「{cmd.linkedChatName}」
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {/* Running / Executing / Failed Controls */}
+                    {(cmd.status === "queued" ||
+                      cmd.status === "running" ||
+                      cmd.status === "executing") && (
+                      <div className="mt-3 space-y-2">
+                        {cmd.progressLog && (
+                          <div className="rounded-lg bg-zinc-950 p-3">
+                            <div className="mb-2 text-xs font-medium text-zinc-300">
+                              实时执行进度
+                            </div>
+                            <pre className="max-h-40 overflow-auto whitespace-pre-wrap font-mono text-xs leading-relaxed text-emerald-300">
+                              {cmd.progressLog}
+                            </pre>
+                          </div>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() => void handleCancel(cmd)}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                        >
+                          <Square className="h-3 w-3" />
+                          {cmd.status === "executing" ? "取消执行" : "取消任务"}
+                        </button>
+                      </div>
+                    )}
+
+                    {/* Inline Multi-Turn Follow-up (Resume Session) */}
+                    {(cmd.status === "awaiting_confirm" ||
+                      cmd.status === "completed" ||
+                      cmd.status === "committed" ||
+                      cmd.status === "failed" ||
+                      cmd.status === "cancelled") && (
+                      <div className="mt-4 flex flex-col gap-2 border-t border-zinc-200 pt-4 sm:flex-row sm:items-center dark:border-zinc-800">
+                        <input
+                          aria-label={`追问任务 #${cmd.id}`}
+                          readOnly={busy !== null}
+                          value={followupTextMap[cmd.id] ?? ""}
+                          onChange={(e) =>
+                            setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) {
+                              e.preventDefault();
+                              if ((followupTextMap[cmd.id] ?? "").trim() && busy === null) {
+                                void handleFollowup(cmd);
+                              }
+                            }
+                          }}
+                          placeholder={
+                            cmd.agentSessionId
+                              ? "在原会话中继续追问或补充要求"
+                              : "继续追问或补充任务要求"
+                          }
+                          className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950"
+                        />
+                        <button
+                          type="button"
+                          disabled={busy !== null || !(followupTextMap[cmd.id] ?? "").trim()}
+                          onClick={() => void handleFollowup(cmd)}
+                          className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:bg-zinc-100 disabled:text-zinc-600 dark:disabled:bg-zinc-800 dark:disabled:text-zinc-300"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          {busy === `followup-${cmd.id}`
+                            ? "正在发送…"
+                            : cmd.agentSessionId
+                              ? "继续原会话"
+                              : "继续追问"}
+                        </button>
+                      </div>
+                    )}
+
+                    {(cmd.status === "failed" || cmd.status === "cancelled") && (
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        {cmd.taskMode === "action" && cmd.actionPlan && !cmd.actionExecuted && (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => setConfirmState({ type: "execute-action", cmd })}
+                            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-700 px-3 py-2 text-sm font-semibold text-white hover:bg-emerald-800 disabled:opacity-50"
+                          >
+                            <CheckCircle2 className="h-3.5 w-3.5" />
+                            重新确认写入
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={busy !== null}
+                          onClick={() => void handleRetry(cmd)}
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          <RefreshCw className="h-3.5 w-3.5" />
+                          {cmd.taskMode === "action" ? "重新拟定方案" : "重新执行"}
+                        </button>
+                        {cmd.changedFiles.length > 0 && (
+                          <button
+                            type="button"
+                            disabled={busy !== null}
+                            onClick={() => setConfirmState({ type: "revert", cmd })}
+                            className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-sm font-medium text-rose-700 hover:bg-rose-100 disabled:opacity-50 dark:border-rose-500/30 dark:bg-rose-500/15 dark:text-rose-300 dark:hover:bg-rose-500/25"
+                          >
+                            <RotateCcw className="h-3.5 w-3.5" />
+                            清理残留改动
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          {loaded && !!counts?.total && (
+            <div className="flex flex-wrap items-center justify-between gap-2 text-sm text-zinc-500 dark:text-zinc-400">
+              <span>{(selectedCount ?? commands.length) > 50 || (!selectedFilter && commands.length >= 50)
+                ? `已显示最近 50 条任务${commands.length > 50 ? "及定位的任务" : ""}，可搜索更早的记录。`
+                : ""}</span>
+              <button
+                type="button"
+                disabled={busy !== null}
+                className="inline-flex items-center gap-1.5 rounded-lg p-2 hover:bg-rose-50 hover:text-rose-600 dark:hover:bg-rose-500/10"
+                onClick={() => setConfirmState({ type: "clear" })}
+              >
+                <Trash2 className="size-4" />
+                清空全部任务记录
+              </button>
+            </div>
+          )}
+        </>
+      )}
       <ConfirmDialog
         open={confirmState !== null}
         danger={confirmState?.type !== "commit-push" && confirmState?.type !== "execute-action"}
         title={
           confirmState?.type === "clear"
-            ? "清空全部 /ai 任务历史？"
+            ? "清空全部 AI 任务记录？"
             : confirmState?.type === "execute-action"
-              ? `确认执行动作任务 #${confirmState.cmd.id}？`
+              ? `确认写入办公任务 #${confirmState.cmd.id}？`
               : confirmState?.type === "commit-push"
                 ? confirmState.cmd.vcsType === "svn"
-                  ? `确认 SVN Commit 任务 #${confirmState.cmd.id}？`
-                  : `确认 Commit 并 Push 任务 #${confirmState.cmd.id}？`
+                  ? `确认将任务 #${confirmState.cmd.id} 提交到 SVN？`
+                  : `确认提交并推送任务 #${confirmState.cmd.id}？`
                 : confirmState?.type === "revert"
                   ? `确认撤销任务 #${confirmState.cmd.id} 的本地改动？`
                   : ""
         }
         description={
           confirmState?.type === "clear"
-            ? `将删除全部 ${counts?.total ?? commands.length} 条 /ai 任务记录，此操作不可撤销（不影响本地代码仓库）。`
+            ? `将删除全部${results?.totalAll == null ? "" : ` ${results.totalAll} 条`} AI 任务记录，包括当前筛选外的任务。此操作不可撤销，不影响本地代码仓库。`
             : confirmState?.type === "execute-action"
-              ? `方案：${confirmState.cmd.actionPlan?.title || confirmState.cmd.summary}\n目标：${confirmState.cmd.actionPlan?.targetSummary || "目标资源"}\n变更数：${confirmState.cmd.actionPlan?.changes.length ?? 0} 项${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim() ? `\n补充微调：${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim()}` : ""}\n确认后将调用本地 Agent 实际写入并回读核验。`
+              ? `方案：${confirmState.cmd.actionPlan?.title || confirmState.cmd.summary}\n目标：${confirmState.cmd.actionPlan?.targetSummary || "目标资源"}\n变更数：${confirmState.cmd.actionPlan?.changes.length ?? 0} 项${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim() ? `\n补充要求：${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim()}` : ""}\n确认后将使用本机工具写入目标，并核验写入结果。`
               : confirmState?.type === "commit-push"
-                ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(commitMsgMap[confirmState.cmd.id] ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n确认后将直接提交并推送到远端仓库。`
+                ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(commitMsgMap[confirmState.cmd.id] ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n${confirmState.cmd.vcsType === "svn" ? "确认后将直接提交到 SVN 服务器。" : "确认后将直接提交并推送到远端仓库。"}`
                 : confirmState?.type === "revert"
                   ? `将还原或清理任务 #${confirmState.cmd.id} 涉及的 ${confirmState.cmd.changedFiles.length} 个本地改动文件，未提交修改将被丢弃。`
                   : ""
@@ -1369,8 +1581,8 @@ export function AiCommandPage({
               ? "确认并执行写入"
               : confirmState?.type === "commit-push"
                 ? confirmState.cmd.vcsType === "svn"
-                  ? "确认 SVN Commit"
-                  : "确认 Commit 并 Push"
+                  ? "确认提交到 SVN"
+                  : "确认提交并推送"
                 : "确认撤销改动"
         }
         busy={

@@ -32,6 +32,187 @@ afterEach(() => {
   }
 });
 
+function storeDraft(rt: CyberStarRuntime, key: string, status: CopilotDraftRecord["status"] = "pending", ageHours = 0) {
+  const iso = new Date(Date.now() - ageHours * 3600_000).toISOString();
+  return rt.storage.insertCopilotDraft({
+    feishuMessageId: key, chatId: "oc_test", chatName: "测试", chatType: "p2p",
+    senderId: "ou_test", senderName: "同事", originalText: "今天开会吗？", messageCreatedAt: iso,
+    urgency: "low", aiSummary: "", aiReason: "", suggestedReply: "原建议", editedReply: "上次编辑",
+    cardMessageId: "", replyMessageId: "", status, digestState: "queued",
+    errorMessage: "", createdAt: iso, updatedAt: iso,
+  });
+}
+
+describe("Legacy draft retention", () => {
+  it("keeps pending and failed drafts for the full legacy period on first maintenance", async () => {
+    const dataDir = makeTmpDir();
+    const seed = new CyberStarRuntime({ dataDir, loadEnv: false });
+    try {
+      seed.storage.setKv("app_config", { feishuCopilot: { draftRetentionHours: 168 } });
+      storeDraft(seed, "legacy_pending", "pending", 96);
+      storeDraft(seed, "legacy_failed", "failed", 96);
+      storeDraft(seed, "expired", "pending", 192);
+    } finally {
+      await seed.stop();
+    }
+
+    const rt = new CyberStarRuntime({ dataDir, loadEnv: false });
+    try {
+      expect(rt.configManager.config.feishuCopilot.pendingDraftRetentionHours).toBe(168);
+      expect(rt.runMaintenance().deletedDrafts).toBe(1);
+      expect(rt.storage.getCopilotDraftCounts()).toMatchObject({ total: 2, pending: 1, failed: 1 });
+      rt.configManager.updateFromPatch({ feishuCopilot: { pendingDraftRetentionHours: 12 } });
+      rt.configManager.updateFromPatch({ feishuCopilot: { draftRetentionHours: 240 } });
+      expect(rt.configManager.config.feishuCopilot.pendingDraftRetentionHours).toBe(12);
+    } finally {
+      await rt.stop();
+    }
+
+    const reopened = new CyberStarRuntime({ dataDir, loadEnv: false });
+    try {
+      expect(reopened.configManager.config.feishuCopilot.pendingDraftRetentionHours).toBe(12);
+      expect(reopened.runMaintenance().deletedDrafts).toBe(2);
+    } finally {
+      await reopened.stop();
+    }
+  });
+
+  it("restores legacy backups with the longer TTL, preserving explicit settings and global disable", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      const app = createApp(rt);
+      const restore = async (feishuCopilot: Record<string, number>) => {
+        const res = await app.request("/api/system/restore", {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ backup: { schemaVersion: 1, config: { feishuCopilot } } }),
+        });
+        expect(res.status).toBe(200);
+        return rt.configManager.config.feishuCopilot;
+      };
+      expect((await restore({ draftRetentionHours: 240 })).pendingDraftRetentionHours).toBe(240);
+      expect((await restore({ draftRetentionHours: 168, pendingDraftRetentionHours: 6 })).pendingDraftRetentionHours).toBe(6);
+      expect((await restore({ draftRetentionHours: 24 })).pendingDraftRetentionHours).toBe(72);
+      expect((await restore({ draftRetentionHours: 0 })).draftRetentionHours).toBe(0);
+      storeDraft(rt, "disabled", "pending", 96);
+      expect(rt.runMaintenance().deletedDrafts).toBe(0);
+    } finally {
+      await rt.stop();
+    }
+  });
+});
+
+describe("Draft delivery and retention", () => {
+  it("blocks explicit blanks on both the console and the card", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      rt.configManager.updateFromPatch({ feishu: { receiveId: "ou_owner" } });
+      const draft = storeDraft(rt, "om_blank");
+      const sender = vi.spyOn(rt.feishuWebSender, "sendMessageToChat").mockRejectedValue(new Error("unexpected"));
+      const app = createApp(rt);
+      for (const replyText of ["", "   ", null]) {
+        const res = await app.request(`/api/copilot/drafts/${draft.id}/send`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ replyText }),
+        });
+        expect(res.status).toBe(400);
+        expect((await res.json() as { error: string }).error).toContain("不能为空");
+        const card = await rt.copilot.handleCardAction({
+          operator: { open_id: "ou_owner" },
+          action: { name: `btn_send_${draft.id}`, form_value: { reply_text: replyText } },
+        });
+        expect(card.toast).toMatchObject({ type: "warning", content: "回复内容不能为空" });
+      }
+      expect(sender).not.toHaveBeenCalled();
+      expect(rt.storage.getCopilotDraft(draft.id)).toMatchObject({ status: "pending", editedReply: "上次编辑" });
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("keeps fill-only drafts awaiting manual action without learning, re-queueing or resending", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      rt.configManager.updateFromPatch({ feishuCopilot: { webAutoFillOnly: true } });
+      const draft = storeDraft(rt, "om_fill");
+      const sender = vi.spyOn(rt.feishuWebSender, "sendMessageToChat").mockResolvedValue({
+        filledOnly: true, delivered: false, strategy: "test", resolvedChatTitle: "测试", currentUrl: "",
+      });
+      const learn = vi.spyOn(rt.memory, "onReplySent");
+      const filled = await rt.copilot.approveAndSendDraft(draft.id, "今天下午三点");
+      expect(sender).toHaveBeenCalledWith(expect.objectContaining({ fillOnly: true }));
+      expect(filled).toMatchObject({ status: "pending", digestState: "none", replyMessageId: expect.stringMatching(/^web_fill_/) });
+      expect(learn).not.toHaveBeenCalled();
+      expect(rt.storage.getCopilotDraftCounts()).toMatchObject({ sent: 0, pending: 1, digestQueued: 0 });
+      const card = JSON.stringify(FeishuClient.buildCopilotDraftCard(filled));
+      expect(card).toContain("待手动发送");
+      expect(card).not.toContain("btn_send_");
+      expect(card).not.toContain("已发送");
+      rt.configManager.updateFromPatch({ feishuCopilot: { webAutoFillOnly: false } });
+      await expect(rt.copilot.approveAndSendDraft(draft.id)).rejects.toThrow("手动发送");
+      expect(sender).toHaveBeenCalledTimes(1);
+      await rt.copilot.dismissDraft(draft.id);
+      expect(rt.storage.getCopilotDraftCounts()).toMatchObject({ pending: 0, dismissed: 1 });
+      rt.storage.updateCopilotDraft(draft.id, { status: "sent" }); // Legacy fill-only record.
+      expect(rt.memory.bootstrapFromSentDrafts().importedSamples).toBe(0);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("uses separate TTLs in maintenance and manual pruning while honoring global disable", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      for (const state of ["pending", "sent", "failed", "dismissed"] as const) {
+        storeDraft(rt, state, state, 36);
+      }
+      storeDraft(rt, "old", "pending", 80);
+      expect(rt.runMaintenance().deletedDrafts).toBe(3);
+      expect(rt.storage.getCopilotDraftCounts()).toMatchObject({ pending: 1, failed: 1, total: 2 });
+      rt.configManager.updateFromPatch({ feishuCopilot: { draftRetentionHours: 0, pendingDraftRetentionHours: 8 } });
+      expect(rt.copilot.pruneExpiredDrafts().deletedDrafts).toBe(0);
+      rt.configManager.updateFromPatch({ feishuCopilot: { draftRetentionHours: 24 } });
+      expect(rt.copilot.pruneExpiredDrafts().deletedDrafts).toBe(2);
+      expect(rt.storage.hasCopilotDraftByMessageId("pending")).toBe(true);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("batches fixed-time digests across delayed polls, skips quiet periods and respects simulation", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      rt.configManager.updateFromPatch({
+        feishuCopilot: { digestSchedule: "fixed", digestTimes: ["12:00", "18:00"], wsCallbacksEnabled: false },
+      });
+      const send = vi.spyOn(rt.feishu, "sendCard").mockResolvedValue("om_digest");
+      vi.spyOn(rt.feishu, "canSend").mockReturnValue(true);
+      const mock = await rt.copilot.simulateIncomingMessage({
+        chatType: "group", chatName: "闲聊", senderName: "同事", messageText: "今天下午茶到了，大家自取哈",
+        respectDigest: true,
+      });
+      expect(mock.digestState).toBe("none");
+      storeDraft(rt, "first");
+      const tick = (h: number, m: number) => rt.copilot.maybeRunScheduledDigest(new Date(2026, 11, 17, h, m));
+      await tick(11, 59);
+      expect(send).not.toHaveBeenCalled();
+      await tick(12, 3);
+      expect(send).toHaveBeenCalledTimes(1);
+      storeDraft(rt, "second");
+      await tick(14, 0);
+      expect(send).toHaveBeenCalledTimes(1);
+      rt.configManager.updateFromPatch({ feishuCopilot: { quietHoursEnabled: true, quietWorkEnd: "17:00" } });
+      await tick(18, 1);
+      expect(send).toHaveBeenCalledTimes(1);
+      rt.configManager.updateFromPatch({ feishuCopilot: { quietHoursEnabled: false } });
+      await tick(18, 3);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(rt.storage.getCopilotDraftCounts().digestQueued).toBe(0);
+    } finally {
+      await rt.stop();
+    }
+  });
+});
+
 describe("Feishu Copilot (Phase 2)", () => {
   it("parses Feishu text, post, interactive, and file message contents cleanly", () => {
     expect(parseFeishuMessageContent("text", JSON.stringify({ text: "下午三点开会" }))).toBe(
@@ -239,7 +420,7 @@ describe("Feishu Copilot (Phase 2)", () => {
           chatName: "茶水间闲聊群",
           senderName: "小陈",
           messageText: "今天下午茶到了，大家自取哈",
-          sendCard: false,
+          sendCard: true,
           respectDigest: true,
         }),
       });
@@ -268,7 +449,7 @@ describe("Feishu Copilot (Phase 2)", () => {
       const flushJson = (await flushRes.json()) as { ok: boolean; count: number };
       expect(flushJson.ok).toBe(true);
       expect(flushJson.count).toBe(1);
-      expect(rt.storage.getCopilotDraft(sim3.id)?.digestState).toBe("sent");
+      expect(rt.storage.getCopilotDraft(sim3.id)?.digestState).toBe("queued");
 
       const digestDismissResp = (await rt.copilot.handleCardAction({
         operator: { open_id: "ou_owner_1" },
@@ -815,7 +996,9 @@ describe("Feishu Copilot (Phase 2)", () => {
         updatedAt: freshIso,
       });
 
-      rt.configManager.updateFromPatch({ feishuCopilot: { draftRetentionHours: 24 } });
+      rt.configManager.updateFromPatch({
+        feishuCopilot: { draftRetentionHours: 24, pendingDraftRetentionHours: 24 },
+      });
 
       const res = await app.request("/api/copilot/drafts/prune", { method: "POST" });
       expect(res.status).toBe(200);

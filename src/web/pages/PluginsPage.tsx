@@ -23,17 +23,21 @@ export function PluginsPage({
   const [dbPathOverride, setDbPathOverride] = useState("");
   const [saving, setSaving] = useState(false);
 
+  const savedSeconds = config?.macWechat.pollIntervalSeconds;
+  const savedBundles = config?.macWechat.bundleIds.join("\n");
+  const savedPath = config?.macWechat.dbPathOverride;
+  const dirty = config && (pollInterval !== savedSeconds || bundleIdsText !== savedBundles || dbPathOverride !== savedPath);
   useEffect(() => {
-    if (!config) return;
-    setPollInterval(config.macWechat.pollIntervalSeconds);
-    setBundleIdsText(config.macWechat.bundleIds.join("\n"));
-    setDbPathOverride(config.macWechat.dbPathOverride);
-  }, [config]);
+    if (savedSeconds === undefined || savedBundles === undefined || savedPath === undefined) return;
+    setPollInterval(savedSeconds);
+    setBundleIdsText(savedBundles);
+    setDbPathOverride(savedPath);
+  }, [savedSeconds, savedBundles, savedPath]);
 
   async function handleToggle(id: string, enabled: boolean) {
     try {
       await api.togglePlugin(id, enabled);
-      onToast(`插件 ${id} 已${enabled ? "开启" : "关闭"}`, "ok");
+      onToast(`${plugins.find(p => p.id === id)?.name ?? id} 已${enabled ? "开启" : "关闭"}`, "ok");
       await onReload();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -43,7 +47,7 @@ export function PluginsPage({
   async function handleRestart(id: string) {
     try {
       await api.restartPlugin(id);
-      onToast(`插件 ${id} 已重启`, "ok");
+      onToast(`${plugins.find(p => p.id === id)?.name ?? id} 已重启`, "ok");
       await onReload();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -76,52 +80,61 @@ export function PluginsPage({
 
   const plugins = overview?.plugins ?? [];
   const macDiag = overview?.macDiagnostics;
+  const showMac = overview?.platform === "darwin";
+  const macPlugin = plugins.find(p => p.id === "mac_wechat");
+  const visible = plugins.filter(p => showMac || p.id !== "mac_wechat");
+  useEffect(() => {
+    function reveal() {
+      if (location.hash !== "#mac-wechat") return;
+      const block = document.getElementById("mac-wechat") as HTMLDetailsElement | null;
+      if (!block) return;
+      block.open = true;
+      block.scrollIntoView({ block: "center" });
+    }
+    reveal();
+    window.addEventListener("hashchange", reveal);
+    return () => window.removeEventListener("hashchange", reveal);
+  }, [showMac]);
 
   return (
-    <div className="space-y-5">
+    <div className="space-y-4">
       <div>
-        <h1 className="text-2xl font-bold tracking-tight">插件中心</h1>
+        <h1>插件中心</h1>
         <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-          模块化插件注册表：包含 Mac 微信通知监听、飞书消息 AI 副驾与 Meego 主动式分析 Agent。
+          管理当前设备的后台服务。插件开关立即生效，巡检参数需单独保存。
         </p>
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-3">
-        {plugins.map((p) => {
+      <div className={`grid gap-4 sm:grid-cols-2 ${showMac ? "xl:grid-cols-3" : ""}`}>
+        {visible.map((p) => {
           const isPlanned = p.maturity === "planned";
           return (
             <div
               key={p.id}
-              className="flex flex-col rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+              className="surface flex flex-col p-4 [overflow-wrap:anywhere] sm:p-5"
             >
               <div className="flex items-start justify-between gap-3">
-                <div>
+                <div className="flex flex-wrap items-center gap-2">
                   <h2 className="text-base font-semibold">{p.name}</h2>
-                  <div className="mt-2 flex flex-wrap gap-1.5">
-                    <Badge tone={p.state}>{STATUS_LABELS[p.state] ?? p.state}</Badge>
-                    {p.platforms.map((pl) => (
-                      <Badge key={pl} tone="neutral">
-                        {pl === "darwin" ? "macOS" : pl}
-                      </Badge>
-                    ))}
-                  </div>
+                  <Badge tone={p.state}>{STATUS_LABELS[p.state] ?? p.state}</Badge>
                 </div>
                 <Switch
+                  label={`启用${p.name}`}
                   checked={p.enabled}
                   disabled={isPlanned}
                   onChange={(next) => void handleToggle(p.id, next)}
                 />
               </div>
 
-              <p className="mt-3 flex-1 text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+              <p className="mt-3 flex-1 text-sm leading-relaxed text-zinc-600 dark:text-zinc-400">
                 {p.description}
               </p>
 
-              <div className="mt-3 rounded-lg bg-zinc-50 p-2.5 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
-                <div>状态：{p.statusMessage || "-"}</div>
+              <div className="mt-2 text-xs text-zinc-600 dark:text-zinc-400">
+                <div>{p.statusMessage || "暂无运行记录"}</div>
                 {p.lastHeartbeat && (
                   <div className="mt-0.5 text-[11px] text-zinc-400">
-                    心跳：{new Date(p.lastHeartbeat).toLocaleString("zh-CN", { hour12: false })}
+                    上次心跳　{new Date(p.lastHeartbeat).toLocaleString("zh-CN", { hour12: false })}
                   </div>
                 )}
                 {p.lastError && (
@@ -131,8 +144,8 @@ export function PluginsPage({
                 )}
               </div>
 
-              <div className="mt-3 flex items-center justify-between border-t border-zinc-100 pt-3 dark:border-zinc-800">
-                <code className="rounded bg-zinc-100 px-1.5 py-0.5 text-[11px] text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+              <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+                <code className="text-xs text-zinc-500">
                   {p.id}
                 </code>
                 {isPlanned ? (
@@ -141,7 +154,8 @@ export function PluginsPage({
                   <button
                     type="button"
                     onClick={() => void handleRestart(p.id)}
-                    className="inline-flex items-center gap-1 rounded-md border border-zinc-200 px-2.5 py-1 text-xs font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800"
+                    aria-label={`重启${p.name}`}
+                    className="secondary-action"
                   >
                     <RotateCw className="h-3 w-3" />
                     重启
@@ -160,20 +174,32 @@ export function PluginsPage({
         onToast={onToast}
       />
 
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <h2 className="text-base font-semibold">Mac 微信通知监听参数</h2>
+      <details id="mac-wechat" key={String(showMac)} open={showMac} className="surface p-4 sm:p-5">
+        <summary className="cursor-pointer text-sm font-semibold">Mac 微信通知监听{showMac ? "参数" : " · 仅适用于 macOS"}</summary>
         <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-          使用 Node 22 内置只读 SQLite + 纯 JS `bplist-parser` 读取 macOS 通知中心数据库，WAL 安全且不注入微信。
+          {showMac ? "读取 macOS 通知中心的微信通知，需要完全磁盘访问权限。" : "当前设备不支持监听，可预先保存 macOS 参数，插件在此设备上保持待机。"}
         </p>
+        {showMac && macDiag && <div className="mt-3 rounded-lg bg-zinc-50 p-3 text-sm dark:bg-zinc-950">
+          <p className="font-medium">{!macDiag.readable ? "通知库不可读" : macDiag.wechatRegistered
+            ? `通知库读取正常 · 最新记录 ID ${macDiag.maxRecId ?? 0}` : "通知库可读，正在等待首次微信通知"}</p>
+          {macDiag.hint && <p className="mt-1 text-xs leading-relaxed">{macDiag.hint}</p>}
+        </div>}
+        {!showMac && macPlugin && <div className="mt-3 flex flex-wrap items-center gap-3 text-sm">
+          <Switch label="启用 Mac 微信监听" checked={macPlugin.enabled} onChange={next => void handleToggle(macPlugin.id, next)} />
+          在 macOS 上启用
+          <button className="ml-auto inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs"
+            onClick={() => void handleRestart(macPlugin.id)}><RotateCw className="size-3" />重启插件</button>
+        </div>}
 
-        <form onSubmit={handleSaveMacParams} className="mt-4 space-y-4">
+        <form data-dirty={!!dirty} onSubmit={handleSaveMacParams} className="mt-4">
+          <fieldset className="min-w-0 space-y-4" disabled={!config || saving}>
           <div className="grid gap-4 md:grid-cols-2">
             <div>
-              <label className="mb-1 block text-xs font-medium">轮询间隔（秒）</label>
-              <input
+              <label htmlFor="mac-poll" className="mb-1 block text-sm font-medium">轮询间隔（秒）</label>
+              <input id="mac-poll"
                 type="number"
                 min={0.5}
-                max={60}
+                max={300}
                 step={0.5}
                 value={pollInterval}
                 onChange={(e) => setPollInterval(Number(e.target.value))}
@@ -181,10 +207,10 @@ export function PluginsPage({
               />
             </div>
             <div>
-              <label className="mb-1 block text-xs font-medium">
+              <label htmlFor="mac-bundles" className="mb-1 block text-sm font-medium">
                 监听 Bundle ID（每行一个，默认 Mac 微信）
               </label>
-              <textarea
+              <textarea id="mac-bundles"
                 rows={2}
                 value={bundleIdsText}
                 onChange={(e) => setBundleIdsText(e.target.value)}
@@ -194,10 +220,10 @@ export function PluginsPage({
           </div>
 
           <div>
-            <label className="mb-1 block text-xs font-medium">
+            <label htmlFor="mac-path" className="mb-1 block text-sm font-medium">
               通知数据库路径覆盖（留空自动识别 macOS 15+ Sequoia 与旧版路径）
             </label>
-            <input
+            <input id="mac-path"
               type="text"
               value={dbPathOverride}
               onChange={(e) => setDbPathOverride(e.target.value)}
@@ -207,19 +233,20 @@ export function PluginsPage({
           </div>
 
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <span className="text-xs text-zinc-500 dark:text-zinc-400">
-              {macDiag?.dbPath ? `当前检测路径：${macDiag.dbPath}` : macDiag?.hint}
+            <span className="break-all text-xs text-zinc-500 dark:text-zinc-400">
+              {showMac && macDiag?.dbPath && `当前检测路径：${macDiag.dbPath}`}
             </span>
             <button
               type="submit"
-              disabled={saving}
+              disabled={saving || !dirty}
               className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
             >
               {saving ? "保存中..." : "保存并应用"}
             </button>
           </div>
+          </fieldset>
         </form>
-      </div>
+      </details>
     </div>
   );
 }

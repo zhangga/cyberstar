@@ -479,8 +479,8 @@ export class MemoryCore {
     if (!opts.allowSimulated && draft.feishuMessageId.startsWith("sim_")) {
       return { learnedSample: false, extractedMemories: [] };
     }
-    // Never learn unsent AI suggestions from emoji-reaction-only replies as real voice samples
-    if (isReactionOnlyDraft(draft)) {
+    // Never learn unsent AI suggestions, including older fill-only drafts marked sent.
+    if (draft.replyMessageId.startsWith("web_fill_") || isReactionOnlyDraft(draft)) {
       return { learnedSample: false, extractedMemories: [] };
     }
 
@@ -651,7 +651,7 @@ export class MemoryCore {
     const aiTagText = this.configManager.config.feishuCopilot.aiGeneratedTagText;
     for (const d of sentDrafts) {
       if (d.feishuMessageId.startsWith("sim_")) continue;
-      if (isReactionOnlyDraft(d)) continue;
+      if (d.replyMessageId.startsWith("web_fill_") || isReactionOnlyDraft(d)) continue;
       if (this.storage.hasReplySampleByDraftId(d.id)) continue;
       const cleanEdited = stripAiGeneratedTag(d.editedReply, aiTagText);
       const cleanSuggested = stripAiGeneratedTag(d.suggestedReply, aiTagText);

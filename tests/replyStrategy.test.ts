@@ -205,6 +205,7 @@ describe("Reply Strategy Optimizations (Silence Policy, Project AGENTS.md, AI Ma
         },
         feishuCopilot: {
           reactionRecallEnabled: false,
+          wsCallbacksEnabled: false,
           // Simulate a legacy saved system prompt without `has_clear_answer`
           systemPrompt: "你是旧版飞书副驾提示词，请返回 JSON。",
         },
@@ -236,6 +237,7 @@ describe("Reply Strategy Optimizations (Silence Policy, Project AGENTS.md, AI Ma
         updatedAt: new Date().toISOString(),
       });
 
+      vi.spyOn(rt.feishu, "verifyBot").mockResolvedValue({ ok: true, botOpenId: "ou_bot" });
       const sendCardSpy = vi.spyOn(rt.feishu, "sendCard").mockResolvedValue("om_card_sent_1");
       const now = Date.now();
 
@@ -750,7 +752,29 @@ describe("Reply Strategy Optimizations (Silence Policy, Project AGENTS.md, AI Ma
         updatedAt: nowIso,
       });
 
-      const notified = await rt.aiCommands.notifyLinkedChat(cmd.id);
+      await expect(rt.aiCommands.notifyLinkedChat(cmd.id, " ")).rejects.toThrow("回复内容不能为空");
+      webSendSpy.mockResolvedValueOnce({
+        delivered: false, filledOnly: true, strategy: "test", resolvedChatTitle: "研发群", currentUrl: "",
+      });
+      const staging = rt.aiCommands.notifyLinkedChat(cmd.id);
+      await expect(rt.aiCommands.notifyLinkedChat(cmd.id)).rejects.toThrow(/正在同步|已填入/);
+      const staged = await staging;
+      expect(staged).toMatchObject({ replySent: false, replyFilled: true });
+      expect(rt.storage.getAiCommand(cmd.id)).toMatchObject({ replySent: false, replyFilled: true });
+      const card = JSON.stringify(FeishuClient.buildAiCommandCard(staged, "feishu"));
+      expect(card).toContain("已填入");
+      expect(card).not.toContain("btn_aicmd_reply_");
+      const reload = await app.request("/api/ai-commands/" + cmd.id);
+      expect(await reload.json()).toMatchObject({ item: { replySent: false, replyFilled: true } });
+      const sendCount = webSendSpy.mock.calls.length;
+      await expect(rt.aiCommands.notifyLinkedChat(cmd.id)).rejects.toThrow("已填入");
+      expect(webSendSpy).toHaveBeenCalledTimes(sendCount);
+
+      const other = rt.storage.insertAiCommand({ ...cmd, feishuMessageId: "om_cmd_tag_2" });
+      const notified = await rt.aiCommands.notifyLinkedChat(other.id);
+      expect(notified.replySent).toBe(true);
+      expect(notified.replyFilled).toBe(false);
+      await expect(rt.aiCommands.notifyLinkedChat(other.id)).rejects.toThrow("已同步");
       expect(webSendSpy).toHaveBeenLastCalledWith(
         expect.objectContaining({ text: "已修复并验证通过。\n（AI 辅助回复）" }),
       );

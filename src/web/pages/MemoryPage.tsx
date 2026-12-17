@@ -1,9 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
 import {
   AlertCircle,
   Archive,
   BookMarked,
-  Brain,
   Check,
   CheckCircle2,
   Clock,
@@ -45,6 +44,7 @@ import type {
   Urgency,
 } from "../../shared/schemas.js";
 import { api } from "../lib/api";
+import { focusSetting } from "../lib/settingsSearch";
 import { Badge, Switch } from "../components/Badge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
@@ -69,6 +69,28 @@ export function MemoryPage({
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [subTab, setSubTab] = useState<SubTab>("memories");
+  const [anchor, setAnchor] = useState(location.hash);
+  const [pendingField, setPendingField] = useState("");
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const lastJump = useRef("");
+  useEffect(() => {
+    const jump = () => {
+      const hash = location.hash.slice(1);
+      lastJump.current = "";
+      setAnchor(location.hash);
+      const [section, field] = hash.split("/");
+      setSubTab(section === "contacts" || section === "samples" || section === "projects" ? section : "memories");
+      setPendingField(section === "samples" && field ? "memory-" + field : "");
+      setSearch("");
+      setDebouncedSearch("");
+      setCategoryFilter(hash.startsWith("task-") || hash === "commitments" ? "commitment" : "all");
+      setStatusFilter("open");
+      setShowAddMemory(hash === "add");
+    };
+    jump();
+    window.addEventListener("hashchange", jump);
+    return () => window.removeEventListener("hashchange", jump);
+  }, []);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
   const [projects, setProjects] = useState<LocalProjectRecord[]>([]);
@@ -200,7 +222,7 @@ export function MemoryPage({
   }, [isDeveloperMode, subTab]);
 
   useEffect(() => {
-    if (!config?.memory) return;
+    if (!config?.memory || settingsDirty) return;
     const m = config.memory;
     setMemEnabled(m.enabled);
     setLearnFromReplies(m.learnFromReplies);
@@ -223,9 +245,24 @@ export function MemoryPage({
   const [debouncedSearch, setDebouncedSearch] = useState(search);
 
   useEffect(() => {
+    if (!pendingField || !config || subTab !== "samples") return;
+    focusSetting(pendingField);
+    setPendingField("");
+  }, [config, pendingField, subTab]);
+
+  useEffect(() => {
     const timer = setTimeout(() => setDebouncedSearch(search), 250);
     return () => clearTimeout(timer);
   }, [search]);
+
+  useEffect(() => {
+    if (!anchor || lastJump.current === anchor) return;
+    const el = document.getElementById(anchor.slice(1));
+    if (!el) return;
+    el.scrollIntoView({ block: "center" });
+    lastJump.current = anchor;
+    if (anchor === "#add") el.querySelector("input")?.focus({ preventScroll: true });
+  }, [anchor, subTab, memories, showAddMemory]);
 
   const loadData = useCallback(
     async (signal?: AbortSignal) => {
@@ -236,6 +273,7 @@ export function MemoryPage({
               {
                 category: categoryFilter,
                 status: statusFilter,
+                focusId: /^#task-\d+$/.test(anchor) ? Number(anchor.slice(6)) : undefined,
                 search: debouncedSearch,
                 limit: 100,
               },
@@ -285,7 +323,7 @@ export function MemoryPage({
         onToast(err instanceof Error ? err.message : String(err), "err");
       }
     },
-    [categoryFilter, statusFilter, contactFilter, debouncedSearch, subTab, onToast],
+    [anchor, categoryFilter, statusFilter, contactFilter, debouncedSearch, subTab, onToast],
   );
 
   // Poll active distillation job smoothly while running
@@ -340,6 +378,7 @@ export function MemoryPage({
       setNewDueText("");
       setNewTags("");
       setShowAddMemory(false);
+      if (location.hash === "#add") location.hash = "memories";
       onToast("已写入个人数字记忆库", "ok");
       await loadData();
     } catch (err) {
@@ -933,6 +972,7 @@ export function MemoryPage({
           profileDistillImportReplySamples,
         },
       });
+      setSettingsDirty(false);
       onToast("数字记忆配置已保存", "ok");
       await onReloadApp();
     } catch (err) {
@@ -943,116 +983,82 @@ export function MemoryPage({
   }
 
   return (
-    <div className="space-y-6">
+    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || Boolean(newTitle || newContent || newContactName || newDueText || newTags)}>
       {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
+      <div className="desk-head">
         <div>
-          <div className="flex items-center gap-2">
-            <Brain className="h-6 w-6 text-indigo-600 dark:text-indigo-400" />
-            <h1 className="text-2xl font-bold tracking-tight">数字记忆层（Memory Core）</h1>
-          </div>
+          <h1>数字记忆</h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            沉淀你的真实回复语气、联系人画像与承诺待办；每次起草飞书回复时自动召回相关记忆，让副驾越用越像你本人。
+            管理待办、联系人和副驾起草回复时参考的内容。
           </p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="memory-actions flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={busy !== null}
-            onClick={() => setShowAddMemory((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-indigo-600 px-3.5 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            onClick={() => { if (location.hash === "#add") location.hash = "memories"; else setShowAddMemory(v => !v); }}
+            className="desk-action"
+            aria-expanded={showAddMemory}
           >
             <Plus className="h-4 w-4" />
-            记一条记忆 / 待办
+            新建记忆或待办
           </button>
           <button
             type="button"
             disabled={busy !== null}
             onClick={() => void handleSendMorningBriefing(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
+            className="secondary-action"
+            title="推送今日待办晨报"
           >
             <Sun className="h-3.5 w-3.5" />
-            {busy === "briefing-send" ? "推送中..." : "推送今日待办晨报"}
+            {busy === "briefing-send" ? "推送中…" : "推送待办晨报"}
           </button>
           <button
             type="button"
             disabled={busy !== null}
             onClick={() => void handleSendRecap(false)}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-sm font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
+            className="secondary-action"
+            title="推送今日星图复盘卡"
           >
             <Send className="h-3.5 w-3.5" />
-            {busy === "recap-send" ? "推送中..." : "推送今日星图复盘卡"}
+            {busy === "recap-send" ? "推送中…" : "推送星图复盘卡"}
           </button>
           <button
             type="button"
             disabled={busy !== null}
             onClick={() => void loadData()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+            className="icon-button line"
+            aria-label="刷新数字记忆"
+            title="刷新数字记忆"
           >
             <RefreshCw className="h-4 w-4" />
-            刷新
           </button>
         </div>
       </div>
 
-      {/* KPI Strip */}
-      <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">未闭环承诺 / 待办</div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-amber-600 dark:text-amber-400">
-              {stats?.openCommitments ?? 0}
-            </span>
-            <span className="text-xs text-zinc-400">已闭环 {stats?.doneCommitments ?? 0}</span>
-          </div>
+      <dl className="surface memory-summary">
+        <div>
+          <dt>待办与承诺</dt>
+          <dd>{stats?.openCommitments ?? 0}<small>已完成 {stats?.doneCommitments ?? 0}</small></dd>
         </div>
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">个人记忆总数</div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-bold">{stats?.totalMemories ?? 0}</span>
-            <span className="text-xs text-emerald-600 dark:text-emerald-400">
-              今日 +{stats?.todayMemories ?? 0}
-            </span>
-          </div>
+        <div>
+          <dt>个人记忆</dt>
+          <dd>{stats?.totalMemories ?? 0}<small>今日 +{stats?.todayMemories ?? 0}</small></dd>
         </div>
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">已学真实回复样本</div>
-          <div className="mt-1 flex items-baseline gap-2">
-            <span className="text-2xl font-bold text-indigo-600 dark:text-indigo-400">
-              {stats?.totalSamples ?? 0}
-            </span>
-            <span className="text-xs text-zinc-400">今日 +{stats?.todaySamples ?? 0}</span>
-          </div>
+        <div>
+          <dt>已学习的回复样本</dt>
+          <dd>{stats?.totalSamples ?? 0}<small>今日 +{stats?.todaySamples ?? 0}</small></dd>
         </div>
-        <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-          <div className="text-xs text-zinc-500">
-            {isDeveloperMode ? "已关联本地工程 / 联系人" : "联系人风格画像"}
-          </div>
-          <div className="mt-1 flex items-baseline gap-2">
-            {isDeveloperMode ? (
-              <>
-                <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-                  {stats?.totalProjects ?? projects.length}
-                </span>
-                <span className="text-xs text-zinc-400">
-                  工程 · {stats?.totalContacts ?? 0} 联系人画像
-                </span>
-              </>
-            ) : (
-              <>
-                <span className="text-2xl font-bold text-emerald-600 dark:text-emerald-400">
-                  {stats?.totalContacts ?? 0}
-                </span>
-                <span className="text-xs text-zinc-400">个联系人 / 群风格画像</span>
-              </>
-            )}
-          </div>
+        <div>
+          <dt>联系人画像</dt>
+          <dd>{stats?.totalContacts ?? 0}{isDeveloperMode && <small>本地工程 {stats?.totalProjects ?? projects.length}</small>}</dd>
         </div>
-      </div>
+      </dl>
 
       {/* Quick Add Memory Drawer */}
       {showAddMemory && (
         <form
+          id="add"
           onSubmit={handleCreateMemory}
           className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-5 dark:border-indigo-500/30 dark:bg-indigo-500/10"
         >
@@ -1062,7 +1068,7 @@ export function MemoryPage({
             </h2>
             <button
               type="button"
-              onClick={() => setShowAddMemory(false)}
+              onClick={() => { setShowAddMemory(false); if (location.hash === "#add") location.hash = "memories"; }}
               className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
             >
               收起
@@ -1156,41 +1162,44 @@ export function MemoryPage({
       )}
 
       {/* Sub-navigation + Search Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-zinc-200 bg-white p-3 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="flex flex-wrap gap-1.5">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <nav aria-label="数字记忆分区" className="grid w-full grid-cols-2 gap-x-3 border-b border-zinc-200 sm:flex sm:w-auto sm:flex-wrap sm:gap-x-5 dark:border-zinc-800">
           {(
             [
-              { id: "memories", label: "待办与记忆库", icon: BookMarked },
+              { id: "memories", label: "待办与记忆", icon: BookMarked },
               ...(isDeveloperMode
-                ? [{ id: "projects" as const, label: "关联本地工程", icon: FolderGit2 }]
+                ? [{ id: "projects" as const, label: "本地工程", icon: FolderGit2 }]
                 : []),
-              { id: "contacts", label: "联系人风格画像", icon: Users },
-              { id: "samples", label: "回复风格样本与策略", icon: MessageSquareQuote },
+              { id: "contacts", label: "联系人画像", icon: Users },
+              { id: "samples", label: "回复样本与策略", icon: MessageSquareQuote },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button
               key={id}
               type="button"
-              onClick={() => setSubTab(id)}
-              className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium transition-colors ${
+              aria-pressed={subTab === id}
+              onClick={() => { location.hash = id; }}
+              className={`-mb-px inline-flex items-center gap-1.5 border-b-2 px-0.5 py-2.5 text-sm font-medium ${
                 subTab === id
-                  ? "bg-indigo-600 text-white"
-                  : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  ? "border-blue-600 text-blue-600 dark:text-blue-400"
+                  : "border-transparent text-zinc-600 hover:text-blue-600 dark:text-zinc-400"
               }`}
             >
               <Icon className="h-3.5 w-3.5" />
               {label}
             </button>
           ))}
-        </div>
+        </nav>
 
-        <div className="relative min-w-[240px] flex-1 sm:max-w-xs">
+        <div className="relative min-w-[min(240px,100%)] flex-1 sm:max-w-xs">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
           <input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="多关键词秒搜记忆 / 联系人 / 标签..."
-            className="w-full rounded-lg border border-zinc-200 bg-zinc-50 py-1.5 pr-3 pl-8 text-xs outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-950"
+            placeholder="搜索记忆、联系人或标签"
+            type="search"
+            aria-label="搜索记忆、联系人或标签"
+            className="w-full rounded-lg border border-zinc-200 bg-white py-2 pr-3 pl-8 text-sm outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900"
           />
         </div>
       </div>
@@ -1199,27 +1208,30 @@ export function MemoryPage({
       {subTab === "memories" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap gap-1.5">
+            <div className="memory-categories flex flex-wrap gap-1.5">
               {(["all", "commitment", "fact", "preference", "contact_note"] as const).map((cat) => (
                 <button
                   key={cat}
                   type="button"
                   onClick={() => setCategoryFilter(cat)}
+                  aria-label={cat === "all" ? "全部分类" : CATEGORY_META[cat].label}
+                  aria-pressed={categoryFilter === cat}
                   className={`rounded-full px-3 py-1 text-xs font-medium ${
                     categoryFilter === cat
-                      ? "bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-900"
+                      ? "bg-blue-600 text-white"
                       : "bg-zinc-100 text-zinc-600 hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                   }`}
                 >
-                  {cat === "all" ? "全部分类" : CATEGORY_META[cat].label}
+                  <span className="hidden sm:inline">{cat === "all" ? "全部分类" : CATEGORY_META[cat].label}</span>
+                  <span className="sm:hidden">{{all: "全部", commitment: "待办", fact: "项目", preference: "偏好", contact_note: "人物"}[cat]}</span>
                 </button>
               ))}
             </div>
-            <div className="flex gap-1.5">
+            <div className="flex flex-wrap gap-1.5">
               {(
                 [
                   { id: "open", label: "进行中" },
-                  { id: "done", label: "已闭环" },
+                  { id: "done", label: "已完成" },
                   { id: "archived", label: "已归档" },
                   { id: "all", label: "全部状态" },
                 ] as const
@@ -1228,6 +1240,7 @@ export function MemoryPage({
                   key={st.id}
                   type="button"
                   onClick={() => setStatusFilter(st.id)}
+                  aria-pressed={statusFilter === st.id}
                   className={`rounded-full px-2.5 py-1 text-xs font-medium ${
                     statusFilter === st.id
                       ? "bg-indigo-600 text-white"
@@ -1242,14 +1255,15 @@ export function MemoryPage({
 
           {memories.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
-              当前筛选下暂无记忆条目。发送飞书回复或收到高优消息时会自动沉淀承诺，也可以点右上角「记一条记忆 / 待办」手动记录个人沟通偏好。
+              当前筛选下暂无记忆条目。发送飞书回复或收到高优消息时会自动沉淀承诺，也可以点右上角「新建记忆或待办」手动记录个人沟通偏好。
             </div>
           ) : (
-            <div className="space-y-2.5">
+            <div className="surface divide-y divide-zinc-200 overflow-hidden dark:divide-zinc-700">
               {memories.map((m) => (
                 <div
                   key={m.id}
-                  className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+                  id={"task-" + m.id}
+                  className="px-4 py-3.5 target:bg-blue-50 dark:target:bg-blue-500/10"
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
@@ -1265,18 +1279,18 @@ export function MemoryPage({
                             {m.dueText}
                           </span>
                         )}
-                        {m.status === "done" && <Badge tone="forwarded">已闭环</Badge>}
+                        {m.status === "done" && <Badge tone="forwarded">已完成</Badge>}
                         {m.status === "archived" && <Badge tone="filtered">已归档</Badge>}
                       </div>
                       <div
-                        className={`text-sm font-semibold ${
+                        className={`text-[15px] font-semibold ${
                           m.status === "done" ? "text-zinc-400 line-through" : ""
                         }`}
                       >
                         {m.title}
                       </div>
                       {m.content && (
-                        <p className="whitespace-pre-wrap text-xs text-zinc-600 dark:text-zinc-300">
+                        <p className="whitespace-pre-wrap text-sm text-zinc-600 dark:text-zinc-300">
                           {m.content}
                         </p>
                       )}
@@ -1666,6 +1680,7 @@ export function MemoryPage({
             {/* Register / Discover Project Panel */}
             <div className="space-y-4">
               <form
+                id="projects"
                 onSubmit={handleSaveProject}
                 className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
               >
@@ -2863,17 +2878,19 @@ export function MemoryPage({
           <div className="grid gap-4 lg:grid-cols-2">
             {/* Memory Settings */}
             <form
+              onChange={() => setSettingsDirty(true)}
               onSubmit={handleSaveMemorySettings}
               className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
             >
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold">数字记忆引擎配置</h2>
-                <Switch checked={memEnabled} onChange={setMemEnabled} />
+                <Switch id="memory-enabled" label="启用数字记忆" checked={memEnabled} onChange={v => { setSettingsDirty(true); setMemEnabled(v); }} />
               </div>
-              <div className="space-y-2 text-xs">
+              <div className="space-y-3 text-sm">
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
+                    id="memory-learnFromReplies"
                     checked={learnFromReplies}
                     onChange={(e) => setLearnFromReplies(e.target.checked)}
                   />
@@ -2882,6 +2899,7 @@ export function MemoryPage({
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
+                    id="memory-injectIntoDrafts"
                     checked={injectIntoDrafts}
                     onChange={(e) => setInjectIntoDrafts(e.target.checked)}
                   />
@@ -2892,6 +2910,7 @@ export function MemoryPage({
                     <label className="flex items-center gap-2">
                       <input
                         type="checkbox"
+                        id="memory-injectProjectsIntoDrafts"
                         checked={injectProjectsIntoDrafts}
                         onChange={(e) => setInjectProjectsIntoDrafts(e.target.checked)}
                       />
@@ -2900,6 +2919,7 @@ export function MemoryPage({
                     <label className="flex items-center gap-2">
                       <input
                         type="checkbox"
+                        id="memory-autoInvestigateOnDraft"
                         checked={autoInvestigateOnDraft}
                         onChange={(e) => setAutoInvestigateOnDraft(e.target.checked)}
                       />
@@ -2910,6 +2930,7 @@ export function MemoryPage({
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
+                    id="memory-autoExtractCommitments"
                     checked={autoExtractCommitments}
                     onChange={(e) => setAutoExtractCommitments(e.target.checked)}
                   />
@@ -2919,6 +2940,7 @@ export function MemoryPage({
                   <label className="inline-flex items-center gap-2">
                     <input
                       type="checkbox"
+                      id="memory-morningBriefingEnabled"
                       checked={morningBriefingEnabled}
                       onChange={(e) => setMorningBriefingEnabled(e.target.checked)}
                     />
@@ -2926,6 +2948,7 @@ export function MemoryPage({
                   </label>
                   <input
                     type="time"
+                    id="memory-morningBriefingTime" aria-label="晨报推送时间"
                     value={morningBriefingTime}
                     onChange={(e) => setMorningBriefingTime(e.target.value)}
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
@@ -2935,6 +2958,7 @@ export function MemoryPage({
                   <label className="inline-flex items-center gap-2">
                     <input
                       type="checkbox"
+                      id="memory-dailyRecapEnabled"
                       checked={dailyRecapEnabled}
                       onChange={(e) => setDailyRecapEnabled(e.target.checked)}
                     />
@@ -2942,6 +2966,7 @@ export function MemoryPage({
                   </label>
                   <input
                     type="time"
+                    id="memory-dailyRecapTime" aria-label="复盘推送时间"
                     value={dailyRecapTime}
                     onChange={(e) => setDailyRecapTime(e.target.value)}
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
@@ -2952,6 +2977,7 @@ export function MemoryPage({
                     <label className="inline-flex items-center gap-2 font-medium">
                       <input
                         type="checkbox"
+                        id="memory-autoDistillProfiles"
                         checked={autoDistillProfiles}
                         onChange={(e) => setAutoDistillProfiles(e.target.checked)}
                       />
@@ -2959,6 +2985,7 @@ export function MemoryPage({
                     </label>
                     <input
                       type="time"
+                      id="memory-profileDistillTime" aria-label="画像提炼时间"
                       value={profileDistillTime}
                       onChange={(e) => setProfileDistillTime(e.target.value)}
                       className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
@@ -2971,6 +2998,7 @@ export function MemoryPage({
                         type="number"
                         min={1}
                         max={30}
+                        id="memory-profileDistillIntervalDays"
                         value={profileDistillIntervalDays}
                         onChange={(e) => setProfileDistillIntervalDays(Number(e.target.value))}
                         className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
@@ -2982,6 +3010,7 @@ export function MemoryPage({
                         type="number"
                         min={1}
                         max={20}
+                        id="memory-profileDistillMaxChatsPerRun"
                         value={profileDistillMaxChatsPerRun}
                         onChange={(e) => setProfileDistillMaxChatsPerRun(Number(e.target.value))}
                         className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
@@ -2993,6 +3022,7 @@ export function MemoryPage({
                         type="number"
                         min={3}
                         max={100}
+                        id="memory-profileDistillMinNewMessages"
                         value={profileDistillMinNewMessages}
                         onChange={(e) => setProfileDistillMinNewMessages(Number(e.target.value))}
                         className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
@@ -3002,6 +3032,7 @@ export function MemoryPage({
                   <label className="flex items-center gap-2 text-[11px] text-zinc-600 dark:text-zinc-300">
                     <input
                       type="checkbox"
+                      id="memory-profileDistillImportReplySamples"
                       checked={profileDistillImportReplySamples}
                       onChange={(e) => setProfileDistillImportReplySamples(e.target.checked)}
                     />

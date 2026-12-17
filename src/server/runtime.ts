@@ -167,12 +167,7 @@ export class CyberStarRuntime {
       // Non-fatal
     }
 
-    const copilotCfg = this.configManager.config.feishuCopilot;
-    const minSeenHours = Math.max(168, Math.ceil(copilotCfg.lookbackMinutes / 60) + 2);
-    const { deletedDrafts } = this.storage.pruneExpiredCopilotDrafts(
-      copilotCfg.draftRetentionHours,
-      minSeenHours,
-    );
+    const { deletedDrafts } = this.copilot.pruneExpiredDrafts();
     const deletedEvents = this.storage.pruneOldEvents({
       maxRows: opts.eventsMaxRows,
       retentionDays: opts.eventsRetentionDays,

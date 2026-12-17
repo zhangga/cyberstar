@@ -13,6 +13,10 @@ const STATUS_TABS = [
   { id: "dry_run", label: "仅演练" },
 ];
 
+function statusFromHash() {
+  return STATUS_TABS.find(tab => "#" + tab.id === location.hash)?.id ?? "all";
+}
+
 export function HistoryPage({
   refreshSignal,
   onCleared,
@@ -22,7 +26,12 @@ export function HistoryPage({
   onCleared: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
-  const [status, setStatus] = useState("all");
+  const [status, setStatus] = useState(statusFromHash);
+  useEffect(() => {
+    const sync = () => setStatus(statusFromHash());
+    window.addEventListener("hashchange", sync);
+    return () => window.removeEventListener("hashchange", sync);
+  }, []);
   const [search, setSearch] = useState("");
   const [items, setItems] = useState<EventRecord[]>([]);
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
@@ -66,22 +75,23 @@ export function HistoryPage({
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
+    <div className="space-y-4">
+      <div className="desk-head">
         <div>
-          <h1 className="text-2xl font-bold tracking-tight">事件历史</h1>
+          <h1>事件历史</h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            留痕每一条被捕获、过滤、转发或失败的消息，支持按状态和关键词检索。
+            这里记录微信通知和模拟演练。飞书回复记录可在「飞书副驾」的收件箱查看。
           </p>
         </div>
         <div className="flex gap-2">
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:hover:bg-zinc-800"
+            className="icon-button line"
+            aria-label="刷新事件历史"
+            title="刷新事件历史"
           >
             <RefreshCw className="h-4 w-4" />
-            刷新
           </button>
           <button
             type="button"
@@ -94,14 +104,15 @@ export function HistoryPage({
         </div>
       </div>
 
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
+      <div className="surface p-4 sm:p-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap gap-1.5">
             {STATUS_TABS.map((t) => (
               <button
                 key={t.id}
                 type="button"
-                onClick={() => setStatus(t.id)}
+                aria-pressed={status === t.id}
+                onClick={() => { location.hash = t.id; }}
                 className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
                   status === t.id
                     ? "bg-blue-600 text-white"
@@ -114,6 +125,7 @@ export function HistoryPage({
           </div>
           <input
             type="search"
+            aria-label="搜索发送人、正文或决策原因"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="搜索发送人、正文或决策原因..."
@@ -121,7 +133,7 @@ export function HistoryPage({
           />
         </div>
 
-        <div className="mt-4 space-y-2.5">
+        <div className="mt-4 divide-y divide-zinc-200 border-t border-zinc-200 dark:divide-zinc-700 dark:border-zinc-700">
           {items.length === 0 ? (
             <div className="py-12 text-center text-sm text-zinc-400">
               当前筛选条件下暂无事件记录

@@ -265,6 +265,7 @@ export class FeishuClient {
     draft: CopilotDraftRecord,
     domain: FeishuDomain = "feishu",
     opts: {
+      webFillOnly?: boolean;
       enableQuickNetworkProbe?: boolean;
       enableLinkResolution?: boolean;
       enableActionExecution?: boolean;
@@ -277,13 +278,19 @@ export class FeishuClient {
     const applinkHost = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
     const chatLabel = draft.chatType === "p2p" ? "单聊" : `群聊 · ${draft.chatName || "未命名群"}`;
     const isSimulated = draft.feishuMessageId.startsWith("sim_");
+    const fillOnly = !isSimulated && opts.webFillOnly;
+    const webFilled = draft.replyMessageId.startsWith("web_fill_");
     const prefix = isSimulated ? "[模拟] " : "";
 
     let headerTemplate = "blue";
     let headerTitle = `${prefix}🤖 飞书副驾 · ${draft.senderName || "新消息"}`;
     let statusTag = { text: "待确认", color: "blue" };
 
-    if (draft.status === "sent") {
+    if (webFilled && draft.status !== "dismissed") {
+      headerTemplate = "orange";
+      headerTitle = `已填入网页版，待手动发送 · ${draft.senderName || "消息"}`;
+      statusTag = { text: "待手动发送", color: "orange" };
+    } else if (draft.status === "sent") {
       const sentPreset = draft.reactionSent ? getFeishuReactionPreset(draft.reactionSent) : null;
       headerTemplate = "green";
       headerTitle = sentPreset
@@ -292,12 +299,12 @@ export class FeishuClient {
       statusTag = { text: sentPreset ? "已表情回复" : "已发送", color: "green" };
     } else if (draft.status === "sending") {
       headerTemplate = "wathet";
-      headerTitle = `${prefix}⏳ 正在通过飞书网页版发送 · ${draft.senderName || "消息"}`;
-      statusTag = { text: "发送中", color: "blue" };
+      headerTitle = `${prefix}⏳ ${fillOnly ? "正在填入飞书网页版" : "正在通过飞书网页版发送"} · ${draft.senderName || "消息"}`;
+      statusTag = { text: fillOnly ? "填入中" : "发送中", color: "blue" };
     } else if (draft.status === "dismissed") {
       headerTemplate = "grey";
-      headerTitle = `${prefix}🙈 已忽略 · ${draft.senderName || "消息"}`;
-      statusTag = { text: "已忽略", color: "neutral" };
+      headerTitle = `${prefix}${webFilled ? "已处理" : "🙈 已忽略"} · ${draft.senderName || "消息"}`;
+      statusTag = { text: webFilled ? "已处理" : "已忽略", color: "neutral" };
     } else if (draft.status === "failed") {
       headerTemplate = "red";
       headerTitle = `${prefix}❌ 回复发送失败 · ${draft.senderName || "消息"}`;
@@ -338,7 +345,17 @@ export class FeishuClient {
       content: summaryLines.join("\n"),
     });
 
-    if (draft.status === "pending" || draft.status === "failed") {
+    if (webFilled && draft.status !== "dismissed") {
+      bodyElements.push({
+        tag: "markdown",
+        content: `**已填入网页版输入框**\n> ${draft.editedReply.replace(/\n/g, "\n> ")}\n请在飞书网页版核对后手动发送，再标记为已处理。此操作不会代为发送。`,
+      }, {
+        tag: "button",
+        type: "default",
+        text: { tag: "plain_text", content: "标记为已处理" },
+        behaviors: [{ type: "callback", value: { action: "dismiss", draftId: String(draft.id) } }],
+      });
+    } else if (draft.status === "pending" || draft.status === "failed") {
       if (draft.status === "failed" && draft.errorMessage) {
         bodyElements.push({
           tag: "markdown",
@@ -401,7 +418,8 @@ export class FeishuClient {
             width: "fill",
             text: {
               tag: "plain_text",
-              content: isSimulated ? "✅ 确认发送（演练回调）" : "✅ 确认以本人身份发送",
+              content: isSimulated ? "✅ 确认发送（演练回调）"
+                : fillOnly ? "填入飞书网页版，手动发送" : "✅ 确认以本人身份发送",
             },
           },
         ],
@@ -806,7 +824,9 @@ export class FeishuClient {
         tag: "markdown",
         content:
           `**待发送内容：**\n> ${pendingText.replace(/\n/g, "\n> ")}\n` +
-          "<font color='grey'>正在通过本机飞书网页版以本人身份发送，完成后卡片会自动变为绿色……</font>",
+          (fillOnly
+            ? "<font color='grey'>正在填入本机飞书网页版，请核对后手动发送。</font>"
+            : "<font color='grey'>正在通过本机飞书网页版以本人身份发送，完成后卡片会自动变为绿色……</font>"),
       });
     } else if (draft.status === "sent") {
       const sentPreset = draft.reactionSent ? getFeishuReactionPreset(draft.reactionSent) : null;
@@ -825,18 +845,15 @@ export class FeishuClient {
       } else {
         const sentText = draft.editedReply || draft.suggestedReply;
         const isWebReply = draft.replyMessageId.startsWith("web_");
-        const isWebFilled = draft.replyMessageId.startsWith("web_fill_");
         bodyElements.push({
           tag: "markdown",
           content:
-            `**${isWebFilled ? "已填入网页版输入框" : "已发送内容"}：**\n> ${sentText.replace(/\n/g, "\n> ")}\n` +
+            `**已发送内容：**\n> ${sentText.replace(/\n/g, "\n> ")}\n` +
             (isSimulated
               ? "<font color='grey'>（模拟演练：已验证飞书卡片回调闭环，未向外部真实会话发送）</font>"
-              : isWebFilled
-                ? "<font color='grey'>（已通过飞书网页版填入原对话输入框，请切换窗口核对后回车发出）</font>"
-                : isWebReply
-                  ? "<font color='grey'>（已通过本机飞书网页版以本人身份发出）</font>"
-                  : `<font color='grey'>回复消息 ID：${draft.replyMessageId || "-"}</font>`),
+              : isWebReply
+                ? "<font color='grey'>（已通过本机飞书网页版以本人身份发出）</font>"
+                : `<font color='grey'>回复消息 ID：${draft.replyMessageId || "-"}</font>`),
         });
       }
       if (draft.chatId.startsWith("oc_")) {
@@ -858,7 +875,9 @@ export class FeishuClient {
     } else if (draft.status === "dismissed") {
       bodyElements.push({
         tag: "markdown",
-        content: "<font color='grey'>已标记为忽略，无需回复。</font>",
+        content: webFilled
+          ? "<font color='grey'>已标记为处理完成，CyberStar 未代为发送。</font>"
+          : "<font color='grey'>已标记为忽略，无需回复。</font>",
       });
     }
 
@@ -1865,7 +1884,7 @@ export class FeishuClient {
       if (
         (cmd.status === "committed" || cmd.status === "completed") &&
         cmd.linkedChatId &&
-        !cmd.replySent
+        !cmd.replySent && !cmd.replyFilled
       ) {
         const defaultReply =
           cmd.suggestedChatReply ||
@@ -1906,6 +1925,11 @@ export class FeishuClient {
             ],
           });
         }
+      } else if (cmd.replyFilled) {
+        elements.push({
+          tag: "markdown",
+          content: `已填入「${cmd.linkedChatName || "原会话"}」。请在飞书网页版确认是否已手动发送。`,
+        });
       } else if (cmd.replySent && cmd.linkedChatName) {
         elements.push({
           tag: "markdown",

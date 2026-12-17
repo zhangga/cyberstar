@@ -583,12 +583,20 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
       expect(items).toHaveLength(1);
       expect(items[0].taskMode).toBe("code");
       expect(items[0].actionPlan).toBeNull();
+      expect(items[0].replyFilled).toBe(false);
       expect(items[0].actionExecuted).toBe(false);
       expect(items[0].agentSessionId).toBe("");
       expect(items[0].turnCount).toBe(1);
       expect(items[0].progressLog).toBe("");
+      storage.updateAiCommand(items[0].id, { replyFilled: true });
     } finally {
       storage.close();
+    }
+    const reopened = new Storage(dbPath);
+    try {
+      expect(reopened.listAiCommands()[0]).toMatchObject({ replyFilled: true, replySent: false });
+    } finally {
+      reopened.close();
     }
   });
 

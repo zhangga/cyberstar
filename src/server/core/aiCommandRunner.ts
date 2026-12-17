@@ -1273,6 +1273,7 @@ export class AiCommandRunner {
   private readonly savedBaselines = new Map<number, RepoBaseline>();
   private readonly inFlightVcsOps = new Set<number>();
   private readonly inFlightActionOps = new Set<number>();
+  private readonly inFlightReplies = new Set<number>();
   private readonly repoLocks = new Map<string, Promise<void>>();
   private executionChain: Promise<void> = Promise.resolve();
   private externalChatSender: ExternalChatSenderFn | null = null;
@@ -3100,6 +3101,9 @@ export class AiCommandRunner {
 
     if (!input.dryRun) {
       this.scheduleExecution(record.id, {
+        // A queued plan must not gain write access if settings change while it waits.
+        requireConfirmation: cmdCfg.executionPolicy === "confirm_before_write" ||
+          (input.sourceChannel === "draft_card" && this.configManager.config.ui.mode === "standard"),
         candidates,
         linkedDraft: ctx.linkedDraft,
         linkedTask: ctx.linkedTask,
@@ -3117,6 +3121,7 @@ export class AiCommandRunner {
   private scheduleExecution(
     commandId: number,
     execCtx: {
+      requireConfirmation?: boolean;
       candidates: LocalProjectRecord[];
       linkedDraft: CopilotDraftRecord | null;
       linkedTask: AiCommandRecord | null;
@@ -3142,6 +3147,7 @@ export class AiCommandRunner {
   private async executeQueuedCommand(
     commandId: number,
     execCtx: {
+      requireConfirmation?: boolean;
       candidates: LocalProjectRecord[];
       linkedDraft: CopilotDraftRecord | null;
       linkedTask: AiCommandRecord | null;
@@ -3395,6 +3401,7 @@ export class AiCommandRunner {
   private async executeActionPlanCommand(
     initialCmd: AiCommandRecord,
     execCtx: {
+      requireConfirmation?: boolean;
       linkedDraft: CopilotDraftRecord | null;
       linkedTask: AiCommandRecord | null;
       recentMessages?: Array<{ senderName: string; text: string; isSelf?: boolean }>;
@@ -3424,6 +3431,8 @@ export class AiCommandRunner {
     }
 
     const isAutonomous =
+      !execCtx.requireConfirmation &&
+      !(cmd.sourceChannel === "draft_card" && this.configManager.config.ui.mode === "standard") &&
       cmdCfg.executionPolicy === "autonomous" && cmdCfg.allowExternalActionExecution;
     const ctrl = new AbortController();
     this.activeControllers.set(commandId, ctrl);
@@ -3743,6 +3752,7 @@ export class AiCommandRunner {
       old.status === "running" ||
       old.status === "executing" ||
       old.status === "committing" ||
+      this.inFlightReplies.has(commandId) ||
       this.inFlightActionOps.has(commandId) ||
       this.inFlightVcsOps.has(commandId)
     ) {
@@ -3758,6 +3768,8 @@ export class AiCommandRunner {
       errorMessage: "",
       progressLog: "",
       turnCount: nextTurn,
+      replyFilled: false,
+      replySent: false,
       ...(wasAwaitingActionConfirm && cleanText ? { actionUserNote: cleanText } : {}),
     })!;
 
@@ -4556,6 +4568,12 @@ export class AiCommandRunner {
     if (!cmd.linkedChatId) {
       throw new Error("该任务未关联外部飞书会话，无需同步发送");
     }
+    if (cmd.replyFilled) throw new Error("本轮结果已填入飞书网页版，请在原会话核对发送状态");
+    if (cmd.replySent) throw new Error("本轮结果已同步，请勿重复发送");
+    if (this.inFlightReplies.has(commandId)) throw new Error("本轮结果正在同步，请勿重复操作");
+    if (cmd.status !== "committed" && cmd.status !== "completed") {
+      throw new Error("请等任务完成后再同步结果");
+    }
     if (!this.externalChatSender) {
       throw new Error("外部会话发送通道尚未就绪");
     }
@@ -4565,7 +4583,7 @@ export class AiCommandRunner {
       (cmd.commitHash
         ? `${cmd.summary || "已完成修复"}（已提交 ${cmd.commitHash}）。`
         : cmd.summary || "已完成处理。");
-    const rawText = (customText?.trim() || defaultReply).trim();
+    const rawText = customText === undefined ? defaultReply.trim() : customText?.trim();
     if (!rawText) {
       throw new Error("回复内容不能为空");
     }
@@ -4575,22 +4593,29 @@ export class AiCommandRunner {
       tagText: copilotCfg.aiGeneratedTagText,
     });
 
-    await this.externalChatSender({
-      chatId: cmd.linkedChatId,
-      chatName: cmd.linkedChatName,
-      chatType: cmd.linkedChatType,
-      senderName: cmd.linkedSenderName,
-      text: finalText,
-    });
-
-    const updated = this.storage.updateAiCommand(commandId, {
-      suggestedChatReply: finalText,
-      replySent: true,
-      errorMessage: "",
-    })!;
-    if (!opts.skipPatchCard) await this.syncCard(updated);
-    this.emitUpdated("updated", updated);
-    return updated;
+    this.inFlightReplies.add(commandId);
+    try {
+      const messageId = await this.externalChatSender({
+        chatId: cmd.linkedChatId,
+        chatName: cmd.linkedChatName,
+        chatType: cmd.linkedChatType,
+        senderName: cmd.linkedSenderName,
+        text: finalText,
+      });
+      const replyFilled = messageId.startsWith("web_fill_");
+      const updated = this.storage.updateAiCommand(commandId, {
+        suggestedChatReply: finalText,
+        replySent: !replyFilled,
+        replyFilled,
+        errorMessage: "",
+      });
+      if (!updated) throw new Error("同步过程中任务已移除，请在原会话核对发送状态");
+      if (!opts.skipPatchCard) await this.syncCard(updated);
+      this.emitUpdated("updated", updated);
+      return updated;
+    } finally {
+      this.inFlightReplies.delete(commandId);
+    }
   }
 
   async shutdown(): Promise<void> {

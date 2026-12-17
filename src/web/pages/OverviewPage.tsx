@@ -1,143 +1,256 @@
-import { useState, type FormEvent } from "react";
+import { useState, useEffect, type FormEvent } from "react";
 import {
-  ArrowRight,
-  CheckCircle2,
-  ChevronDown,
-  ChevronRight,
-  Circle,
-  Play,
-  RefreshCw,
-  Rocket,
+  ArrowRight, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock3,
+  FlaskConical, Layers3, ListChecks, MessageSquareText, Orbit, Play, Plus, RefreshCw,
+  SquareTerminal, Zap, Activity, Inbox, Settings2, Send, ShieldCheck, CircleAlert, ChartColumn,
 } from "lucide-react";
-import type { EventRecord, OverviewResponse, SafeAppConfig, UiMode } from "../../shared/schemas.js";
+import type { EventRecord, OverviewResponse, SafeAppConfig } from "../../shared/schemas.js";
+import type { QueueKind, Workbench, WorkItem } from "../../shared/workbench.js";
 import { api } from "../lib/api";
 import { EventRow } from "../components/EventRow";
-import type { NavTab } from "../components/Sidebar";
+import { itemTarget } from "../components/Sidebar";
 
-export function OverviewPage({
-  overview,
-  config,
-  recentEvents,
-  onRefresh,
-  onReloadConfig,
-  onNavigate,
-  onToast,
-}: {
+const kinds = {
+  reply: { name: "飞书回复", short: "飞书", icon: MessageSquareText, path: "/copilot#inbox" },
+  task: { name: "承诺待办", short: "待办", icon: ListChecks, path: "/memory#commitments" },
+  command: { name: "AI 任务", short: "AI", icon: SquareTerminal, path: "/ai-commands#pending" },
+  proposal: { name: "Meego", short: "Meego", icon: Layers3, path: "/plugins#proposals" },
+};
+function when(iso: string) {
+  const date = new Date(iso);
+  const now = new Date();
+  const min = Math.floor((now.getTime() - date.getTime()) / 60000);
+  if (min < 1) return "刚刚";
+  if (min < 60) return min + " 分钟前";
+  if (date.toDateString() !== now.toDateString()) return (date.getMonth() + 1) + " 月 " + date.getDate() + " 日";
+  return date.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+}
+
+function activity(item: WorkItem) {
+  const names: Record<string, string> = {
+    failed: "处理失败", pending: item.kind === "reply" ? "生成回复草稿" : "生成评论提案",
+    sent: "已回复", dismissed: "已忽略", published: "已发布评论", skipped: "已跳过",
+    open: "新增记忆", done: "完成待办", archived: "记忆已归档", awaiting_confirm: "方案待确认",
+    committed: "已提交代码", completed: "任务已完成", reverted: "已回退", cancelled: "已取消",
+  };
+  return names[item.state] ?? "处理中";
+}
+
+export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavigate, onToast, work }: {
   overview: OverviewResponse | null;
   config: SafeAppConfig | null;
   recentEvents: EventRecord[];
   onRefresh: () => Promise<boolean>;
-  onReloadConfig: () => Promise<void>;
-  onNavigate: (tab: NavTab) => void;
+  onNavigate: (target: string) => void;
   onToast: (msg: string, tone?: "ok" | "err") => void;
+  work: Workbench | null;
 }) {
+  const [filter, setFilter] = useState<QueueKind | "all">("all");
+  const [limit, setLimit] = useState(6);
+  const [refreshing, setRefreshing] = useState(false);
+  const [showTools, setShowTools] = useState(location.hash === "#simulate");
+  const [guide, setGuide] = useState<boolean | null>(() => {
+    try {
+      const stored = localStorage.getItem("cyberstar-onboarding-open");
+      return stored === "1" ? true : stored === "0" ? false : null;
+    } catch { return null; }
+  });
+  function toggleGuide(open: boolean) {
+    setGuide(open);
+    try { localStorage.setItem("cyberstar-onboarding-open", open ? "1" : "0"); }
+    catch { /* Use the in-memory preference when storage is unavailable. */ }
+  }
+  useEffect(() => {
+    const jump = () => {
+      if (location.hash === "#simulate") {
+        setShowTools(true);
+        requestAnimationFrame(() => document.getElementById("simulate")?.scrollIntoView());
+      }
+    };
+    jump();
+    window.addEventListener("hashchange", jump);
+    return () => window.removeEventListener("hashchange", jump);
+  }, [Boolean(work)]);
+  if (!work || !overview || !config) return <div className="p-10 text-center text-sm text-zinc-500" role="status">正在读取工作台…</div>;
+  const dev = config.ui.mode === "developer";
+  const tabs = (Object.keys(kinds) as QueueKind[]).filter(k => dev || k !== "command");
+  const total = tabs.reduce((n, k) => n + work.counts[k], 0);
+  const now = new Date();
+  const hour = now.getHours();
+  const greeting = hour < 5 ? "夜深了" : hour < 12 ? "早上好" : hour < 14 ? "中午好" : hour < 18 ? "下午好" : "晚上好";
+  const tasks = work.queue.filter(t => filter === "all" || t.kind === filter);
+  const connected = work.account.valid && work.account.missing === 0;
+  const running = overview.plugins.find(p => p.id === "feishu_copilot")?.state === "running";
+  const steps: [string, boolean, string][] = [
+    ["配置飞书应用", overview.feishuCanSend, "/settings#feishu"],
+    ["选择 AI 引擎", overview.aiReady, "/settings#ai"],
+    ["授权飞书账号", connected, "/copilot#channels"],
+    ["开启自动巡检", config.feishuCopilot.enabled, "/copilot#strategy"],
+  ];
+  const done = steps.filter(([, ok]) => ok).length;
+  const isNew = done < 3 && !total;
+  const ready = done === steps.length;
+  const guideOpen = guide ?? isNew;
+  const { stats, macDiagnostics: mac } = overview;
+  const events = [
+    ["今日转发", stats.todayForwarded, "累计", stats.forwarded, "forwarded", Send],
+    ["今日拦截", stats.todayFiltered, "累计", stats.filtered, "filtered", ShieldCheck],
+    ["今日发送失败", stats.todayFailed, "累计", stats.failed, "failed", CircleAlert],
+    ["事件总量", stats.total, "今日", stats.todayTotal, "all", ChartColumn],
+  ] as const;
+  const status: [string, string, string, boolean][] = [
+    ["飞书账号", connected ? "授权有效" : work.account.missing && work.account.valid ? "需补权限" : "待授权", "/copilot#channels", connected],
+    ["AI 引擎", overview.aiReady ? "已配置" : "未配置", "/settings#ai", overview.aiReady],
+    ["自动巡检", work.scan.muted ? "免打扰" : running ? "运行中" : config.feishuCopilot.enabled ? "待检查" : "未开启", "/copilot#strategy", running],
+    ["发送通道", work.sender.ready ? (config.feishuCopilot.webAutoFillOnly && work.sender.channel === "web_browser" ? "仅填入" : "已就绪") : "待连接", "/copilot#channels", work.sender.ready],
+  ];
+  const updates = [
+    ...work.recent.map(item => ({ title: activity(item), detail: item.title, path: item.kind === "task" ? "/memory" : item.kind === "reply" ? "/copilot#all" : item.kind === "command" ? "/ai-commands" : "/plugins#proposals", time: item.time })),
+    ...recentEvents.map(e => ({ title: e.source === "simulator" ? "模拟通知" : "微信通知", detail: e.reason || e.status, path: "/history", time: e.createdAt })),
+  ].sort((a,b) => b.time.localeCompare(a.time)).slice(0,4);
+  return (
+    <div className="desk">
+      <div className="desk-head">
+        <h1>工作台</h1>
+        <div className="flex items-center gap-2">
+          {ready && <button type="button" className="icon-button line" aria-label="快速上手" title="快速上手"
+            aria-expanded={guideOpen} onClick={() => toggleGuide(!guideOpen)}><Orbit /></button>}
+          <button className="icon-button line" onClick={async () => {
+            setRefreshing(true);
+            try { if (await onRefresh()) onToast("已更新工作台", "ok"); } finally { setRefreshing(false); }
+          }} disabled={refreshing} title="刷新工作台" aria-label="刷新工作台"><RefreshCw className={refreshing ? "animate-spin" : ""} /></button>
+          <button className="desk-action" onClick={() => onNavigate("/memory#add")}><Plus />新建待办</button>
+        </div>
+      </div>
+
+      <section className="sky" aria-label="今日概览">
+        <div className="sky-text">
+          <time>{now.toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "long" })}</time>
+          <h2>{greeting}{work.account.name ? "，" + work.account.name : ""}</h2>
+          <p>{isNew ? "完成基础配置，开始接收飞书消息。" : total
+            ? <>有 <strong>{total}</strong> 件事等你处理</> : "待处理事项已清空"}</p>
+        </div>
+        <div className="sky-stats">
+          <button onClick={() => onNavigate("/copilot#all")}>今日草稿 <strong>{work.today.drafts}</strong></button>
+          <button onClick={() => onNavigate("/memory")}>新增记忆 <strong>{work.today.memories}</strong></button>
+          {dev && <button onClick={() => onNavigate("/ai-commands")}>今日完成任务 <strong>{work.today.completed}</strong></button>}
+        </div>
+      </section>
+
+      {(!ready || guideOpen) && <section className="surface">
+        <button className="line-title" aria-expanded={guideOpen} onClick={() => toggleGuide(!guideOpen)}>
+          <Orbit />快速上手 <span className="muted">{done} / {steps.length}</span>
+          <ChevronDown className={"ml-auto " + (guideOpen ? "rotate-180" : "")} />
+        </button>
+        {guideOpen && <div className="px-5 pb-5">
+          <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{steps.map(([name, ok, url]) =>
+            <button key={name} className="step" onClick={() => onNavigate(url)}>
+              {ok ? <CheckCircle2 className="text-emerald-600" /> : <Circle />} {name}<ChevronRight className="ml-auto" />
+            </button>)}</div>
+          <div className="mt-3 flex flex-wrap gap-4 text-sm text-blue-600 dark:text-blue-300">
+            <button onClick={() => onNavigate("/settings#general")}>使用模式 · {dev ? "研发工程师" : "通用办公"}</button>
+            {dev && <button onClick={() => onNavigate("/memory#projects")}>{overview.projectCount ? "已关联本地工程 · " + overview.projectCount : "关联本地工程（可选）"}</button>}
+          </div>
+        </div>}
+      </section>}
+      <section className="surface event-strip" aria-label="微信通知与模拟演练统计">
+        <h2>微信通知<small>含模拟演练</small></h2>
+        {events.map(([name, value, period, count, key, Icon]) =>
+          <button key={key} type="button" data-kind={key} data-alert={key === "failed" && value > 0}
+            title={"查看微信通知与模拟演练 · " + name} onClick={() => onNavigate("/history#" + key)}>
+            <Icon aria-hidden="true" />
+            <span>{name}<small>{period} {count.toLocaleString("zh-CN")} 条</small></span>
+            <strong>{value.toLocaleString("zh-CN")}</strong>
+          </button>)}
+      </section>
+      <div className="desk-grid">
+        <section className="surface queue">
+          <div className="line-title"><Inbox />待处理 <span className="tiny-count">{total}</span></div>
+          <div className="filter-row">
+            {(["all", ...tabs] as const).map(key => <button key={key} aria-pressed={filter === key}
+              onClick={() => { setFilter(key); setLimit(6); }}>
+              {key === "all" ? "全部" : <>
+                <span className="max-[380px]:sr-only">{kinds[key].name}</span>
+                <span aria-hidden="true" className="min-[380px]:hidden">{kinds[key].short}</span>
+                {" "}<span className="filter-count">{work.counts[key]}</span>
+              </>}
+            </button>)}
+          </div>
+          {tasks.slice(0,limit).map(item => {
+            const {icon: Icon, name} = kinds[item.kind];
+            return <button className="queue-item" key={item.kind + item.id} onClick={() => onNavigate(itemTarget(item))}>
+              <span className={"source-icon " + item.kind}><Icon /></span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <strong className="truncate">{item.title}</strong>
+                  {item.state === "failed" ? <em>发送失败</em> : item.priority === "high" && <em>高优</em>}
+                </span>
+                <span className="muted mt-1 block truncate">{name}　{item.detail}</span>
+              </span>
+              <time className="muted">{when(item.time)}</time><ChevronRight className="row-arrow" />
+            </button>;
+          })}
+          {!tasks.length && <div className="quiet">
+            <CheckCircle2 /><h3>{filter === "all" ? "暂时没有待处理事项" : "暂无待处理的" + kinds[filter].name}</h3>
+            <p>{isNew ? "连接飞书后，待回复的消息会出现在这里。" : "你可以查看历史记录，或记下一条新的待办。"}</p>
+            <button onClick={() => onNavigate(filter !== "all" ? kinds[filter].path : isNew ? steps.find(s => !s[1])![2] : "/memory#add")}>
+              {filter !== "all" ? "打开" + kinds[filter].name : isNew ? "继续配置" : "新建待办"} <ArrowRight /></button>
+          </div>}
+          {tasks.length > limit && <button className="more" onClick={() => setLimit(n => n + 6)}>显示更多 <ChevronDown /></button>}
+          {limit >= tasks.length && (filter === "all" ? tabs : [filter]).map(key =>
+            work.counts[key] > work.queue.filter(t => t.kind === key).length &&
+            <button className="more" key={key} onClick={() => onNavigate(kinds[key].path)}>查看全部{ kinds[key].name } <ArrowRight /></button>)}
+        </section>
+        <div className="desk-side">
+          <section className="surface">
+            <div className="line-title"><Activity />运行状态
+              <button className="icon-button ml-auto" onClick={() => onNavigate("/settings#general")} title="设置" aria-label="打开设置"><Settings2 /></button>
+            </div>
+            {status.map(([label, text, url, ok]) =>
+              <button className="service-row" key={label} onClick={() => onNavigate(url)}>
+                {label}<span className="ml-auto flex items-center gap-2"><i className={ok ? "online" : ""} />{text}</span><ChevronRight />
+              </button>)}
+            <button className="service-row" onClick={() => onNavigate("/settings#feishu")}>
+              飞书机器人<span className="ml-auto flex items-center gap-2"><i className={overview.feishuCanSend ? "online" : ""} />
+                {overview.feishuCanSend ? "已配置" : overview.feishuConfigured ? "缺接收目标" : "待配置"}</span><ChevronRight />
+            </button>
+            {overview.platform === "darwin" && mac && <button className="service-row" title={mac.hint} onClick={() => onNavigate("/plugins#mac-wechat")}>
+              微信通知库<span className="ml-auto flex items-center gap-2"><i className={mac.readable ? "online" : ""} />
+                {!mac.readable ? "检查权限" : mac.wechatRegistered ? "读取正常" : "等待通知"}</span><ChevronRight />
+            </button>}
+            <button className="last-scan" onClick={() => onNavigate("/copilot#channels")}><Clock3 />
+              {work.scan.last ? "上次巡检　" + when(work.scan.last) : "尚无巡检记录"}</button>
+          </section>
+          <section className="surface timeline">
+            <div className="line-title"><Zap />最近动态</div>
+            {!updates.length && <p className="muted px-5 pb-5">消息、任务和记忆的最新进展会显示在这里。</p>}
+            {updates.map((u,i) => <button key={i} onClick={() => onNavigate(u.path)}>
+              <b>{u.title}</b><time className="muted">{when(u.time)}</time>
+              <span className="muted truncate">{u.detail}</span>
+            </button>)}
+          </section>
+        </div>
+      </div>
+      <section className="surface" id="simulate">
+        <button className="line-title" aria-expanded={showTools} onClick={() => setShowTools(!showTools)}>
+          <FlaskConical />微信通知模拟器 <span className="muted">默认仅演练</span><ChevronDown className={"ml-auto " + (showTools ? "rotate-180" : "")} />
+        </button>
+        {showTools && <Simulator {...{onToast, onRefresh, recentEvents, config, onNavigate}} />}
+      </section>
+    </div>
+  );
+}
+
+function Simulator({ onToast, onRefresh, recentEvents, config, onNavigate }: Pick<Parameters<typeof OverviewPage>[0], "onToast" | "onRefresh" | "recentEvents" | "config" | "onNavigate">) {
   const [sender, setSender] = useState("产品经理-林舟");
   const [subtitle, setSubtitle] = useState("");
   const [body, setBody] = useState("下午 2 点紧急评审上线方案，看到麻烦飞书回我一下！");
-  const [dryRun, setDryRun] = useState(false);
+  const [dryRun, setDryRun] = useState(true);
   const [running, setRunning] = useState(false);
-  const [switchingMode, setSwitchingMode] = useState(false);
   const [lastResult, setLastResult] = useState<EventRecord | null>(null);
-  const uiMode: UiMode = config?.ui?.mode ?? "developer";
-
-  async function handleSwitchUiMode(nextMode: UiMode) {
-    if (nextMode === uiMode || switchingMode) return;
-    setSwitchingMode(true);
-    try {
-      await api.updateConfig({ ui: { mode: nextMode } });
-      await onReloadConfig();
-      onToast(
-        nextMode === "standard"
-          ? "已切换为「通用办公模式」（隐藏代码开发功能，界面更清爽）"
-          : "已切换为「研发工程师模式」（启用 /ai 代码助手与本地工程定位）",
-        "ok",
-      );
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-    } finally {
-      setSwitchingMode(false);
-    }
-  }
-  const [guideOpenOverride, setGuideOpenOverride] = useState<boolean | null>(() => {
-    try {
-      const saved = localStorage.getItem("cyberstar-onboarding-open");
-      if (saved === "1") return true;
-      if (saved === "0") return false;
-      return null;
-    } catch {
-      return null;
-    }
-  });
-
-  const stats = overview?.stats;
-  const mac = overview?.macDiagnostics;
-
-  const onboardingSteps: Array<{
-    id: string;
-    title: string;
-    desc: string;
-    done: boolean;
-    optional?: boolean;
-    actionLabel: string;
-    target: NavTab;
-  }> = [
-    {
-      id: "feishu",
-      title: "1. 接入飞书自建应用与接收目标",
-      desc: "填入 App ID、App Secret 与你的 open_id（或测试群），发一张测试卡片确认连通。",
-      done: Boolean(overview?.feishuCanSend),
-      actionLabel: "去配置飞书",
-      target: "settings",
-    },
-    {
-      id: "ai",
-      title: "2. 启用 AI 推理引擎",
-      desc: "支持 OpenAI 兼容 API、本机 Codex CLI 或 Antigravity CLI，用于消息分级与草稿起草。",
-      done: Boolean(overview?.aiReady),
-      actionLabel: "去配置 AI",
-      target: "settings",
-    },
-    {
-      id: "copilot",
-      title: "3. 开通飞书消息 AI 副驾授权",
-      desc: "一键补齐二期权限与卡片回调，扫码完成用户态 OAuth，即可监听未读与卡片一键回复。",
-      done: Boolean(overview?.copilotAuthorized),
-      actionLabel: "前往飞书副驾",
-      target: "copilot",
-    },
-    ...(uiMode === "developer"
-      ? [
-          {
-            id: "projects",
-            title: "4. 登记本地代码工程（可选）",
-            desc: "关联常用本地仓库后，副驾自动排查代码位置，并支持飞书发 /ai 指令自动改代码验证。",
-            done: (overview?.projectCount ?? 0) > 0,
-            optional: true,
-            actionLabel: "去关联工程",
-            target: "memory" as NavTab,
-          },
-        ]
-      : []),
-  ];
-  const completedSteps = onboardingSteps.filter((s) => s.done).length;
-  const coreReady =
-    Boolean(overview?.feishuCanSend) &&
-    Boolean(overview?.aiReady) &&
-    Boolean(overview?.copilotAuthorized);
-  const showGuideBody = guideOpenOverride ?? !coreReady;
-
-  function toggleGuideCollapsed() {
-    const next = !showGuideBody;
-    setGuideOpenOverride(next);
-    try {
-      localStorage.setItem("cyberstar-onboarding-open", next ? "1" : "0");
-    } catch {
-      // Ignore storage restrictions
-    }
-  }
-
   async function handleSimulate(e: FormEvent) {
     e.preventDefault();
+    if (!dryRun && !window.confirm("通过规则后，将真实推送到 " + config?.feishu.receiveId + "。确定继续吗？")) return;
     setRunning(true);
     try {
       const rec = await api.simulateWechat({ sender, subtitle, body, dryRun });
@@ -158,207 +271,8 @@ export function OverviewPage({
   }
 
   return (
-    <div className="space-y-5">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
-          <h1 className="text-2xl font-bold tracking-tight">总览与联调</h1>
-          <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            实时掌握各通道健康度，并可随时模拟微信通知验证规则过滤、AI 研判与飞书卡片送达。
-          </p>
-        </div>
-        <button
-          type="button"
-          onClick={async () => {
-            const ok = await onRefresh();
-            if (ok) onToast("状态已刷新", "ok");
-          }}
-          className="inline-flex items-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3.5 py-2 text-sm font-medium text-zinc-700 hover:bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:bg-zinc-800"
-        >
-          <RefreshCw className="h-4 w-4" />
-          刷新状态
-        </button>
-      </div>
-
-      {/* Onboarding Quick-Start Checklist (auto-collapses once core 3 steps are ready) */}
-      {overview && (
-        <div className="rounded-xl border border-blue-200/80 bg-gradient-to-br from-blue-50/70 via-white to-indigo-50/50 shadow-xs dark:border-blue-500/25 dark:from-blue-950/30 dark:via-zinc-900 dark:to-indigo-950/20">
-          <button
-            type="button"
-            onClick={toggleGuideCollapsed}
-            className="flex w-full items-center justify-between gap-3 px-5 py-3.5 text-left"
-          >
-            <div className="flex flex-wrap items-center gap-2.5">
-              {showGuideBody ? (
-                <ChevronDown className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              ) : (
-                <ChevronRight className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              )}
-              <Rocket className="h-4 w-4 text-blue-600 dark:text-blue-400" />
-              <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-                {coreReady ? "基础配置已就绪" : "新手快速上手向导"}
-              </span>
-              <span className="rounded-full bg-blue-100 px-2.5 py-0.5 text-[11px] font-semibold text-blue-700 dark:bg-blue-500/20 dark:text-blue-300">
-                已就绪 {completedSteps} / {onboardingSteps.length}
-              </span>
-            </div>
-            <span className="text-xs font-medium text-blue-600 dark:text-blue-400">
-              {showGuideBody ? "收起向导" : "展开查看"}
-            </span>
-          </button>
-
-          {showGuideBody && (
-            <div className="space-y-3 border-t border-blue-200/60 px-5 py-4 dark:border-blue-500/20">
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-blue-200/60 bg-white/80 px-3.5 py-2.5 text-xs dark:border-blue-500/20 dark:bg-zinc-900/70">
-                <span className="font-medium text-zinc-700 dark:text-zinc-300">
-                  使用场景模式（可随时在设置中切换）：
-                </span>
-                <div className="inline-flex rounded-lg border border-zinc-200 bg-zinc-100 p-0.5 dark:border-zinc-700 dark:bg-zinc-800">
-                  <button
-                    type="button"
-                    disabled={switchingMode}
-                    onClick={() => void handleSwitchUiMode("standard")}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      uiMode === "standard"
-                        ? "bg-white text-blue-600 shadow-xs dark:bg-zinc-900 dark:text-blue-400"
-                        : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-100"
-                    }`}
-                  >
-                    通用办公模式（清爽）
-                  </button>
-                  <button
-                    type="button"
-                    disabled={switchingMode}
-                    onClick={() => void handleSwitchUiMode("developer")}
-                    className={`rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      uiMode === "developer"
-                        ? "bg-white text-blue-600 shadow-xs dark:bg-zinc-900 dark:text-blue-400"
-                        : "text-zinc-600 hover:text-zinc-900 dark:text-zinc-300 dark:hover:text-zinc-100"
-                    }`}
-                  >
-                    研发工程师模式（含代码与 /ai）
-                  </button>
-                </div>
-              </div>
-              <div className="grid gap-3 sm:grid-cols-2">
-              {onboardingSteps.map((step) => (
-                <div
-                  key={step.id}
-                  className={`flex items-start justify-between gap-3 rounded-lg border p-3.5 ${
-                    step.done
-                      ? "border-emerald-200/80 bg-emerald-50/50 dark:border-emerald-500/25 dark:bg-emerald-500/10"
-                      : "border-zinc-200/90 bg-white/90 dark:border-zinc-800 dark:bg-zinc-900/90"
-                  }`}
-                >
-                  <div className="flex items-start gap-2.5">
-                    {step.done ? (
-                      <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                    ) : (
-                      <Circle className="mt-0.5 h-4 w-4 shrink-0 text-zinc-300 dark:text-zinc-600" />
-                    )}
-                    <div>
-                      <div className="text-xs font-semibold text-zinc-900 dark:text-zinc-100">
-                        {step.title}
-                      </div>
-                      <p className="mt-0.5 text-[11px] leading-relaxed text-zinc-500 dark:text-zinc-400">
-                        {step.desc}
-                      </p>
-                    </div>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => onNavigate(step.target)}
-                    className={`shrink-0 rounded-md px-2.5 py-1 text-[11px] font-medium transition-colors ${
-                      step.done
-                        ? "border border-emerald-200 bg-white text-emerald-700 hover:bg-emerald-50 dark:border-emerald-500/30 dark:bg-zinc-900 dark:text-emerald-300 dark:hover:bg-emerald-500/15"
-                        : "bg-blue-600 text-white hover:bg-blue-700"
-                    }`}
-                  >
-                    {step.done ? "查看" : step.actionLabel}
-                  </button>
-                </div>
-              ))}
-              </div>
-            </div>
-          )}
-        </div>
-      )}
-
-      {/* KPI cards */}
-      <div className="grid grid-cols-2 gap-3.5 lg:grid-cols-4">
-        <KpiCard
-          label="今日已转发"
-          value={stats?.todayForwarded ?? 0}
-          sub={`累计 ${stats?.forwarded ?? 0} 条`}
-          accent="text-emerald-600 dark:text-emerald-400"
-        />
-        <KpiCard
-          label="今日已拦截"
-          value={stats?.todayFiltered ?? 0}
-          sub={`累计 ${stats?.filtered ?? 0} 条`}
-          accent="text-zinc-600 dark:text-zinc-300"
-        />
-        <KpiCard
-          label="发送失败"
-          value={stats?.todayFailed ?? 0}
-          sub={`累计 ${stats?.failed ?? 0} 条`}
-          accent="text-rose-600 dark:text-rose-400"
-        />
-        <KpiCard
-          label="事件总量"
-          value={stats?.total ?? 0}
-          sub={`今日 ${stats?.todayTotal ?? 0} 条`}
-        />
-      </div>
-
-      {/* Readiness strip */}
-      <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-        <div className="grid gap-4 md:grid-cols-3">
-          <StatusItem
-            tone={
-              overview?.feishuCanSend
-                ? "ok"
-                : overview?.feishuConfigured
-                  ? "warn"
-                  : "err"
-            }
-            title="飞书自建应用通道"
-            desc={
-              overview?.feishuCanSend
-                ? "凭证与接收目标完整，可正常推送"
-                : overview?.feishuConfigured
-                  ? "已配置凭证，尚缺接收目标 ID"
-                  : "未配置（前往「飞书与 AI 配置」填写）"
-            }
-          />
-          <StatusItem
-            tone={overview?.aiReady ? "ok" : "neutral"}
-            title="AI 重要度研判"
-            desc={overview?.aiReady ? "已启用智能过滤与摘要" : "未启用（当前仅使用规则引擎）"}
-          />
-          <StatusItem
-            tone={!mac?.supported ? "warn" : mac?.readable ? "ok" : "err"}
-            title="Mac 微信通知库"
-            desc={
-              !mac?.supported
-                ? "非 macOS 待机中（可用下方模拟器联调）"
-                : mac?.readable
-                  ? mac.wechatRegistered
-                    ? `只读正常（rec_id=${mac.maxRecId ?? 0}）`
-                    : "只读正常，等待首次微信弹窗"
-                  : "缺少完全磁盘访问权限或未找到库"
-            }
-          />
-        </div>
-        {mac?.hint && (
-          <div className="mt-3.5 rounded-lg bg-zinc-100 px-3.5 py-2.5 text-xs text-zinc-600 dark:bg-zinc-800/80 dark:text-zinc-300">
-            {mac.hint}
-          </div>
-        )}
-      </div>
-
-      {/* Simulator + Recent */}
       <div className="grid gap-5 lg:grid-cols-12">
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900 lg:col-span-7">
+        <div className="min-w-0 lg:col-span-7">
           <h2 className="text-base font-semibold">微信通知全链路模拟器</h2>
           <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
             无需等待真实微信消息，即可在 Windows 或 Mac 上测试「规则过滤 → AI 研判 → 隐私脱敏 → 飞书卡片」。
@@ -371,6 +285,7 @@ export function OverviewPage({
                   发送人 / 群名
                 </label>
                 <input
+                  aria-label="发送人或群名"
                   value={sender}
                   onChange={(e) => setSender(e.target.value)}
                   required
@@ -382,6 +297,7 @@ export function OverviewPage({
                   副标题（可选，如群内成员）
                 </label>
                 <input
+                  aria-label="副标题"
                   value={subtitle}
                   onChange={(e) => setSubtitle(e.target.value)}
                   placeholder="留空表示单聊"
@@ -396,6 +312,7 @@ export function OverviewPage({
               </label>
               <textarea
                 rows={3}
+                aria-label="微信消息正文"
                 value={body}
                 onChange={(e) => setBody(e.target.value)}
                 required
@@ -407,19 +324,19 @@ export function OverviewPage({
               <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-zinc-600 dark:text-zinc-400">
                 <input
                   type="checkbox"
-                  checked={dryRun}
-                  onChange={(e) => setDryRun(e.target.checked)}
+                  checked={!dryRun}
+                  onChange={(e) => setDryRun(!e.target.checked)}
                   className="h-4 w-4 rounded accent-blue-600"
                 />
-                仅演练规则与 AI（不实际发飞书）
+                同步推送到飞书（真实发送）
               </label>
               <button
                 type="submit"
-                disabled={running}
+                disabled={running || (!dryRun && !config?.feishu.receiveId)}
                 className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
               >
                 <Play className="h-3.5 w-3.5" />
-                {running ? "处理中..." : "立即模拟触发"}
+                {running ? "处理中..." : dryRun ? "仅演练" : "演练并发送到飞书"}
               </button>
             </div>
           </form>
@@ -432,21 +349,21 @@ export function OverviewPage({
           )}
         </div>
 
-        <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900 lg:col-span-5">
+        <div className="min-w-0 lg:col-span-5">
           <div className="flex items-center justify-between">
             <div>
-              <h2 className="text-base font-semibold">最近动态</h2>
-              <p className="text-xs text-zinc-500 dark:text-zinc-400">通过 SSE 实时更新</p>
+              <h2 className="text-base font-semibold">最近通知</h2>
+              <p className="text-xs text-zinc-500 dark:text-zinc-400">微信通知记录</p>
             </div>
             <button
               type="button"
-              onClick={() => onNavigate("history")}
+              onClick={() => onNavigate("/history")}
               className="inline-flex items-center gap-1 text-xs font-medium text-blue-600 hover:underline dark:text-blue-400"
             >
               查看全部 <ArrowRight className="h-3.5 w-3.5" />
             </button>
           </div>
-          <div className="mt-4 space-y-2.5">
+          <div className="mt-4 divide-y divide-zinc-200 dark:divide-zinc-700">
             {recentEvents.length === 0 ? (
               <div className="py-10 text-center text-xs text-zinc-400">
                 暂无记录，可使用左侧模拟器发一条测试消息。
@@ -457,55 +374,5 @@ export function OverviewPage({
           </div>
         </div>
       </div>
-    </div>
-  );
-}
-
-function KpiCard({
-  label,
-  value,
-  sub,
-  accent = "",
-}: {
-  label: string;
-  value: number;
-  sub: string;
-  accent?: string;
-}) {
-  return (
-    <div className="rounded-xl border border-zinc-200 bg-white p-4 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
-      <div className="text-xs font-medium text-zinc-500 dark:text-zinc-400">{label}</div>
-      <div className={`mt-1.5 text-3xl font-bold tabular-nums tracking-tight ${accent}`}>
-        {value}
-      </div>
-      <div className="mt-1 text-xs text-zinc-400">{sub}</div>
-    </div>
-  );
-}
-
-function StatusItem({
-  tone,
-  title,
-  desc,
-}: {
-  tone: "ok" | "warn" | "err" | "neutral";
-  title: string;
-  desc: string;
-}) {
-  const dotCls = {
-    ok: "bg-emerald-500",
-    warn: "bg-amber-500",
-    err: "bg-rose-500",
-    neutral: "bg-zinc-400",
-  }[tone];
-
-  return (
-    <div className="flex items-start gap-2.5">
-      <span className={`mt-1.5 h-2.5 w-2.5 shrink-0 rounded-full ${dotCls}`} />
-      <div>
-        <div className="text-sm font-semibold">{title}</div>
-        <div className="text-xs text-zinc-500 dark:text-zinc-400">{desc}</div>
-      </div>
-    </div>
   );
 }
