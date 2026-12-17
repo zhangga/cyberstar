@@ -1,6 +1,10 @@
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, useSyncExternalStore, type FormEvent, type ReactNode } from "react";
 import { Check, Clock3, MessageSquareText, Plus, SlidersHorizontal, Sparkles, X } from "lucide-react";
-import { DEFAULT_AI_GENERATED_TAG, type FeishuCopilotConfig } from "../../shared/schemas.js";
+import {
+  DEFAULT_AI_GENERATED_TAG,
+  type FeishuCopilotConfig,
+  type SafeAppConfig,
+} from "../../shared/schemas.js";
 import { api } from "../lib/api";
 
 import {
@@ -19,6 +23,21 @@ type KeysOf<T> = {
 const unsaved = new Map<PreferenceSection, Patch>();
 export function hasCopilotChanges(section: PreferenceSection) {
   return unsaved.has(section);
+}
+
+// Saving outlives a page switch, just like the pending changes themselves.
+let saving = false;
+const subscribers = new Set<() => void>();
+function subscribe(notify: () => void) {
+  subscribers.add(notify);
+  return () => subscribers.delete(notify);
+}
+function setSaving(value: boolean) {
+  saving = value;
+  subscribers.forEach((notify) => notify());
+}
+export function useCopilotSaving() {
+  return useSyncExternalStore(subscribe, () => saving);
 }
 
 const panel =
@@ -42,7 +61,7 @@ export function CopilotPreferences({
   section,
   saved,
   busy,
-  onBusy,
+  onConfigSaved,
   onUnsavedChange,
   navigate,
   reload,
@@ -52,14 +71,14 @@ export function CopilotPreferences({
   navigate: (hash: string) => void;
   saved: FeishuCopilotConfig;
   busy: string | null;
-  onBusy: (value: string | null) => void;
+  onConfigSaved?: (config: SafeAppConfig) => void;
   onUnsavedChange: () => void;
   reload: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [error, setError] = useState("");
   const [showValidation, setShowValidation] = useState(false);
-  const [confirmUndo, setConfirmUndo] = useState(false);
+  const [confirmUndo, setConfirmUndo] = useState<PreferenceSection | "all" | null>(null);
   const patch = section === "inbox" ? {} : (unsaved.get(section) ?? {});
   const c = { ...saved, ...patch };
   const dirty = unsaved.size > 0;
@@ -90,7 +109,7 @@ export function CopilotPreferences({
   }
 
   function replace(next: Patch) {
-    if (section === "inbox") return;
+    if (section === "inbox" || saving) return;
     if (Object.keys(next).length) unsaved.set(section, next);
     else unsaved.delete(section);
     onUnsavedChange();
@@ -98,10 +117,12 @@ export function CopilotPreferences({
   }
 
   function reset() {
-    unsaved.clear();
+    if (saving || !confirmUndo) return;
+    if (confirmUndo === "all") unsaved.clear();
+    else unsaved.delete(confirmUndo);
     setError("");
     setShowValidation(false);
-    setConfirmUndo(false);
+    setConfirmUndo(null);
     onUnsavedChange();
   }
 
@@ -153,17 +174,32 @@ export function CopilotPreferences({
 
   async function save(e: FormEvent) {
     e.preventDefault();
-    if (!dirty || busy) return;
+    if (!dirty || busy || saving) return;
     setError("");
     if (issues.length) {
       setShowValidation(true);
       locateIssue();
       return;
     }
-    onBusy("save-cfg");
+    const submitted = new Map(unsaved);
+    setSaving(true);
     try {
-      await api.updateConfig({ feishuCopilot: payload });
-      reset();
+      const updated = await api.updateConfig({ feishuCopilot: payload });
+      const acknowledged = updated?.feishuCopilot;
+      if (
+        !acknowledged ||
+        (Object.keys(payload) as (keyof Patch)[]).some(
+          (key) => JSON.stringify(payload[key]) !== JSON.stringify(acknowledged[key]),
+        )
+      ) {
+        throw new Error("服务端未确认全部修改，请刷新后核对。");
+      }
+      onConfigSaved?.(updated);
+      for (const [sectionId, changes] of submitted) {
+        if (unsaved.get(sectionId) === changes) unsaved.delete(sectionId);
+      }
+      onUnsavedChange();
+      setShowValidation(false);
       try {
         await reload();
         onToast("副驾设置已全部保存", "ok");
@@ -171,9 +207,11 @@ export function CopilotPreferences({
         onToast("设置已保存，刷新失败，请稍后重试。", "err");
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const message = err instanceof Error ? err.message : String(err);
+      setError(message);
+      onToast("副驾修改已保留。" + message, "err");
     } finally {
-      onBusy(null);
+      setSaving(false);
     }
   }
 
@@ -607,16 +645,12 @@ export function CopilotPreferences({
         </div>
         <div className="flex flex-wrap items-center gap-3">
           {section !== "inbox" && unsaved.has(section) && unsaved.size > 1 && (
-            <button type="button" disabled={busy !== null} onClick={() => replace({})}>
+            <button type="button" disabled={busy !== null} onClick={() => setConfirmUndo(section)}>
               撤销本区
             </button>
           )}
           {dirty && (
-            <button
-              type="button"
-              disabled={busy !== null}
-              onClick={() => (unsaved.size > 1 ? setConfirmUndo(true) : reset())}
-            >
+            <button type="button" disabled={busy !== null} onClick={() => setConfirmUndo("all")}>
               撤销全部
             </button>
           )}
@@ -630,11 +664,15 @@ export function CopilotPreferences({
         </div>
       </div>
       <ConfirmDialog
-        open={confirmUndo}
-        title="撤销所有未保存的副驾设置？"
-        description={changedSections + "将恢复为已保存的设置，草稿编辑不受影响。"}
+        open={confirmUndo !== null}
+        title={confirmUndo === "all" ? "撤销所有未保存的副驾设置？" : "撤销本区修改？"}
+        description={
+          confirmUndo && confirmUndo !== "all"
+            ? `「${preferenceSections[confirmUndo]}」将恢复为已保存的设置，其他分区的修改和草稿编辑不受影响。`
+            : changedSections + "将恢复为已保存的设置，草稿编辑不受影响。"
+        }
         confirmLabel="确认撤销"
-        onCancel={() => setConfirmUndo(false)}
+        onCancel={() => setConfirmUndo(null)}
         onConfirm={reset}
       />
     </form>

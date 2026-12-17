@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import {
   BellOff,
   Bot,
@@ -49,7 +49,7 @@ import { Badge, Switch } from "../components/Badge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 
 import { DraftShortcuts, useDraftShortcuts } from "../components/CopilotQuickActions";
-import { CopilotPreferences, hasCopilotChanges } from "../components/CopilotPreferences";
+import { CopilotPreferences, hasCopilotChanges, useCopilotSaving } from "../components/CopilotPreferences";
 
 const sections = [
   { id: "inbox", title: "收件箱", Icon: Inbox },
@@ -58,7 +58,9 @@ const sections = [
   { id: "channels", title: "通道与诊断", Icon: Settings2 },
 ] as const;
 type Reaction = { draft: CopilotDraftRecord; emoji: string };
+type PendingReaction = Reaction & { until: number };
 type DraftConfirmation =
+  | { kind: "replace"; draft: CopilotDraftRecord; label: string; run: () => void }
   | { kind: "reaction"; reaction: Reaction; edited: boolean }
   | { kind: "rewrite"; draft: CopilotDraftRecord; style: CopilotRewriteStyle };
 
@@ -90,13 +92,27 @@ function focusField(name: string) {
 const FILTERS = ["pending", "failed", "sent", "dismissed", "all"] as const;
 
 // Only explicitly edited text is cached. Never save private replies in localStorage.
-const replyEdits = new Map<number, { messageId: string; text: string }>();
+type ReplyEdit = { messageId: string; text: string };
+const replyEdits = new Map<number, ReplyEdit>();
+
+function canEdit(draft: CopilotDraftRecord) {
+  return (
+    (draft.status === "pending" || draft.status === "failed") &&
+    !draft.replyMessageId.startsWith("web_fill_")
+  );
+}
 
 function locationState() {
   const [hash, fieldName] = window.location.hash.slice(1).split("/");
   const draftId = /^draft-\d+$/.test(hash) ? Number(hash.slice(6)) : null;
   const section = sections.find((s) => s.id === hash)?.id ?? "inbox";
-  const filter = draftId ? "all" : (FILTERS.find((f) => f === hash) ?? "pending");
+  const filter = draftId
+    ? "all"
+    : hash === "outstanding"
+      ? "outstanding"
+      : hash === "today-drafts"
+        ? "today_drafts"
+        : (FILTERS.find((f) => f === hash) ?? "pending");
   return { section, filter, draftId, fieldName };
 }
 
@@ -107,6 +123,8 @@ const primaryButton =
 
 const DRAFT_STATUS_LABELS: Record<string, string> = {
   all: "全部",
+  outstanding: "待确认和失败",
+  today_drafts: "今日草稿",
   pending: "待确认",
   sending: "网页发送中...",
   sent: "已发送",
@@ -137,12 +155,14 @@ export function CopilotPage({
   refreshSignal,
   onNavigate,
   onReloadApp,
+  onConfigSaved,
   onToast,
 }: {
   config: SafeAppConfig | null;
   refreshSignal: number;
   onNavigate?: (target: string) => void;
   onReloadApp: () => Promise<void>;
+  onConfigSaved?: (config: SafeAppConfig) => void;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [status, setStatus] = useState<CopilotStatusResponse | null>(null);
@@ -157,7 +177,9 @@ export function CopilotPage({
   const [openTools, setOpenTools] = useState<number | null>(null);
   const shortcuts = useDraftShortcuts();
   const [draftConfirm, setDraftConfirm] = useState<DraftConfirmation | null>(null);
-  const [pendingReaction, setPendingReaction] = useState<(Reaction & { until: number }) | null>(null);
+  const [pendingReaction, setPendingReaction] = useState<PendingReaction | null>(null);
+  const queuedReaction = useRef<PendingReaction | null>(null);
+  const [discard, setDiscard] = useState<{ id: number; edit: ReplyEdit } | null>(null);
   const [seconds, setSeconds] = useState(0);
   const [, setVersion] = useState(0);
   const requestId = useRef(0);
@@ -223,7 +245,8 @@ export function CopilotPage({
   const [localProjects, setLocalProjects] = useState<LocalProjectRecord[]>([]);
   const [refineInputMap, setRefineInputMap] = useState<Record<number, string>>({});
   const [refineProjectMap, setRefineProjectMap] = useState<Record<number, string>>({});
-  const [busy, setBusy] = useState<string | null>(null);
+  const [operation, setBusy] = useState<string | null>(null);
+  const busy = useCopilotSaving() ? "save-cfg" : operation;
   const [confirmAction, setConfirmAction] = useState<"logout" | "clear-drafts" | null>(null);
   const wsRefreshTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const loadCopilotRef = useRef<() => Promise<void>>(async () => {});
@@ -280,7 +303,7 @@ export function CopilotPage({
         api.getCopilotStatus(),
         draftInboxOpen
           ? api.listCopilotDrafts({
-              status: statusFilter,
+              status: statusFilter === "pending" ? "inbox" : statusFilter,
               search: query,
               limit: 50,
               focusId: query ? undefined : (draftId ?? undefined),
@@ -289,13 +312,7 @@ export function CopilotPage({
       ]);
       if (id !== requestId.current) return;
       setStatus(st);
-      if (list) {
-        for (const d of list.items) {
-          if ((d.status !== "pending" && d.status !== "failed") || d.replyMessageId.startsWith("web_fill_"))
-            replyEdits.delete(d.id);
-        }
-        setDrafts(list.items);
-      }
+      if (list) setDrafts(list.items);
       setLoadError("");
       setLoadedKey(loadKey);
     } catch (err) {
@@ -721,13 +738,41 @@ export function CopilotPage({
     }
   }
 
+  function applyDraftResult(draft: CopilotDraftRecord, submitted?: ReplyEdit) {
+    // A later edit may have been entered in another mount while the request was pending.
+    if (
+      submitted &&
+      submitted.messageId === draft.feishuMessageId &&
+      submitted === replyEdits.get(draft.id)
+    ) {
+      replyEdits.delete(draft.id);
+    }
+    setDrafts((prev) =>
+      prev.map((item) =>
+        item.id === draft.id &&
+        item.feishuMessageId === draft.feishuMessageId &&
+        !(item.updatedAt > draft.updatedAt)
+          ? draft
+          : item,
+      ),
+    );
+  }
+
+  async function refreshAll() {
+    try {
+      await Promise.all([loadCopilotRef.current(), onReloadApp()]);
+    } catch {
+      onToast("设置刷新失败，请稍后重试。", "err");
+    }
+  }
+
   async function handleSendDraft(d: CopilotDraftRecord, text: string) {
-    if (!text.trim() || busy || d.replyMessageId.startsWith("web_fill_")) return;
+    if (!text.trim() || busy || !canEdit(d) || !config) return;
+    const submitted = replyEdits.get(d.id);
     setBusy(`send-${d.id}`);
     try {
-      const { draft } = await api.sendCopilotDraft(d.id, text.trim());
-      replyEdits.delete(d.id);
-      setDrafts((prev) => prev.map((item) => (item.id === d.id ? draft : item)));
+      const { draft } = await api.sendCopilotDraft(d.id, text.trim(), fillOnly ? "fill_only" : "send");
+      applyDraftResult(draft, submitted);
       onToast(
         draft.feishuMessageId.startsWith("sim_")
           ? "演练成功，未向真实会话发送消息"
@@ -738,24 +783,39 @@ export function CopilotPage({
       );
       await loadCopilotRef.current();
     } catch (err) {
-      onToast(err instanceof Error ? err.message : String(err), "err");
-      await loadCopilotRef.current();
+      const message = err instanceof Error ? err.message : String(err);
+      onToast(message, "err");
+      if (message.includes("发送方式")) await refreshAll();
+      else await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
   }
 
+  // Cancel synchronously on navigation so an expired timeout cannot send after unmount.
+  useLayoutEffect(() => {
+    return () => {
+      if (!queuedReaction.current) return;
+      queuedReaction.current = null;
+      onToastRef.current("已离开飞书副驾，表情发送已撤销。", "ok");
+    };
+  }, []);
+
   function scheduleReaction(reaction: Reaction) {
+    if (busy || queuedReaction.current) return;
     if (reaction.draft.feishuMessageId.startsWith("sim_")) {
       void handleReactDraft(reaction.draft, reaction.emoji);
       return;
     }
     setBusy("pending-reaction");
     setSeconds(4);
-    setPendingReaction({ ...reaction, until: Date.now() + 4000 });
+    queuedReaction.current = { ...reaction, until: Date.now() + 4000 };
+    setPendingReaction(queuedReaction.current);
   }
 
   function cancelReaction() {
+    if (!queuedReaction.current) return;
+    queuedReaction.current = null;
     setPendingReaction(null);
     setBusy(null);
     onToast("已撤销，表情未发出", "ok");
@@ -763,22 +823,26 @@ export function CopilotPage({
 
   useEffect(() => {
     if (!pendingReaction) return;
+    if (!queuedReaction.current) {
+      setPendingReaction(null);
+      setBusy(null);
+      return;
+    }
     const { draft, emoji, until } = pendingReaction;
     const current = drafts.find(
       (item) => item.id === draft.id && item.feishuMessageId === draft.feishuMessageId,
     );
-    if (
-      !loaded ||
-      !current ||
-      !["pending", "failed"].includes(current.status) ||
-      current.replyMessageId.startsWith("web_fill_")
-    ) {
+    if (!loaded || !current || !canEdit(current)) {
       cancelReaction();
       return;
     }
     function cancelOnEscape(event: KeyboardEvent) {
       if (event.key === "Escape") cancelReaction();
     }
+    function cancelWhenHidden() {
+      if (document.hidden) cancelReaction();
+    }
+    document.addEventListener("visibilitychange", cancelWhenHidden);
     window.addEventListener("keydown", cancelOnEscape);
     const clock = window.setInterval(
       () => setSeconds(Math.max(1, Math.ceil((until - Date.now()) / 1000))),
@@ -786,12 +850,19 @@ export function CopilotPage({
     );
     const timer = window.setTimeout(
       () => {
+        if (queuedReaction.current !== pendingReaction) return;
+        if (document.hidden || locationState().section !== "inbox") {
+          cancelReaction();
+          return;
+        }
+        queuedReaction.current = null;
         setPendingReaction(null);
         void handleReactDraft(draft, emoji);
       },
       Math.max(0, until - Date.now()),
     );
     return () => {
+      document.removeEventListener("visibilitychange", cancelWhenHidden);
       window.removeEventListener("keydown", cancelOnEscape);
       window.clearInterval(clock);
       window.clearTimeout(timer);
@@ -802,8 +873,9 @@ export function CopilotPage({
     setBusy(`react-${d.id}-${emojiType}`);
     try {
       const preset = getFeishuReactionPreset(emojiType);
+      const submitted = replyEdits.get(d.id);
       const res = await api.reactCopilotDraft(d.id, emojiType);
-      replyEdits.delete(d.id);
+      applyDraftResult(res.draft, submitted);
       const label = preset ? `${preset.emoji} ${preset.label}` : emojiType;
       onToast(
         res.draft.feishuMessageId.startsWith("sim_")
@@ -814,6 +886,7 @@ export function CopilotPage({
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
@@ -822,12 +895,14 @@ export function CopilotPage({
   async function dismissDraft(id: number, filled = false) {
     setBusy(`dismiss-${id}`);
     try {
-      await api.dismissCopilotDraft(id);
-      replyEdits.delete(id);
+      const submitted = replyEdits.get(id);
+      const { draft } = await api.dismissCopilotDraft(id);
+      applyDraftResult(draft, submitted);
       onToast(filled ? "已移至已忽略，不再提醒" : `草稿 #${id} 已忽略`, "ok");
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
@@ -902,8 +977,9 @@ export function CopilotPage({
   async function handleProbeDraft(d: CopilotDraftRecord) {
     setBusy(`probe-${d.id}`);
     try {
+      const submitted = replyEdits.get(d.id);
       const res = await api.probeCopilotDraft(d.id);
-      replyEdits.delete(d.id);
+      applyDraftResult(res.draft, res.probe.ok ? submitted : undefined);
 
       onToast(
         res.probe.ok ? `探测完成并回填草稿：${res.probe.summary}` : `探测异常：${res.probe.summary}`,
@@ -912,6 +988,7 @@ export function CopilotPage({
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
@@ -920,6 +997,7 @@ export function CopilotPage({
   async function handleResolveDraftLinks(d: CopilotDraftRecord, forceRefresh = false) {
     setBusy(`links-${d.id}`);
     try {
+      const submitted = replyEdits.get(d.id);
       const res = await api.resolveCopilotDraftLinks(d.id, { forceRefresh });
       setLinkResolveMap((prev) => ({
         ...prev,
@@ -929,9 +1007,8 @@ export function CopilotPage({
           error: res.error,
         },
       }));
-      if (res.resolvedCount > 0) {
-        replyEdits.delete(d.id);
-
+      applyDraftResult(res.draft, res.resolvedCount > 0 && !res.error ? submitted : undefined);
+      if (res.resolvedCount > 0 && !res.error) {
         onToast(
           `已解析 ${res.resolvedCount} 个链接${res.fromCacheCount > 0 ? `（含 ${res.fromCacheCount} 个缓存命中）` : ""}并更新草稿`,
           "ok",
@@ -942,6 +1019,7 @@ export function CopilotPage({
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
@@ -980,21 +1058,33 @@ export function CopilotPage({
 
     setBusy(`refine-${d.id}`);
     try {
+      const submitted = replyEdits.get(d.id);
       const res = await api.refineCopilotDraft(d.id, {
         instruction,
         projectIds,
         mode,
       });
-      replyEdits.delete(d.id);
-
+      if (res.error || !res.ok) {
+        onToast(res.error || res.summaryNote || "追问未完成，已保留编辑。", "err");
+        return;
+      }
+      applyDraftResult(res.draft, submitted);
       setRefineInputMap((prev) => ({ ...prev, [d.id]: "" }));
-      onToast(res.summaryNote || `草稿 #${d.id} 已按指示继续推进并更新飞书卡片`, res.error ? "err" : "ok");
+      onToast(res.summaryNote || `草稿 #${d.id} 已按指示继续推进并更新飞书卡片`, "ok");
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
+  }
+
+  function replaceReply(draft: CopilotDraftRecord, label: string, run: () => void) {
+    if (busy || !canEdit(draft)) return;
+    if (replyEdits.get(draft.id)?.messageId === draft.feishuMessageId) {
+      setDraftConfirm({ kind: "replace", draft, label, run });
+    } else run();
   }
 
   function draftShortcuts(d: CopilotDraftRecord, more = false) {
@@ -1006,7 +1096,7 @@ export function CopilotPage({
         more={more}
         suggested={cfg?.enableEmojiReactions ? d.suggestedReaction : undefined}
         simulated={simulated}
-        busy={busy !== null}
+        busy={!config || busy !== null}
         onReact={(emoji) => {
           if (busy) return;
           const reaction = { draft: d, emoji };
@@ -1030,8 +1120,9 @@ export function CopilotPage({
   async function handleRegenerate(id: number, style?: CopilotRewriteStyle) {
     setBusy(`regen-${id}-${style ?? "default"}`);
     try {
-      await api.regenerateCopilotDraft(id, style ? { style } : {});
-      replyEdits.delete(id);
+      const submitted = replyEdits.get(id);
+      const { draft } = await api.regenerateCopilotDraft(id, style ? { style } : {});
+      applyDraftResult(draft, submitted);
 
       const styleLabel =
         style === "concise"
@@ -1045,6 +1136,7 @@ export function CopilotPage({
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadCopilotRef.current();
     } finally {
       setBusy(null);
     }
@@ -1052,9 +1144,13 @@ export function CopilotPage({
 
   async function handleClearDrafts() {
     setBusy("clear");
+    const submitted = new Map(replyEdits);
     try {
       const res = await api.clearCopilotDrafts();
-      replyEdits.clear();
+      for (const [id, edit] of submitted) {
+        if (replyEdits.get(id) === edit) replyEdits.delete(id);
+      }
+      setDrafts([]);
 
       setInvestigateMap({});
       setLinkResolveMap({});
@@ -1092,6 +1188,10 @@ export function CopilotPage({
   const pluginEnabled = Boolean(config?.feishuCopilot.enabled);
   const focus = status?.focus;
   const unsaved = replyEdits.size > 0 || sections.some(({ id }) => id !== "inbox" && hasCopilotChanges(id));
+  // A filter, remote action or retention cleanup can hide the source of a local edit.
+  const hiddenEdits = [...replyEdits].filter(
+    ([id, edit]) => !drafts.some((d) => d.id === id && edit.messageId === d.feishuMessageId && canEdit(d)),
+  );
   const applinkHost = config?.feishu.domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
 
   const setupNeeded = status && (!auth?.authorized || !auth.tokenValid || auth.missingScopes.length > 0);
@@ -1122,7 +1222,7 @@ export function CopilotPage({
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-3">
-          <div className="flex items-center gap-2 text-sm">
+          <div id="copilot-autoScan" className="flex items-center gap-2 text-sm">
             后台巡检
             <Switch
               label="后台自动巡检"
@@ -1136,7 +1236,7 @@ export function CopilotPage({
             title="刷新收件箱和状态"
             aria-label="刷新收件箱和状态"
             disabled={busy !== null}
-            onClick={() => void loadCopilot()}
+            onClick={() => void refreshAll()}
           >
             <RefreshCw className="size-4" />
           </button>
@@ -1754,7 +1854,7 @@ export function CopilotPage({
           section={section}
           saved={cfg}
           busy={busy}
-          onBusy={setBusy}
+          onConfigSaved={onConfigSaved}
           onUnsavedChange={refreshView}
           onToast={onToast}
           reload={async () => {
@@ -1771,6 +1871,11 @@ export function CopilotPage({
               role="group"
               aria-label="筛选草稿"
             >
+              {(statusFilter === "outstanding" || statusFilter === "today_drafts") && (
+                <span className="rounded-lg bg-blue-50 px-2 py-2 text-xs font-medium text-blue-700 sm:text-sm dark:bg-blue-500/20 dark:text-blue-300">
+                  {DRAFT_STATUS_LABELS[statusFilter]}
+                </span>
+              )}
               {FILTERS.map((key) => {
                 const count = counts?.[key === "all" ? "total" : key];
                 return (
@@ -1810,6 +1915,7 @@ export function CopilotPage({
               </label>
               <div
                 role="group"
+                id="copilot-focus"
                 aria-label="专注静音"
                 className="inline-flex min-h-9 items-stretch divide-x divide-zinc-200 rounded-lg border border-zinc-200 bg-white text-xs font-medium dark:divide-zinc-700 dark:border-zinc-700 dark:bg-zinc-900"
               >
@@ -1874,6 +1980,36 @@ export function CopilotPage({
             </div>
           )}
           {shortcuts.editor}
+          {loaded && !busy && hiddenEdits.length > 0 && (
+            <details className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-2 text-sm text-amber-900 dark:border-amber-500/30 dark:bg-amber-500/10 dark:text-amber-200">
+              <summary className="cursor-pointer">
+                {hiddenEdits.length} 条手动编辑不在当前可回复列表中
+              </summary>
+              <p className="mt-2 text-xs">原草稿可能已被处理、清理或筛选掉。刷新页面前请复制需要的文字。</p>
+              {hiddenEdits.map(([id, edit]) => (
+                <div key={id} className="my-2 flex flex-wrap items-center justify-between gap-2">
+                  <button type="button" className="underline" onClick={() => selectTab("draft-" + id)}>
+                    查看草稿 #{id}
+                  </button>
+                  <button
+                    type="button"
+                    className="text-xs"
+                    disabled={busy !== null}
+                    onClick={() => setDiscard({ id, edit })}
+                  >
+                    放弃本地修改
+                  </button>
+                  <textarea
+                    readOnly
+                    rows={2}
+                    aria-label={`草稿 #${id} 的手写内容`}
+                    value={edit.text}
+                    className="block w-full rounded-lg bg-white p-2 dark:bg-zinc-900"
+                  />
+                </div>
+              ))}
+            </details>
+          )}
           {loaded && draftId && !drafts.some((d) => d.id === draftId) && !query && (
             <p className="text-sm text-zinc-500" role="status">
               未找到草稿 #{draftId}，可能已被清理。
@@ -1921,7 +2057,7 @@ export function CopilotPage({
               {drafts.map((d) => {
                 const isSim = d.feishuMessageId.startsWith("sim_");
                 const filled = d.replyMessageId.startsWith("web_fill_") && d.status === "pending";
-                const editable = !filled && (d.status === "pending" || d.status === "failed");
+                const editable = canEdit(d);
                 const cached = replyEdits.get(d.id);
                 const modified = editable && cached && cached.messageId === d.feishuMessageId;
                 const currentText = modified ? cached.text : d.editedReply || d.suggestedReply;
@@ -2032,6 +2168,7 @@ export function CopilotPage({
                           </label>
                           {modified && (
                             <button
+                              disabled={busy !== null}
                               onClick={() => editReply(d, d.editedReply || d.suggestedReply)}
                               className="inline-flex items-center gap-1 hover:text-blue-600"
                             >
@@ -2077,7 +2214,7 @@ export function CopilotPage({
                           <>
                             <button
                               className={primaryButton}
-                              disabled={busy !== null || !currentText.trim()}
+                              disabled={busy !== null || !config || !currentText.trim()}
                               onClick={() => void handleSendDraft(d, currentText)}
                             >
                               <Send className="size-4" />
@@ -2092,7 +2229,7 @@ export function CopilotPage({
                             <button
                               className={secondaryButton}
                               disabled={busy !== null}
-                              onClick={() => void dismissDraft(d.id)}
+                              onClick={() => replaceReply(d, "确认忽略", () => void dismissDraft(d.id))}
                             >
                               忽略
                             </button>
@@ -2172,7 +2309,7 @@ export function CopilotPage({
                             onKeyDown={(e) => {
                               if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey && !busy) {
                                 e.preventDefault();
-                                void handleRefineDraft(d);
+                                replaceReply(d, "继续追问", () => void handleRefineDraft(d));
                               }
                             }}
                             placeholder="补充指示，或选择工程重新排查"
@@ -2181,7 +2318,7 @@ export function CopilotPage({
                           <button
                             type="button"
                             disabled={busy !== null}
-                            onClick={() => void handleRefineDraft(d)}
+                            onClick={() => replaceReply(d, "继续追问", () => void handleRefineDraft(d))}
                             className="inline-flex items-center gap-1 rounded-md bg-blue-600 px-3 py-1 text-xs font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
                           >
                             {busy === `refine-${d.id}` ? "处理中…" : "继续追问"}
@@ -2194,7 +2331,11 @@ export function CopilotPage({
                               type="button"
                               disabled={busy !== null}
                               onClick={() =>
-                                void handleResolveDraftLinks(d, d.aiReason.includes("🔗 已解析"))
+                                replaceReply(
+                                  d,
+                                  "解析链接",
+                                  () => void handleResolveDraftLinks(d, d.aiReason.includes("🔗 已解析")),
+                                )
                               }
                               className="inline-flex items-center gap-1 rounded-lg border border-sky-200 bg-sky-50 px-2.5 py-1.5 text-xs font-medium text-sky-800 hover:bg-sky-100 disabled:opacity-50 dark:border-sky-500/30 dark:bg-sky-500/15 dark:text-sky-300 dark:hover:bg-sky-500/25"
                             >
@@ -2247,7 +2388,7 @@ export function CopilotPage({
                               <button
                                 type="button"
                                 disabled={busy !== null}
-                                onClick={() => void handleProbeDraft(d)}
+                                onClick={() => replaceReply(d, "网络探测", () => void handleProbeDraft(d))}
                                 className="inline-flex items-center gap-1 rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-xs font-medium text-amber-800 hover:bg-amber-100 disabled:opacity-50 dark:border-amber-500/30 dark:bg-amber-500/15 dark:text-amber-300 dark:hover:bg-amber-500/25"
                               >
                                 {busy === `probe-${d.id}` ? "探测中..." : "只读网络自检"}
@@ -2350,10 +2491,13 @@ export function CopilotPage({
                               {investigateMap[d.id].suggestedReply && editable && (
                                 <button
                                   type="button"
-                                  onClick={() => {
-                                    editReply(d, investigateMap[d.id].suggestedReply);
-                                    onToast("已将排查建议填入回复框", "ok");
-                                  }}
+                                  disabled={busy !== null}
+                                  onClick={() =>
+                                    replaceReply(d, "填入回复框", () => {
+                                      editReply(d, investigateMap[d.id].suggestedReply);
+                                      onToast("已将排查建议填入回复框", "ok");
+                                    })
+                                  }
                                   className="rounded bg-indigo-600 px-2 py-0.5 text-xs font-medium text-white hover:bg-indigo-700"
                                 >
                                   填入回复框
@@ -2444,7 +2588,7 @@ export function CopilotPage({
           <span role="status">
             {seconds} 秒后向「
             {pendingReaction.draft.chatName || pendingReaction.draft.senderName || "原会话"}」发送表情{" "}
-            {getFeishuReactionPreset(pendingReaction.emoji)?.emoji}
+            {getFeishuReactionPreset(pendingReaction.emoji)?.emoji}。离开收件箱或切到后台将撤销。
           </span>
           <button
             className="shrink-0 rounded-lg border border-current px-3 py-1.5 font-medium"
@@ -2454,43 +2598,56 @@ export function CopilotPage({
           </button>
         </div>
       )}
+      {discard && (
+        <ConfirmDialog
+          open
+          title="放弃本地修改？"
+          description={`草稿 #${discard.id} 的手写内容将被清除，原草稿不受影响。`}
+          confirmLabel="放弃修改"
+          onCancel={() => setDiscard(null)}
+          onConfirm={() => {
+            if (replyEdits.get(discard.id) === discard.edit) replyEdits.delete(discard.id);
+            setDiscard(null);
+          }}
+        />
+      )}
       {draftConfirm && (
         <ConfirmDialog
           open
-          title={draftConfirm.kind === "rewrite" ? "覆盖手动编辑的草稿？" : "确认回复表情？"}
+          title={draftConfirm.kind === "reaction" ? "确认回复表情？" : "覆盖手动编辑的草稿？"}
           description={
-            draftConfirm.kind === "rewrite"
-              ? "AI 将重新生成回复并更新飞书卡片，当前手动编辑的文字会被替换。"
-              : (draftConfirm.reaction.draft.feishuMessageId.startsWith("sim_")
-                  ? "这是模拟草稿，演练后将标为已处理。"
-                  : `表情会直接发到「${draftConfirm.reaction.draft.chatName || draftConfirm.reaction.draft.senderName || "原会话"}」并标记为已发送。${fillOnly ? "网页版仅填入设置只适用于文字回复。" : ""}`) +
-                (draftConfirm.edited ? "手动编辑的文字不会发送，也不会保留。" : "")
+            draftConfirm.kind === "replace"
+              ? `「${draftConfirm.label}」成功后，当前手动编辑的文字将不再保留。`
+              : draftConfirm.kind === "rewrite"
+                ? "AI 将重新生成回复并更新飞书卡片，当前手动编辑的文字会被替换。"
+                : (draftConfirm.reaction.draft.feishuMessageId.startsWith("sim_")
+                    ? "这是模拟草稿，演练后将标为已处理。"
+                    : `表情会直接发到「${draftConfirm.reaction.draft.chatName || draftConfirm.reaction.draft.senderName || "原会话"}」并标记为已发送。${fillOnly ? "网页版仅填入设置只适用于文字回复。" : ""}`) +
+                  (draftConfirm.edited ? "手动编辑的文字不会发送，也不会保留。" : "")
           }
           confirmLabel={
-            draftConfirm.kind === "rewrite"
-              ? "确认改写"
-              : "确认回复 " + getFeishuReactionPreset(draftConfirm.reaction.emoji)?.emoji
+            draftConfirm.kind === "replace"
+              ? draftConfirm.label
+              : draftConfirm.kind === "rewrite"
+                ? "确认改写"
+                : "确认回复 " + getFeishuReactionPreset(draftConfirm.reaction.emoji)?.emoji
           }
           busy={busy !== null}
           danger={false}
           onCancel={() => setDraftConfirm(null)}
           onConfirm={() => {
             const draft =
-              draftConfirm.kind === "rewrite" ? draftConfirm.draft : draftConfirm.reaction.draft;
+              draftConfirm.kind === "reaction" ? draftConfirm.reaction.draft : draftConfirm.draft;
             const current = drafts.find(
               (item) => item.id === draft.id && item.feishuMessageId === draft.feishuMessageId,
             );
             setDraftConfirm(null);
-            if (
-              !loaded ||
-              !current ||
-              !["pending", "failed"].includes(current.status) ||
-              current.replyMessageId.startsWith("web_fill_")
-            ) {
+            if (!loaded || !current || !canEdit(current) || current.updatedAt !== draft.updatedAt) {
               onToast("草稿状态已变化，请重新检查。", "err");
               return;
             }
             if (draftConfirm.kind === "rewrite") void handleRegenerate(draft.id, draftConfirm.style);
+            else if (draftConfirm.kind === "replace") draftConfirm.run();
             else scheduleReaction(draftConfirm.reaction);
           }}
         />
@@ -2501,7 +2658,7 @@ export function CopilotPage({
         description={
           confirmAction === "logout"
             ? "退出后将停止未读消息扫描与用户态 API 调用，之后需重新通过设备码或网页 OAuth 授权。"
-            : `将删除本地数据库中的全部副驾草稿记录（共 ${status?.counts.total ?? drafts.length} 条），操作不可撤销。`
+            : `将删除本地数据库中的全部副驾草稿记录（共 ${status?.counts.total ?? drafts.length} 条）${replyEdits.size ? `及 ${replyEdits.size} 条手动编辑` : ""}，操作不可撤销。`
         }
         confirmLabel={confirmAction === "logout" ? "确认退出授权" : "确认清空"}
         busy={busy === "logout" || busy === "clear"}

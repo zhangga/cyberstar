@@ -11,7 +11,7 @@ import { EventRow } from "../components/EventRow";
 import { itemTarget } from "../components/Sidebar";
 
 const kinds = {
-  reply: { name: "飞书回复", short: "飞书", icon: MessageSquareText, path: "/copilot#inbox" },
+  reply: { name: "飞书回复", short: "飞书", icon: MessageSquareText, path: "/copilot#outstanding" },
   task: { name: "承诺待办", short: "待办", icon: ListChecks, path: "/memory#commitments" },
   command: { name: "AI 任务", short: "AI", icon: SquareTerminal, path: "/ai-commands#pending" },
   proposal: { name: "Meego", short: "Meego", icon: Layers3, path: "/plugins#proposals" },
@@ -105,8 +105,11 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
     ["发送通道", work.sender.ready ? (config.feishuCopilot.webAutoFillOnly && work.sender.channel === "web_browser" ? "仅填入" : "已就绪") : "待连接", "/copilot#channels", work.sender.ready],
   ];
   const updates = [
-    ...work.recent.map(item => ({ title: activity(item), detail: item.title, path: item.kind === "task" ? "/memory" : item.kind === "reply" ? "/copilot#all" : item.kind === "command" ? "/ai-commands" : "/plugins#proposals", time: item.time })),
-    ...recentEvents.map(e => ({ title: e.source === "simulator" ? "模拟通知" : "微信通知", detail: e.reason || e.status, path: "/history", time: e.createdAt })),
+    ...work.recent.map(item => ({
+      title: activity(item), detail: item.title, time: item.time,
+      path: item.kind === "task" ? "/memory#item-" + item.id : itemTarget(item),
+    })),
+    ...recentEvents.map(e => ({ title: e.source === "simulator" ? "模拟通知" : "微信通知", detail: e.reason || e.status, path: "/history#event-" + e.id, time: e.createdAt })),
   ].sort((a,b) => b.time.localeCompare(a.time)).slice(0,4);
   return (
     <div className="desk">
@@ -131,9 +134,9 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
             ? <>有 <strong>{total}</strong> 件事等你处理</> : "待处理事项已清空"}</p>
         </div>
         <div className="sky-stats">
-          <button onClick={() => onNavigate("/copilot#all")}>今日草稿 <strong>{work.today.drafts}</strong></button>
-          <button onClick={() => onNavigate("/memory")}>新增记忆 <strong>{work.today.memories}</strong></button>
-          {dev && <button onClick={() => onNavigate("/ai-commands")}>今日完成任务 <strong>{work.today.completed}</strong></button>}
+          <button onClick={() => onNavigate("/copilot#today-drafts")}>今日草稿 <strong>{work.today.drafts}</strong></button>
+          <button onClick={() => onNavigate("/memory#today")}>新增记忆 <strong>{work.today.memories}</strong></button>
+          {dev && <button onClick={() => onNavigate("/ai-commands#today-completed")}>今日完成任务 <strong>{work.today.completed}</strong></button>}
         </div>
       </section>
 
@@ -157,7 +160,7 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
         <h2>微信通知<small>含模拟演练</small></h2>
         {events.map(([name, value, period, count, key, Icon]) =>
           <button key={key} type="button" data-kind={key} data-alert={key === "failed" && value > 0}
-            title={"查看微信通知与模拟演练 · " + name} onClick={() => onNavigate("/history#" + key)}>
+            title={"查看微信通知与模拟演练 · " + name} onClick={() => onNavigate("/history#" + (key === "all" ? "all" : "today/" + key))}>
             <Icon aria-hidden="true" />
             <span>{name}<small>{period} {count.toLocaleString("zh-CN")} 条</small></span>
             <strong>{value.toLocaleString("zh-CN")}</strong>

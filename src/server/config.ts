@@ -4,8 +4,10 @@ import {
   AppConfigSchema,
   DEFAULT_PENDING_DRAFT_RETENTION_HOURS,
   type AppConfig,
+  type BackupRestoreResult,
   type SafeAppConfig,
 } from "../shared/schemas.js";
+import { parseBackup, preservedConnections, sameAiOrigin } from "../shared/backup.js";
 import type { Storage } from "./storage.js";
 import {
   NOOP_SECRET_CIPHER,
@@ -157,14 +159,17 @@ export class ConfigManager {
     merged.feishu.appSecret = decAppSecret.value;
     merged.ai.apiKey = decApiKey.value;
 
-    if (!merged.feishu.appId && envCfg.feishu.appId) merged.feishu.appId = envCfg.feishu.appId;
-    if (!merged.feishu.appSecret && envCfg.feishu.appSecret) {
-      merged.feishu.appSecret = envCfg.feishu.appSecret;
+    // Environment fallbacks belong to their configured app and API origin.
+    if (merged.feishu.domain === envCfg.feishu.domain) {
+      if (!merged.feishu.appId && !merged.feishu.appSecret) merged.feishu.appId = envCfg.feishu.appId;
+      if (!merged.feishu.appSecret && merged.feishu.appId === envCfg.feishu.appId) {
+        merged.feishu.appSecret = envCfg.feishu.appSecret;
+      }
     }
     if (!merged.feishu.receiveId && envCfg.feishu.receiveId) {
       merged.feishu.receiveId = envCfg.feishu.receiveId;
     }
-    if (!merged.ai.apiKey && envCfg.ai.apiKey) merged.ai.apiKey = envCfg.ai.apiKey;
+    if (!merged.ai.apiKey && sameAiOrigin(merged.ai.baseUrl, envCfg.ai.baseUrl)) merged.ai.apiKey = envCfg.ai.apiKey;
 
     // Auto-upgrade legacy plaintext secrets on disk when OS encryption becomes available
     if (
@@ -184,8 +189,8 @@ export class ConfigManager {
 
   save(next: AppConfig): AppConfig {
     const validated = AppConfigSchema.parse(next);
-    this.current = validated;
     this.storage.setKv(CONFIG_KV_KEY, this.serializeForStorage(validated));
+    this.current = validated;
     return validated;
   }
 
@@ -201,12 +206,33 @@ export class ConfigManager {
     };
   }
 
-  restoreFromBackup(config: Record<string, unknown>): AppConfig {
-    return this.updateFromPatch(migrateDraftRetention(config));
+  restoreBackup(raw: unknown, mode: "merge" | "replace", restoreConfig: boolean): BackupRestoreResult {
+    const backup = parseBackup(raw, mode, restoreConfig);
+    const retained = preservedConnections(this.toSafeConfig(), backup.config);
+    const patch = backup.config && migrateDraftRetention(backup.config);
+    if (patch) {
+      for (const section of retained) delete patch[section];
+    }
+
+    // Validate the merged configuration and encrypt secrets before any DELETE.
+    const next = patch && Object.keys(patch).length ? this.applyPatch(patch) : null;
+    const stored = next && this.serializeForStorage(next);
+    const counts = this.storage.importMemoryBackupData(
+      backup, mode,
+      stored ? () => this.storage.setKv(CONFIG_KV_KEY, stored) : undefined,
+    );
+    if (next) this.current = next;
+    return { ok: true, mode, ...counts, configUpdated: !!next, preservedConnections: retained };
   }
 
   updateFromPatch(patch: Record<string, unknown>): AppConfig {
+    return this.save(this.applyPatch(patch));
+  }
+
+  private applyPatch(patch: Record<string, unknown>): AppConfig {
     const draft = structuredClone(this.current) as Record<string, Record<string, unknown>>;
+    let newSecret = false;
+    let newKey = false;
     const FORBIDDEN_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
     for (const [section, values] of Object.entries(patch)) {
@@ -223,21 +249,20 @@ export class ConfigManager {
         if (FORBIDDEN_KEYS.has(key) || !Object.hasOwn(draft[section], key)) {
           continue;
         }
-        if (section === "feishu" && key === "appSecret") {
-          if (val === "" || val === null || val === undefined || val === SECRET_KEEP_SENTINEL) {
-            continue;
-          }
-        }
-        if (section === "ai" && key === "apiKey") {
-          if (val === "" || val === null || val === undefined || val === SECRET_KEEP_SENTINEL) {
-            continue;
-          }
+        if ((section === "feishu" && key === "appSecret") || (section === "ai" && key === "apiKey")) {
+          if (val == null || (typeof val === "string" && (!val.trim() || val.trim() === SECRET_KEEP_SENTINEL))) continue;
+          if (section === "feishu") newSecret = true;
+          else newKey = true;
         }
         draft[section][key] = val;
       }
     }
 
-    return this.save(AppConfigSchema.parse(draft));
+    const validated = AppConfigSchema.parse(draft);
+    const conflicts = preservedConnections(this.toSafeConfig(), validated);
+    if (!newSecret && conflicts.includes("feishu")) throw new Error("切换飞书平台或应用时，请重新填写 App Secret。");
+    if (!newKey && conflicts.includes("ai")) throw new Error("切换 AI 服务地址时，请重新填写对应的 API Key。");
+    return validated;
   }
 
   toSafeConfig(): SafeAppConfig {

@@ -65,6 +65,22 @@ const catalog = [
     ["rule-mask", "隐私脱敏模式", "隐藏微信原文 飞书通知卡片 隐私保护"],
     ["rule-dedup", "去重窗口", "去重时间 重复消息 重复通知 秒"],
   ]),
+  ...fields("飞书副驾", "/copilot#", [
+    ["strategy", "巡检策略", "扫描选项"],
+    ["capabilities", "AI 能力", "草稿能力"],
+    ["channels", "通道与诊断", "接入状态"],
+    ["inbox/autoScan", "后台巡检", "自动巡检 后台自动扫描 开启巡检 关闭巡检"],
+    ["inbox/focus", "专注静音", "专注模式 结束专注 一小时 两小时 1小时 2小时"],
+    ["inbox/actionShortcuts", "快捷操作", "快速回复 表情回复 常用操作 固定操作 回复快捷键"],
+    ["outstanding", "待处理飞书回复", "待确认和发送失败"],
+    ["today-drafts", "今日草稿", "今天的草稿"],
+  ]),
+  ...fields("工作台", "/", [
+    ["#simulate", "微信通知模拟器", "模拟演练 测试通知 模拟微信"],
+    ["memory#add", "新建记忆或待办", "创建待办 新建待办"],
+    ["memory#today", "今日新增记忆", "今天的记忆"],
+    ["ai-commands#today-completed", "今日完成任务", "今天已完成 已提交"],
+  ]),
   ...fields<CopilotField>("飞书副驾 · 巡检策略", "/copilot#strategy/", [
     ["quietHoursEnabled", "飞书副驾免打扰", "工作时段外自动静音 工作时间 勿扰 静默 免打扰时间"],
     ["quietWorkStart", "工作时段开始时间", "免打扰 上班"],

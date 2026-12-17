@@ -142,6 +142,13 @@ void signal(){
     float flick=1.+.57*sin(u*18.+v*8.4-t*3.);
     vec2 spot=pos.xy*(2.7/(2.7-pos.z));
     spot*=1.+.84*s(11.49,12.)+.52*bell(4.,.31);
+    float sec=6.+(t-6.)*3.;
+    float push=ss(6.91,8.16,sec)*ss(11.84,10.43,sec);
+    spot+=normalize(spot+vec2(.0001))*push*(.218+.108*cos(2.*ang+sec));
+    opacity*=1.-push*ss(.99,.65,length(spot))*.987;
+    float reveal=portraitIntro();
+    spot=rot(reveal*.39)*spot*(1.+.36*reveal)+(a.xy-.5)*sq(reveal)*.46;
+    opacity*=1.-reveal;
     point(c+spot+vec2(0.,drift),size,col*opacity*(24.-12.*r)*flick*sq(2.85/size),blur);
 }
 
@@ -213,6 +220,9 @@ void archive(){
     if(seed.x<.16)col=indigo;
     if(row%58==0 || route || row%29==7)col=sun;
     float sc=2.86/(2.86-pos.z);
+    float handoff=hubIntro();
+    pos.xy=rot(handoff*.57)*pos.xy*(1.+.35*handoff)+(a.xy-.5)*handoff*.83;
+    alpha*=sq(1.-handoff);
     point(c+pos.xy*sc*(1.+2.85*s(19.32,20.)),size,col*alpha*4.72*sq(2.4/size),blur);
 }
 

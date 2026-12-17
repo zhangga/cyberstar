@@ -13,8 +13,12 @@ const STATUS_TABS = [
   { id: "dry_run", label: "仅演练" },
 ];
 
-function statusFromHash() {
-  return STATUS_TABS.find(tab => "#" + tab.id === location.hash)?.id ?? "all";
+function historyFilter() {
+  const hash = location.hash.slice(1);
+  const todayOnly = hash.startsWith("today/");
+  const id = /^event-([1-9]\d*)$/.exec(hash)?.[1];
+  const status = STATUS_TABS.find(tab => tab.id === hash.replace(/^today\//, ""))?.id ?? "all";
+  return { status, todayOnly, id: id ? Number(id) : undefined };
 }
 
 export function HistoryPage({
@@ -26,9 +30,13 @@ export function HistoryPage({
   onCleared: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
-  const [status, setStatus] = useState(statusFromHash);
+  const [{ status, todayOnly, id }, setFilter] = useState(historyFilter);
   useEffect(() => {
-    const sync = () => setStatus(statusFromHash());
+    const sync = () => {
+      const next = historyFilter();
+      if (next.id) setSearch("");
+      setFilter(next);
+    };
     window.addEventListener("hashchange", sync);
     return () => window.removeEventListener("hashchange", sync);
   }, []);
@@ -40,7 +48,7 @@ export function HistoryPage({
   const load = useCallback(
     async (signal?: AbortSignal) => {
       try {
-        const res = await api.listEvents({ limit: 150, status, search }, { signal });
+        const res = await api.listEvents({ limit: 150, status, search, todayOnly, id }, { signal });
         if (signal?.aborted) return;
         setItems(res.items);
       } catch (err) {
@@ -48,7 +56,7 @@ export function HistoryPage({
         onToast(err instanceof Error ? err.message : String(err), "err");
       }
     },
-    [status, search, onToast],
+    [status, search, todayOnly, id, onToast],
   );
 
   useEffect(() => {
@@ -105,16 +113,24 @@ export function HistoryPage({
       </div>
 
       <div className="surface p-4 sm:p-5">
+        {id && <div className="mb-3 flex flex-wrap items-center gap-3 text-sm">
+          来自最近动态 · 事件 #{id}
+          <button className="text-blue-600 underline" onClick={() => { location.hash = "all"; }}>查看全部事件</button>
+        </div>}
         <div className="flex flex-wrap items-center justify-between gap-3">
+          {!id && <label className="inline-flex items-center gap-2 text-sm">
+            <input type="checkbox" checked={todayOnly} onChange={e => { location.hash = (e.target.checked ? "today/" : "") + status; }} />
+            仅看今日
+          </label>}
           <div className="flex flex-wrap gap-1.5">
             {STATUS_TABS.map((t) => (
               <button
                 key={t.id}
                 type="button"
-                aria-pressed={status === t.id}
-                onClick={() => { location.hash = t.id; }}
-                className={`rounded-full px-3 py-1 text-xs font-medium transition-colors ${
-                  status === t.id
+                aria-pressed={!id && status === t.id}
+                onClick={() => { location.hash = (todayOnly ? "today/" : "") + t.id; }}
+                className={`rounded-full px-3 py-1.5 text-xs font-medium transition-colors ${
+                  !id && status === t.id
                     ? "bg-blue-600 text-white"
                     : "border border-zinc-200 bg-zinc-50 text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700"
                 }`}
@@ -123,24 +139,25 @@ export function HistoryPage({
               </button>
             ))}
           </div>
-          <input
+          {!id && <input
             type="search"
             aria-label="搜索发送人、正文或决策原因"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="搜索发送人、正文或决策原因..."
             className="w-full max-w-xs rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
-          />
+          />}
         </div>
 
         <div className="mt-4 divide-y divide-zinc-200 border-t border-zinc-200 dark:divide-zinc-700 dark:border-zinc-700">
           {items.length === 0 ? (
             <div className="py-12 text-center text-sm text-zinc-400">
-              当前筛选条件下暂无事件记录
+              {id ? "这条事件已被清理或不存在。" : "当前筛选条件下暂无事件记录"}
             </div>
           ) : (
             items.map((item) => <EventRow key={item.id} item={item} />)
           )}
+          {items.length === 150 && <p className="muted pt-3">当前显示最近 150 条匹配记录，可用关键词缩小范围。</p>}
         </div>
       </div>
 

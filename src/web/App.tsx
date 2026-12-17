@@ -58,7 +58,8 @@ interface ToastItem {
 export function App() {
   const [tab, setTabState] = useState<NavTab>(() => tabFromPathname(window.location.pathname));
   const [work, setWork] = useState<Workbench | null>(null);
-  const [loadError, setLoadError] = useState(false);
+  const [statusErrors, setStatusErrors] = useState<string[]>([]);
+  const [configError, setConfigError] = useState(false);
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [config, setConfig] = useState<SafeAppConfig | null>(null);
   const [recentEvents, setRecentEvents] = useState<EventRecord[]>([]);
@@ -140,52 +141,89 @@ export function App() {
 
   const generation = useRef(0);
   const configGeneration = useRef(0);
-  const lastApplied = useRef(0);
-  const load = useCallback(async (withConfig: boolean) => {
-    const revision = ++generation.current;
-    if (withConfig) configGeneration.current = revision;
+  const configUnavailable = useRef(true);
+  const configLoading = useRef(false);
+  const onConfigSaved = useCallback((saved: SafeAppConfig) => {
+    ++configGeneration.current;
+    configUnavailable.current = false;
+    configLoading.current = false;
+    setConfig(saved);
+    setConfigError(false);
+  }, []);
+
+  // A failed dashboard request must never keep a healthy settings page locked.
+  const loadConfig = useCallback(async (afterSave = false) => {
+    const revision = ++configGeneration.current;
+    configLoading.current = true;
     try {
-      const [ov, recent, dashboard, cfg] = await Promise.all([
-        api.getOverview(), api.listEvents({ limit: 6 }), api.getWorkbench(),
-        withConfig ? api.getConfig() : null,
-      ]);
-      // Background status requests must never invalidate a configuration refresh.
-      if (cfg && revision === configGeneration.current) setConfig(cfg);
-      if (revision > lastApplied.current) {
-        lastApplied.current = revision;
-        setOverview(ov);
-        setRecentEvents(recent.items);
-        setWork(dashboard);
-        setLoadError(false);
+      const saved = await api.getConfig();
+      if (revision !== configGeneration.current) return true;
+      // A background refresh must not reset a plugin form or unmount the
+      // developer task editor while a local draft is open.
+      const page = tabFromPathname(location.pathname);
+      if (!afterSave && hasChanges() &&
+        (page === "plugins" || (page === "ai-commands" && saved.ui.mode === "standard"))) {
+        configLoading.current = false;
+        return true;
       }
+      onConfigSaved(saved);
       return true;
-    } catch (err) {
-      if (revision === generation.current) setLoadError(true);
-      if (withConfig) pushToast(`加载失败：${err instanceof Error ? err.message : String(err)}`, "err");
+    } catch {
+      if (revision === configGeneration.current) {
+        configUnavailable.current = true;
+        configLoading.current = false;
+        setConfigError(true);
+      }
       return false;
     }
-  }, [pushToast]);
-  const loadAll = useCallback(() => load(true), [load]);
-  // Coalesce progress events. Only explicit reloads touch configuration fields.
+  }, [onConfigSaved]);
+
+  const loadDashboard = useCallback(async () => {
+    const revision = ++generation.current;
+    const results = await Promise.allSettled([
+      api.getOverview(), api.listEvents({ limit: 6 }), api.getWorkbench(),
+    ]);
+    const failures = results.flatMap((r, i) => r.status === "rejected" ? [["服务状态", "事件历史", "工作台"][i]] : []);
+    if (revision === generation.current) {
+      if (results[0].status === "fulfilled") setOverview(results[0].value);
+      if (results[1].status === "fulfilled") setRecentEvents(results[1].value.items);
+      if (results[2].status === "fulfilled") setWork(results[2].value);
+      setStatusErrors(failures);
+    }
+    return failures.length === 0;
+  }, []);
+  const loadAll = useCallback(async () => {
+    const [ok, ready] = await Promise.all([loadDashboard(), loadConfig()]);
+    return ok && ready;
+  }, [loadDashboard, loadConfig]);
   const timer = useRef<number | null>(null);
   const loadStatus = useCallback(() => {
     if (timer.current !== null) return;
-    timer.current = window.setTimeout(() => { timer.current = null; void load(false); }, 300);
-  }, [load]);
+    timer.current = window.setTimeout(() => {
+      timer.current = null;
+      void loadDashboard();
+      if (configUnavailable.current && !configLoading.current) void loadConfig();
+    }, 300);
+  }, [loadDashboard, loadConfig]);
   useEffect(() => {
+    function onFocus() {
+      loadStatus();
+      if (!configLoading.current) void loadConfig();
+    }
     const interval = window.setInterval(() => { if (!document.hidden) loadStatus(); }, 60_000);
-    window.addEventListener("focus", loadStatus);
+    window.addEventListener("focus", onFocus);
     return () => {
       if (timer.current !== null) clearTimeout(timer.current);
       timer.current = null;
       clearInterval(interval);
-      window.removeEventListener("focus", loadStatus);
+      window.removeEventListener("focus", onFocus);
     };
-  }, [loadStatus]);
+  }, [loadStatus, loadConfig]);
 
   const reloadApp = useCallback(async (): Promise<void> => {
-    await loadAll();
-  }, [loadAll]);
+    void loadDashboard();
+    if (!await loadConfig(true)) throw new Error("配置刷新失败，请重新加载并核对保存结果。");
+  }, [loadDashboard, loadConfig]);
 
   useEffect(() => {
     void loadAll();
@@ -233,6 +271,9 @@ export function App() {
   }, [loadStatus]);
 
   const uiMode = config?.ui?.mode ?? "developer";
+  const failedResources = configError ? ["本机配置", ...statusErrors] : statusErrors;
+  const dashboardUnavailable = (!config && configError) || (!work && statusErrors.includes("工作台")) ||
+    (!overview && statusErrors.includes("服务状态"));
 
   useEffect(() => {
     if (uiMode === "standard" && tab === "ai-commands") {
@@ -258,8 +299,9 @@ export function App() {
       />
 
       <main className="app-main">
-        {loadError && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-100 p-3 text-sm text-amber-900">
-          状态更新失败，当前信息可能已过期。<button className="font-semibold underline" onClick={reloadApp}>重新加载</button>
+        {failedResources.length > 0 && <div role="alert" className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl bg-amber-100 p-3 text-sm text-amber-900">
+          {failedResources.join("、")}更新失败，当前信息可能已过期。
+          <button className="font-semibold underline" onClick={() => void loadAll()}>重新加载</button>
         </div>}
         <ErrorBoundary resetKey={tab} onResetHome={() => navigate("/")}>
           <Suspense
@@ -269,7 +311,13 @@ export function App() {
               </div>
             }
           >
-            {tab === "overview" && (
+            {tab === "overview" && dashboardUnavailable && (
+              <div className="surface p-6">
+                <h1 className="text-xl font-semibold">工作台暂时不可用</h1>
+                <p className="muted mt-2">可先从导航栏打开其他页面，稍后再重新加载。</p>
+              </div>
+            )}
+            {tab === "overview" && !dashboardUnavailable && (
               <OverviewPage
                 overview={overview}
                 config={config}
@@ -283,6 +331,7 @@ export function App() {
             {tab === "copilot" && (
               <CopilotPage
                 onNavigate={navigate}
+                onConfigSaved={onConfigSaved}
                 config={config}
                 refreshSignal={copilotSignal}
                 onReloadApp={reloadApp}
@@ -292,6 +341,7 @@ export function App() {
             {tab === "ai-commands" && config && uiMode === "developer" && (
               <AiCommandPage
                 config={config}
+                onConfigSaved={onConfigSaved}
                 refreshSignal={aiCommandSignal}
                 contextSignal={copilotSignal + memorySignal}
                 onReloadApp={reloadApp}
@@ -301,6 +351,7 @@ export function App() {
             {tab === "memory" && (
               <MemoryPage
                 config={config}
+                onConfigSaved={onConfigSaved}
                 refreshSignal={memorySignal}
                 onReloadApp={reloadApp}
                 onToast={pushToast}
@@ -318,7 +369,7 @@ export function App() {
             {tab === "rules" && (
               <RulesPage config={config} onReload={reloadApp} onToast={pushToast} />
             )}
-            {tab === "settings" && (
+            {tab === "settings" && !(configError && !config) && (
               <SettingsPage
                 onNavigate={navigate}
                 config={config}

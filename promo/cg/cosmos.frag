@@ -133,8 +133,10 @@ void main(){
         float band=exp(-3.6*abs(h)-.37*abs(v.x));
         bg+=mix(blue,ice,.6)*.009*band;
         bg+=indigo*.015*exp(-r*1.42);
-        bg+=flare(q,.074+.33*bell(8.,.28)+.22*bell(12.,.21)+.38*bell(16.,.36),ice)*.63;
-        if(t>15.9) bg+=flare(q,.16+.027*sin(5.*t)+1.74*bell(20.,.139),sun)*s(16.,16.74);
+        bg+=flare(q,.074+.33*bell(8.,.28)+.22*bell(12.,.21)+.38*bell(16.,.36),ice)*.63*(1.-portraitIntro());
+        if(t>=6. && t<8.)bg=keyboard(q,bg);
+        if(t>15.9) bg+=flare(q,.16+.027*sin(5.*t)+1.74*bell(20.,.139),sun)*s(16.,16.74)*(1.-hubIntro()*ss(35.98,35.62,story));
+        if(story>29.36 && story<36.)bg=hub(q,bg);
     }
     if(t>=27.){
         float form=s(27.1,30.82);

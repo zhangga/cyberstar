@@ -69,6 +69,32 @@ export interface CreateAppOptions {
 export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Hono {
   const app = new Hono();
 
+  function replyFillOnly() {
+    return rt.configManager.config.feishuCopilot.webAutoFillOnly &&
+      rt.copilot.resolveDeliveryChannel() === "web_browser";
+  }
+
+  // Older scripts did not include the delivery mode. A stale web page must
+  // reload before a button labelled "fill" can become an actual send.
+  function legacyScript(request: Request, value: unknown) {
+    return value === undefined && !request.headers.has("origin") && !request.headers.has("sec-fetch-site");
+  }
+
+  function deliveryIntent(request: Request, value: unknown) {
+    if (legacyScript(request, value)) return;
+    if (value !== "fill_only" && value !== "send") throw new Error("请刷新页面后重新确认发送方式。");
+    if (replyFillOnly() !== (value === "fill_only")) throw new Error("发送方式已变化，请刷新页面并重新确认。");
+    return value;
+  }
+
+  function confirmedTurn(request: Request, value: unknown) {
+    if (legacyScript(request, value)) return;
+    if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0) {
+      throw new Error("缺少有效的任务轮次，请刷新页面后重新确认。");
+    }
+    return value;
+  }
+
   // Global error handler returning consistent JSON on /api/*
   app.onError((err, c) => {
     const msg = err instanceof Error ? err.message : String(err);
@@ -227,6 +253,8 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     const status = c.req.query("status");
     const search = c.req.query("search");
     const items = rt.storage.listEvents({
+      todayOnly: c.req.query("todayOnly") === "1",
+      id: Number(c.req.query("id")),
       limit: Number.isFinite(limit) ? limit : 50,
       status,
       search,
@@ -763,8 +791,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       return c.json({ ok: false, error: "无效草稿 ID" }, 400);
     }
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { replyText?: string };
-      const draft = await rt.copilot.approveAndSendDraft(id, body.replyText);
+      const body = JSON.parse((await c.req.text()) || "{}") as { replyText?: string; expectedDelivery?: unknown };
+      const expectedDelivery = deliveryIntent(c.req.raw, body.expectedDelivery);
+      const draft = await rt.copilot.approveAndSendDraft(id, body.replyText, { expectedDelivery });
       return c.json({ ok: true, draft });
     } catch (err) {
       return c.json(
@@ -942,6 +971,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       items,
       counts,
       totalAll: search?.trim() ? rt.storage.getAiCommandTotal() : counts.total,
+      replyFillOnly: replyFillOnly(),
     });
   });
 
@@ -1027,9 +1057,10 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       return c.json({ ok: false, error: "无效任务 ID" }, 400);
     }
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { userNote?: string };
+      const body = JSON.parse((await c.req.text()) || "{}") as { userNote?: string; expectedTurn?: number };
       const item = await rt.aiCommands.executeConfirmedAction(id, {
         userNote: body.userNote,
+        expectedTurn: confirmedTurn(c.req.raw, body.expectedTurn),
       });
       return c.json({ ok: true, item });
     } catch (err) {
@@ -1171,8 +1202,10 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       return c.json({ ok: false, error: "无效任务 ID" }, 400);
     }
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { text?: string };
-      const item = await rt.aiCommands.notifyLinkedChat(id, body.text);
+      const body = JSON.parse((await c.req.text()) || "{}") as { text?: string; expectedDelivery?: unknown; expectedTurn?: number };
+      const expectedDelivery = deliveryIntent(c.req.raw, body.expectedDelivery);
+      const expectedTurn = confirmedTurn(c.req.raw, body.expectedTurn);
+      const item = await rt.aiCommands.notifyLinkedChat(id, body.text, { expectedDelivery, expectedTurn });
       return c.json({ ok: true, item });
     } catch (err) {
       return c.json(
@@ -1194,6 +1227,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   app.get("/api/memory/items", (c) => {
     const limit = Number.parseInt(c.req.query("limit") ?? "80", 10);
     const items = rt.storage.listMemories({
+      todayOnly: c.req.query("todayOnly") === "1",
       focusId: Number(c.req.query("focusId")),
       category: c.req.query("category"),
       status: c.req.query("status"),
@@ -1838,39 +1872,10 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         restoreConfig?: boolean;
         backup?: Partial<CyberStarBackupPayload>;
       };
-      const backup = body.backup;
-      if (!backup || typeof backup !== "object" || backup.schemaVersion !== 1) {
-        return c.json({ ok: false, error: "无效的 CyberStar 备份文件（schemaVersion 需为 1）" }, 400);
-      }
-      const mode = body.mode === "replace" ? "replace" : "merge";
-      const imported = rt.storage.importMemoryBackupData(
-        {
-          memories: Array.isArray(backup.memories) ? backup.memories : [],
-          contactProfiles: Array.isArray(backup.contactProfiles) ? backup.contactProfiles : [],
-          replySamples: Array.isArray(backup.replySamples) ? backup.replySamples : [],
-        },
-        mode,
+      const result: BackupRestoreResult = rt.configManager.restoreBackup(
+        body.backup, body.mode ?? "merge", body.restoreConfig !== false,
       );
-
-      let configUpdated = false;
-      if (body.restoreConfig !== false && backup.config && typeof backup.config === "object") {
-        // Never overwrite local secrets from a backup file
-        const safePatch = structuredClone(backup.config) as Record<string, Record<string, unknown>>;
-        if (safePatch.feishu) delete safePatch.feishu.appSecret;
-        if (safePatch.ai) delete safePatch.ai.apiKey;
-        rt.configManager.restoreFromBackup(safePatch);
-        configUpdated = true;
-      }
-
-      rt.bus.emit({ type: "memory", data: { event: "backup_restored", ...imported } });
-      const result: BackupRestoreResult = {
-        ok: true,
-        mode,
-        importedMemories: imported.importedMemories,
-        importedContacts: imported.importedContacts,
-        importedSamples: imported.importedSamples,
-        configUpdated,
-      };
+      rt.bus.emit({ type: "memory", data: { event: "backup_restored", ...result } });
       return c.json(result);
     } catch (err) {
       return c.json(

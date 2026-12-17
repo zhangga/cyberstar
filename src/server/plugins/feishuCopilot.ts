@@ -338,7 +338,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           return `${res.filledOnly ? "web_fill" : "web"}_${res.strategy}_${Date.now()}`;
         }
         return this.feishuUser.sendChatMessageAsUser(opts.chatId, opts.text, crypto.randomUUID());
-      });
+      }, () => this.resolveDeliveryChannel() === "web_browser" && this.configManager.config.feishuCopilot.webAutoFillOnly);
     }
   }
 
@@ -1204,6 +1204,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             ? draft.originalText.replace(target.text, enrichedText)
             : injectImageDescriptionsIntoText(draft.originalText, perImageDescs);
 
+      this.assertDraftCurrent(draft);
       return (
         this.storage.updateCopilotDraft(draft.id, { originalText: nextOriginalText }) ?? {
           ...draft,
@@ -1623,6 +1624,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
         return { toast: { type: "warning", content: "卡片与目标 /ai 任务不匹配，已拒绝操作" } };
       }
 
+      const fillOnly = this.resolveDeliveryChannel() === "web_browser" && this.configManager.config.feishuCopilot.webAutoFillOnly;
+      const expectedDelivery = fillOnly ? "fill_only" : "send";
+      if ((actionValue.expectedTurn !== undefined && Number(actionValue.expectedTurn) !== cmd.turnCount) ||
+          (actionValue.expectedDelivery !== undefined && actionValue.expectedDelivery !== expectedDelivery)) {
+        return {
+          toast: { type: "warning", content: "任务或发送方式已变更，请核对更新后的卡片再操作" },
+          card: { type: "raw", data: FeishuClient.buildAiCommandCard(cmd, feishuCfg.domain, fillOnly) },
+        };
+      }
+
       if (actionKind === "ai_cmd_execute_action" || actionKind === "ai_cmd_exec_retry") {
         if (!this.configManager.config.aiCommand.allowExternalActionExecution) {
           return {
@@ -1642,11 +1653,18 @@ export class FeishuCopilotPlugin extends BasePlugin {
           return { toast: { type: "info", content: `任务 #${cmd.id} 正在执行中，请勿重复点击` } };
         }
 
-        const submittedNote =
+        const isRetry = actionKind === "ai_cmd_exec_retry";
+        if (isRetry ? cmd.status !== "failed" && cmd.status !== "cancelled" : cmd.status !== "awaiting_confirm") {
+          return {
+            toast: { type: "warning", content: "方案状态已变更，请核对最新卡片后再操作" },
+            card: { type: "raw", data: FeishuClient.buildAiCommandCard(cmd, feishuCfg.domain, fillOnly) },
+          };
+        }
+
+        const finalNote =
           typeof formValue.action_user_note === "string"
             ? formValue.action_user_note.trim()
-            : "";
-        const finalNote = submittedNote || cmd.actionUserNote;
+            : cmd.actionUserNote;
 
         const executing = this.storage.updateAiCommand(cmd.id, {
           status: "executing",
@@ -1657,7 +1675,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
         // Run local CLI agent execution asynchronously to stay well under Feishu's 3-second callback SLA
         void this.aiCommands
-          .executeConfirmedAction(cmd.id, { userNote: finalNote })
+          .executeConfirmedAction(cmd.id, { userNote: finalNote, expectedTurn: cmd.turnCount })
           .catch(() => {});
 
         return {
@@ -1768,7 +1786,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           return { toast: { type: "warning", content: "回复内容不能为空" } };
         }
         if (this.resolveDeliveryChannel() === "web_browser") {
-          void this.aiCommands.notifyLinkedChat(cmd.id, finalReply).catch(() => {});
+          void this.aiCommands.notifyLinkedChat(cmd.id, finalReply, { expectedTurn: cmd.turnCount, expectedDelivery }).catch(() => {});
           return {
             toast: {
               type: "info",
@@ -1781,6 +1799,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
         try {
           const updated = await this.aiCommands.notifyLinkedChat(cmd.id, finalReply, {
             skipPatchCard: true,
+            expectedTurn: cmd.turnCount,
+            expectedDelivery,
           });
           return {
             toast: {
@@ -1809,7 +1829,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         const d = this.storage.getCopilotDraft(id);
         if (!d) continue;
         const u =
-          d.status === "pending" && !d.replyMessageId.startsWith("web_fill_")
+          d.status === "pending" && !d.replyMessageId.startsWith("web_fill_") && !this.inFlightDraftOps.has(id)
             ? this.storage.updateCopilotDraft(id, {
                 status: "dismissed",
                 digestState: "sent",
@@ -1836,7 +1856,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     // Resolve draft ID from actionName ("btn_send_12" / "btn_refine_12"), actionValue.draftId, or cardMessageId
     let draftId = Number(actionValue.draftId ?? 0);
     if (!Number.isFinite(draftId) || draftId <= 0) {
-      const m = actionName.match(/^btn_(?:send|refine)_(\d+)$/);
+      const m = actionName.match(/^btn_(?:send|refine)_(\d+)(?:_(?:send|fill_only))?$/);
       if (m) draftId = Number(m[1]);
     }
     let draft = draftId > 0 ? this.storage.getCopilotDraft(draftId) : null;
@@ -1852,6 +1872,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (cardMessageId && draft.cardMessageId && cardMessageId !== draft.cardMessageId) {
       return {
         toast: { type: "warning", content: "卡片与目标副驾草稿不匹配，已拒绝操作" },
+      };
+    }
+
+    if (
+      actionKind !== "dismiss" && actionKind !== "send_reply" &&
+      (this.inFlightDraftOps.has(draft.id) || !this.isEditable(draft))
+    ) {
+      return {
+        toast: { type: "warning", content: "草稿已处理或正在发送，请检查最新状态" },
+        card: { type: "raw", data: this.buildDraftCard(draft) },
       };
     }
 
@@ -2084,6 +2114,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     if (actionKind === "dismiss") {
+      if (this.inFlightDraftOps.has(draft.id) || draft.status === "sending" || draft.status === "sent") {
+        return { toast: { type: "warning", content: "草稿已发送或正在发送，无法忽略" } };
+      }
       const updated = await this.dismissDraft(draft.id, { skipPatchCard: true });
       return {
         toast: {
@@ -2115,30 +2148,28 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
 
       const isSim = draft.feishuMessageId.startsWith("sim_");
-      if (!isSim && this.resolveDeliveryChannel() === "web_browser") {
-        if (this.inFlightDraftOps.has(draft.id) || draft.status === "sending") {
-          return {
-            toast: { type: "info", content: "该草稿正在发送中，请勿重复点击" },
-          };
-        }
-        const cfg = this.configManager.config.feishuCopilot;
-        const previewReply = applyAiGeneratedTag(finalReply, {
-          enabled: cfg.appendAiGeneratedTag,
-          tagText: cfg.aiGeneratedTagText,
-        });
-        const sendingDraft = this.storage.updateCopilotDraft(draft.id, {
-          editedReply: previewReply,
-          status: "sending",
-          errorMessage: "",
-        })!;
-        this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: sendingDraft } });
+      if (this.inFlightDraftOps.has(draft.id) || draft.status === "sending") {
+        return { toast: { type: "info", content: "该草稿正在发送中，请勿重复点击" } };
+      }
+      const viaWeb = !isSim && this.resolveDeliveryChannel() === "web_browser";
+      const expectedDelivery = viaWeb && this.configManager.config.feishuCopilot.webAutoFillOnly
+        ? "fill_only" : "send";
+      // A legacy card does not identify which action the owner saw. Refresh it before delivery.
+      if (!isSim && actionName !== `btn_send_${draft.id}_${expectedDelivery}`) {
+        return {
+          toast: { type: "warning", content: "发送方式需重新确认。未发送，请核对更新后的卡片。" },
+          card: { type: "raw", data: this.buildDraftCard({ ...draft, editedReply: finalReply }) },
+        };
+      }
+      if (viaWeb) {
         // Run Playwright delivery asynchronously so we stay well within Feishu's 3-second callback SLA,
         // then patch the Feishu card in-place when finished.
-        void this.approveAndSendDraft(draft.id, finalReply).catch(() => {});
+        void this.approveAndSendDraft(draft.id, finalReply, { expectedDelivery }).catch(() => {});
+        const sendingDraft = this.storage.getCopilotDraft(draft.id) ?? draft;
         return {
           toast: {
             type: "info",
-            content: cfg.webAutoFillOnly ? "正在填入网页版，请核对后手动发送" : "已确认，正在通过飞书网页版发送...",
+            content: expectedDelivery === "fill_only" ? "正在填入网页版，请核对后手动发送" : "已确认，正在通过飞书网页版发送...",
           },
           card: {
             type: "raw",
@@ -2150,6 +2181,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       try {
         const updated = await this.approveAndSendDraft(draft.id, finalReply, {
           skipPatchCard: true,
+          expectedDelivery,
         });
         return {
           toast: {
@@ -2186,23 +2218,41 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
   }
 
+  private isEditable(draft: CopilotDraftRecord): boolean {
+    return (draft.status === "pending" || draft.status === "failed") &&
+      !draft.replyMessageId.startsWith("web_fill_");
+  }
+
+  // Re-read after asynchronous model/tool calls. A reply, dismissal, or another edit wins over
+  // a late result. Comparing the text also handles two revisions in the same millisecond.
+  private assertDraftCurrent(snapshot: CopilotDraftRecord): void {
+    const latest = this.storage.getCopilotDraft(snapshot.id);
+    if (!latest || !this.isEditable(latest) || this.inFlightDraftOps.has(snapshot.id) ||
+        latest.feishuMessageId !== snapshot.feishuMessageId || latest.status !== snapshot.status ||
+        latest.editedReply !== snapshot.editedReply || latest.suggestedReply !== snapshot.suggestedReply ||
+        latest.originalText !== snapshot.originalText || latest.replyMessageId !== snapshot.replyMessageId) {
+      throw new Error("草稿已变更或正在处理，本次结果未覆盖原稿，请刷新后重试");
+    }
+  }
+
   async approveAndSendDraft(
     draftId: number,
     customReplyText?: string,
-    opts: { skipPatchCard?: boolean } = {},
+    opts: { skipPatchCard?: boolean; expectedDelivery?: "fill_only" | "send" } = {},
   ): Promise<CopilotDraftRecord> {
     const draft = this.storage.getCopilotDraft(draftId);
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
     if (draft.status === "sent") {
+      if (opts.expectedDelivery) throw new Error("该草稿已在其他地方处理，本次未重复发送。");
       return draft;
     }
     if (draft.status === "dismissed") throw new Error("该草稿已处理");
     if (draft.replyMessageId.startsWith("web_fill_")) {
       throw new Error("已填入网页版，请核对后手动发送");
     }
-    if (this.inFlightDraftOps.has(draftId)) {
+    if (draft.status === "sending" || this.inFlightDraftOps.has(draftId)) {
       throw new Error(`草稿 #${draftId} 正在发送中，请勿重复操作`);
     }
 
@@ -2211,20 +2261,31 @@ export class FeishuCopilotPlugin extends BasePlugin {
       throw new Error("回复内容不能为空");
     }
     const copilotCfg = this.configManager.config.feishuCopilot;
+    const isSimulated = draft.feishuMessageId.startsWith("sim_");
+    const viaWeb = !isSimulated && this.resolveDeliveryChannel() === "web_browser";
+    const fillOnly = viaWeb && copilotCfg.webAutoFillOnly;
+    if (!isSimulated && opts.expectedDelivery !== undefined &&
+        opts.expectedDelivery !== (fillOnly ? "fill_only" : "send")) {
+      throw new Error("发送方式已变化，未发送也未填入。请刷新设置后重新确认。");
+    }
     const replyText = applyAiGeneratedTag(rawReplyText, {
       enabled: copilotCfg.appendAiGeneratedTag,
       tagText: copilotCfg.aiGeneratedTagText,
     });
 
     this.inFlightDraftOps.add(draftId);
-    const isSimulated = draft.feishuMessageId.startsWith("sim_");
     let replyMessageId = "";
 
     try {
       if (isSimulated) {
         replyMessageId = `sim_reply_${crypto.randomBytes(6).toString("hex")}`;
-      } else if (this.resolveDeliveryChannel() === "web_browser") {
-        const fillOnly = this.configManager.config.feishuCopilot.webAutoFillOnly;
+      } else if (viaWeb) {
+        const sendingDraft = this.storage.updateCopilotDraft(draft.id, {
+          editedReply: replyText,
+          status: "sending",
+          errorMessage: "",
+        });
+        this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: sendingDraft } });
         const webRes = await this.webSender.sendMessageToChat({
           chatId: draft.chatId,
           chatName: draft.chatName,
@@ -2315,8 +2376,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
-    if (draft.status === "sent" && draft.reactionSent) {
-      return draft;
+    if (!this.isEditable(draft)) {
+      throw new Error("草稿已处理、已填入或正在发送，未发送表情");
     }
     if (this.inFlightDraftOps.has(draftId)) {
       throw new Error(`草稿 #${draftId} 正在处理中，请勿重复点击`);
@@ -2345,6 +2406,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         reactionSent: normalized,
         replyMessageId,
         status: "sent",
+        ...(draft.digestState === "queued" ? { digestState: "none" as const } : {}),
         errorMessage: "",
       })!;
 
@@ -2374,6 +2436,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
+    if (draft.status === "sent" || draft.status === "sending" || this.inFlightDraftOps.has(draftId)) {
+      throw new Error("草稿已发送或正在发送，无法忽略");
+    }
+    if (draft.status === "dismissed") return draft;
     const updated = this.storage.updateCopilotDraft(draft.id, {
       status: "dismissed",
       errorMessage: "",
@@ -2404,6 +2470,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
+    this.assertDraftCurrent(draft);
     draft = await this.maybeEnrichLegacyImageDraft(draft);
 
     const draftCtx = this.buildDraftContextWithAgents({
@@ -2437,6 +2504,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const agentsSuffix = this.formatAgentsGuideSuffix(draftCtx.agentsGuideProjects);
     const linkSuffix =
       cachedLinks.hits.length > 0 ? ` · 🔗 已结合 ${cachedLinks.hits.length} 个链接摘要` : "";
+    this.assertDraftCurrent(draft);
     const updated = this.storage.updateCopilotDraft(draft.id, {
       urgency: aiRes.urgency,
       aiSummary: aiRes.summary,
@@ -2444,7 +2512,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       suggestedReply: aiRes.suggestedReply,
       suggestedReaction: aiRes.suggestedReaction ?? "",
       editedReply: "",
-      status: draft.status === "sent" ? "sent" : "pending",
+      status: "pending",
       errorMessage: "",
     })!;
 
@@ -2469,6 +2537,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!this.investigator) return null;
     let draft = this.storage.getCopilotDraft(draftId);
     if (!draft) return null;
+    this.assertDraftCurrent(draft);
     draft = await this.maybeEnrichLegacyImageDraft(draft);
 
     const invCtx = this.buildDraftContextWithAgents({
@@ -2499,6 +2568,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             .join("、")}`
         : "";
     const projNames = inv.projectsInspected.map((p) => p.name).join("、");
+    this.assertDraftCurrent(draft);
     const updated = this.storage.updateCopilotDraft(draft.id, {
       aiSummary: inv.summary || draft.aiSummary,
       aiReason: `🔍 已查本地工程 ${projNames}（${inv.steps.length}步）${locText}`,
@@ -2533,6 +2603,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
 
+    this.assertDraftCurrent(draft);
     let kind = explicitKind;
     let target = explicitTarget?.trim();
     if (!kind || !target) {
@@ -2596,6 +2667,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     const cleanedBaseReason = draft.aiReason.replace(/\s*·\s*🧪\s*[^·]+$/u, "").trim();
     const nextReason = `${cleanedBaseReason ? `${cleanedBaseReason} · ` : ""}🧪 ${probe.summary.slice(0, 88)}`;
+    this.assertDraftCurrent(draft);
     const updated = this.storage.updateCopilotDraft(draft.id, {
       aiSummary: nextSummary,
       aiReason: nextReason,
@@ -2647,6 +2719,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
+    if (mode === "manual") this.assertDraftCurrent(draft);
     if (!this.linkResolver) {
       throw new Error("链接解析服务未初始化");
     }
@@ -2684,6 +2757,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         forceRefresh: Boolean(opts.forceRefresh),
       });
 
+      if (mode === "manual") this.assertDraftCurrent(draft);
       const latest = this.storage.getCopilotDraft(draftId);
       if (!latest) {
         return {
@@ -2695,18 +2769,18 @@ export class FeishuCopilotPlugin extends BasePlugin {
           ...(batch.error ? { error: batch.error } : {}),
         };
       }
-      draft = latest;
-
-      // Never mutate already-sent or dismissed drafts during background auto-backfill
-      if (mode === "auto" && (draft.status !== "pending" || draft.replyMessageId.startsWith("web_fill_"))) {
+      // A manual rewrite may have completed while links were being fetched.
+      if (mode === "auto" && (latest.status !== "pending" || !this.isEditable(latest) ||
+          this.inFlightDraftOps.has(draft.id) || latest.suggestedReply !== draft.suggestedReply)) {
         return {
-          draft,
+          draft: latest,
           results: batch.results,
           engineUsed: batch.engineUsed,
           resolvedCount: batch.resolvedCount,
           fromCacheCount: batch.fromCacheCount,
         };
       }
+      draft = latest;
 
       if (batch.resolvedCount === 0) {
         const failReason =
@@ -2837,14 +2911,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
       const nextReason = `${cleanedBaseReason ? `${cleanedBaseReason} · ` : ""}${linkReasonTag}`;
 
       // Re-check right before persisting in case user sent/dismissed while LLM drafted
+      if (mode === "manual") this.assertDraftCurrent(draft);
       const freshBeforeSave = this.storage.getCopilotDraft(draftId);
       if (
         mode === "auto" &&
-        freshBeforeSave &&
-        (freshBeforeSave.status !== "pending" || freshBeforeSave.replyMessageId.startsWith("web_fill_"))
+        (!freshBeforeSave || this.inFlightDraftOps.has(draftId) ||
+          freshBeforeSave.status !== "pending" || !this.isEditable(freshBeforeSave) ||
+          freshBeforeSave.suggestedReply !== draft.suggestedReply)
       ) {
         return {
-          draft: freshBeforeSave,
+          draft: freshBeforeSave ?? draft,
           results: batch.results,
           engineUsed: batch.engineUsed,
           resolvedCount: batch.resolvedCount,
@@ -2907,6 +2983,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!draft) {
       throw new Error(`草稿 #${draftId} 不存在`);
     }
+    this.assertDraftCurrent(draft);
     const instruction = input.instruction.trim();
     const explicitProjectIds = (input.projectIds ?? []).filter(
       (id) => Number.isFinite(id) && id > 0,
@@ -2995,6 +3072,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           maxSteps: 6,
         });
 
+        this.assertDraftCurrent(draft);
         if (!inv.ok) {
           const failMsg = inv.error || "本地工程排查未产出有效结果";
           if (input.source === "card" || input.source === "bot_dm") {
@@ -3029,7 +3107,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           aiReason: `💬 已按指示重查工程 ${projNames.join("、")}（${inv.steps.length}步）${locText} · 指示：${shortInst}`,
           suggestedReply: inv.suggestedReply || draft.suggestedReply,
           editedReply: "",
-          status: draft.status === "sent" ? "sent" : "pending",
+          status: "pending",
           errorMessage: "",
         })!;
 
@@ -3140,13 +3218,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
         .replace(/\s*·\s*(?:💬\s*已按指示[^·]*|⚠️\s*推进失败[^·]*)$/u, "")
         .trim();
       const nextReason = `${baseReason ? `${baseReason} · ` : ""}💬 已按指示推进：${shortInst}`;
+      this.assertDraftCurrent(draft);
       const updated = this.storage.updateCopilotDraft(draft.id, {
         aiSummary: aiRes.summary || draft.aiSummary,
         aiReason: nextReason,
         suggestedReply: aiRes.suggestedReply || draft.suggestedReply,
         suggestedReaction: cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
         editedReply: "",
-        status: draft.status === "sent" ? "sent" : "pending",
+        status: "pending",
         errorMessage: "",
       })!;
 

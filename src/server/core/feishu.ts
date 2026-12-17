@@ -412,7 +412,8 @@ export class FeishuClient {
           },
           {
             tag: "button",
-            name: `btn_send_${draft.id}`,
+            // Form submissions can omit button values. Bind consent to the displayed action.
+            name: `btn_send_${draft.id}_${fillOnly ? "fill_only" : "send"}`,
             form_action_type: "submit",
             type: "primary_filled",
             width: "fill",
@@ -1410,6 +1411,7 @@ export class FeishuClient {
   static buildAiCommandCard(
     cmd: AiCommandRecord,
     domain: FeishuDomain = "feishu",
+    replyFillOnly = false,
   ): Record<string, unknown> {
     const applinkHost = domain === "lark" ? "applink.larksuite.com" : "applink.feishu.cn";
     const isActionMode = cmd.taskMode === "action";
@@ -1721,6 +1723,10 @@ export class FeishuClient {
               tag: "button",
               name: `btn_aicmd_exec_${cmd.id}`,
               form_action_type: "submit",
+              behaviors: [{
+                type: "callback",
+                value: { action: "ai_cmd_execute_action", commandId: String(cmd.id), expectedTurn: cmd.turnCount },
+              }],
               type: "primary_filled",
               width: "fill",
               text: {
@@ -1749,7 +1755,7 @@ export class FeishuClient {
                   behaviors: [
                     {
                       type: "callback",
-                      value: { action: "ai_cmd_retry", commandId: String(cmd.id) },
+                      value: { action: "ai_cmd_retry", commandId: String(cmd.id), expectedTurn: cmd.turnCount },
                     },
                   ],
                 },
@@ -1906,7 +1912,9 @@ export class FeishuClient {
                 width: "fill",
                 label: {
                   tag: "plain_text",
-                  content: `可选：以本人身份同步结果到「${cmd.linkedChatName || "原会话"}」`,
+                  content: replyFillOnly
+                    ? "仅填入飞书网页版，需手动发送"
+                    : `确认后会以本人身份直接发送到「${cmd.linkedChatName || "原会话"}」`,
                 },
                 placeholder: { tag: "plain_text", content: "输入要回复原会话的内容..." },
                 default_value: defaultReply,
@@ -1915,11 +1923,20 @@ export class FeishuClient {
                 tag: "button",
                 name: `btn_aicmd_reply_${cmd.id}`,
                 form_action_type: "submit",
+                behaviors: [{
+                  type: "callback",
+                  value: {
+                    action: "ai_cmd_notify_chat",
+                    commandId: String(cmd.id),
+                    expectedTurn: cmd.turnCount,
+                    expectedDelivery: replyFillOnly ? "fill_only" : "send",
+                  },
+                }],
                 type: "default",
                 width: "fill",
                 text: {
                   tag: "plain_text",
-                  content: `💬 发送结果到「${(cmd.linkedChatName || "原会话").slice(0, 18)}」`,
+                  content: `${replyFillOnly ? "填入" : "发送结果到"}「${(cmd.linkedChatName || "原会话").slice(0, 18)}」`,
                 },
               },
             ],
@@ -1954,7 +1971,7 @@ export class FeishuClient {
                 behaviors: [
                   {
                     type: "callback",
-                    value: { action: "ai_cmd_exec_retry", commandId: String(cmd.id) },
+                    value: { action: "ai_cmd_exec_retry", commandId: String(cmd.id), expectedTurn: cmd.turnCount },
                   },
                 ],
               },
@@ -1977,7 +1994,7 @@ export class FeishuClient {
               behaviors: [
                 {
                   type: "callback",
-                  value: { action: "ai_cmd_retry", commandId: String(cmd.id) },
+                  value: { action: "ai_cmd_retry", commandId: String(cmd.id), expectedTurn: cmd.turnCount },
                 },
               ],
             },

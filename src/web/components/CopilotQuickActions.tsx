@@ -57,6 +57,7 @@ export function useDraftShortcuts() {
     trigger: (
       <button
         type="button"
+        id="copilot-actionShortcuts"
         aria-expanded={expanded}
         aria-label="设置草稿快捷操作"
         title="设置草稿快捷操作"

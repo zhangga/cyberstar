@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CyberStarRuntime } from "../src/server/runtime.js";
 import { createApp } from "../src/server/web/app.js";
@@ -97,6 +98,104 @@ describe("Workbench", () => {
     const memoryId = board.queue.find(item => item.kind === "task")!.id;
     const memories = await (await app.request("/api/memory/items?limit=1&focusId=" + memoryId)).json();
     expect(memories.items).toMatchObject([{ id: memoryId }]);
+  });
+
+  it("matches today's links to their totals, and can open an older event by id", async () => {
+    seed(rt);
+    const old = new Date(Date.now() - 48 * 3600_000).toISOString();
+    const now = new Date().toISOString();
+    rt.storage.insertMemory({ ...rt.storage.listMemories()[0], createdAt: old });
+    rt.storage.insertCopilotDraft({
+      ...rt.storage.listCopilotDrafts({ status: "failed" })[0], feishuMessageId: "om_old_failed", createdAt: old,
+    });
+    rt.storage.insertCopilotDraft({
+      ...rt.storage.listCopilotDrafts()[0], status: "sending", feishuMessageId: "om_in_flight", createdAt: now,
+    });
+    const [past, current] = [old, now].map(createdAt => rt.storage.insertEvent({
+      externalId: createdAt, source: "simulator", appBundle: "", sender: "测试", subtitle: "", body: hidden,
+      maskedBody: "", receivedAt: createdAt, status: "forwarded", urgency: "normal", reason: "", aiSummary: "",
+      feishuMessageId: "", errorMessage: "", createdAt,
+    }));
+    const board = rt.storage.getWorkbench(true);
+    const list = async (url: string) => {
+      const res = await app.request("/api/" + url);
+      expect(res.status).toBe(200);
+      return (await res.json()).items;
+    };
+    expect(await list("copilot/drafts?status=outstanding")).toHaveLength(board.counts.reply);
+    expect(board.counts.reply).toBe(3);
+    expect(await list("copilot/drafts?status=inbox")).toHaveLength(rt.storage.getCopilotDraftCounts().pending);
+    expect(await list("copilot/drafts?status=pending")).toHaveLength(1);
+    expect(await list("copilot/drafts?status=today_drafts")).toHaveLength(board.today.drafts);
+    expect(await list("memory/items?todayOnly=1&status=all")).toHaveLength(board.today.memories);
+    expect(await list("events?todayOnly=1&status=forwarded")).toMatchObject([{ id: current.id }]);
+    expect(await list("events?id=" + past.id)).toMatchObject([{ id: past.id }]);
+  });
+
+  it("counts completion once even when an older task is synced, reopened or reverted", async () => {
+    seed(rt);
+    const old = new Date(Date.now() - 48 * 3600_000).toISOString();
+    const task = rt.storage.insertAiCommand({
+      ...rt.storage.listAiCommands({ status: "completed" })[0],
+      feishuMessageId: "cmd_old", createdAt: old, updatedAt: old,
+    });
+    const check = async (count: number) => {
+      const res = await app.request("/api/ai-commands?status=today_completed");
+      const { counts, items } = await res.json();
+      expect(items).toHaveLength(count);
+      expect(counts.todayCompleted).toBe(count);
+      expect(rt.storage.getWorkbench(true).today.completed).toBe(count);
+    };
+    rt.storage.updateAiCommand(task.id, { replySent: true });
+    await check(1);
+    rt.storage.updateAiCommand(task.id, { status: "awaiting_confirm" });
+    rt.storage.updateAiCommand(task.id, { status: "completed" });
+    await check(2);
+    rt.storage.updateAiCommand(task.id, { status: "committed" });
+    await check(2);
+    rt.storage.updateAiCommand(task.id, { status: "reverted" });
+    await check(1);
+  });
+
+  it("backfills completion dates once when upgrading an older database", async () => {
+    seed(rt);
+    const { dataDir } = rt;
+    const old = new Date(Date.now() - 48 * 3600_000).toISOString();
+    const earlier = rt.storage.insertAiCommand({
+      ...rt.storage.listAiCommands({ status: "completed" })[0],
+      feishuMessageId: "cmd_earlier", status: "committed", createdAt: old, updatedAt: old,
+    });
+    await rt.stop();
+    const legacy = new DatabaseSync(path.join(dataDir, "cyberstar.db"));
+    try {
+      legacy.exec("ALTER TABLE ai_commands DROP COLUMN completed_at");
+    } finally {
+      legacy.close();
+    }
+    rt = new CyberStarRuntime({ dataDir, loadEnv: false });
+    expect(rt.storage.getAiCommandCounts().todayCompleted).toBe(1);
+    rt.storage.updateAiCommand(earlier.id, { replySent: true });
+    await rt.stop();
+    rt = new CyberStarRuntime({ dataDir, loadEnv: false });
+    expect(rt.storage.getAiCommandCounts().todayCompleted).toBe(1);
+    expect(rt.storage.getAiCommand(earlier.id)?.replySent).toBe(true);
+  });
+
+  it("rejects obsolete browser confirmations before invoking delivery or execution", async () => {
+    const send = vi.spyOn(rt.copilot, "approveAndSendDraft");
+    const execute = vi.spyOn(rt.aiCommands, "executeConfirmedAction");
+    const notify = vi.spyOn(rt.aiCommands, "notifyLinkedChat");
+    const post = (url: string, body = {}) => app.request("/api/" + url, {
+      method: "POST", headers: { "Content-Type": "application/json", Origin: "http://localhost" },
+      body: JSON.stringify(body),
+    });
+    expect((await post("copilot/drafts/1/send")).status).toBe(400);
+    expect((await post("ai-commands/1/notify-chat")).status).toBe(400);
+    expect((await post("ai-commands/1/execute-action")).status).toBe(400);
+    expect((await post("ai-commands/1/execute-action", { expectedTurn: 1.5 })).status).toBe(400);
+    expect(send).not.toHaveBeenCalled();
+    expect(execute).not.toHaveBeenCalled();
+    expect(notify).not.toHaveBeenCalled();
   });
 
   it("hides developer work and counts in office mode without dropping other queues", async () => {

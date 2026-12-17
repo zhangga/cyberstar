@@ -101,6 +101,135 @@ describe("Legacy draft retention", () => {
   });
 });
 
+describe("Copilot delivery safeguards", () => {
+  function deferred() {
+    let resolve!: () => void;
+    const promise = new Promise<void>((done) => { resolve = done; });
+    return { promise, resolve };
+  }
+
+  it("rejects stale fill-only and send buttons on the web and refreshes legacy cards", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      const draft = storeDraft(rt, "om_intent");
+      rt.configManager.updateFromPatch({ feishu: { receiveId: "ou_owner" } });
+      const web = vi.spyOn(rt.feishuWebSender, "sendMessageToChat").mockRejectedValue(new Error("unexpected"));
+      const openApi = vi.spyOn(rt.feishuUser, "replyMessageAsUser").mockRejectedValue(new Error("unexpected"));
+      const app = createApp(rt);
+      const submitCard = (name: string) => rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner" },
+        action: { name, form_value: { reply_text: "用户编辑" } },
+      });
+      for (const webAutoFillOnly of [true, false]) {
+        rt.configManager.updateFromPatch({ feishuCopilot: { webAutoFillOnly } });
+        const expectedDelivery = webAutoFillOnly ? "send" : "fill_only";
+        const res = await app.request(`/api/copilot/drafts/${draft.id}/send`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ replyText: "用户编辑", expectedDelivery }),
+        });
+        expect(res.status).toBe(400);
+        await expect(rt.copilot.approveAndSendDraft(draft.id, "用户编辑", { expectedDelivery }))
+          .rejects.toThrow("发送方式已变化");
+        const current = webAutoFillOnly ? "fill_only" : "send";
+        for (const name of [`btn_send_${draft.id}_${expectedDelivery}`, `btn_send_${draft.id}`]) {
+          const result = await submitCard(name);
+          expect(result.toast).toMatchObject({ type: "warning" });
+          expect(JSON.stringify(result.card)).toContain(`btn_send_${draft.id}_${current}`);
+          expect(JSON.stringify(result.card)).toContain("用户编辑");
+        }
+      }
+      rt.configManager.updateFromPatch({ feishuCopilot: { replyDeliveryMode: "openapi" } });
+      await expect(rt.copilot.approveAndSendDraft(draft.id, "用户编辑", { expectedDelivery: "fill_only" }))
+        .rejects.toThrow("发送方式已变化");
+      expect(web).not.toHaveBeenCalled();
+      expect(openApi).not.toHaveBeenCalled();
+      expect(rt.storage.getCopilotDraft(draft.id)).toEqual(draft);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("locks delivery while the browser is busy, preserving fill-only even if settings change", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      rt.configManager.updateFromPatch({ feishuCopilot: { webAutoFillOnly: true } });
+      const draft = storeDraft(rt, "om_locked");
+      const done = deferred();
+      const sender = vi.spyOn(rt.feishuWebSender, "sendMessageToChat").mockImplementation(async req => {
+        await done.promise;
+        return { delivered: false, filledOnly: req.fillOnly === true, strategy: "test", resolvedChatTitle: "测试", currentUrl: "" };
+      });
+      const reaction = vi.spyOn(rt.feishuUser, "addMessageReactionAsUser").mockRejectedValue(new Error("unexpected"));
+      const delivery = rt.copilot.approveAndSendDraft(draft.id, "手动发送", { expectedDelivery: "fill_only" });
+      expect(rt.storage.getCopilotDraft(draft.id)?.status).toBe("sending");
+      rt.configManager.updateFromPatch({ feishuCopilot: { webAutoFillOnly: false } });
+      await expect(rt.copilot.approveAndSendDraft(draft.id, "重复")).rejects.toThrow();
+      await expect(rt.copilot.dismissDraft(draft.id)).rejects.toThrow();
+      await expect(rt.copilot.reactToDraft(draft.id, "Get")).rejects.toThrow();
+      done.resolve();
+      expect(await delivery).toMatchObject({ status: "pending", replyMessageId: expect.stringMatching(/^web_fill_/) });
+      await expect(rt.copilot.reactToDraft(draft.id, "Get")).rejects.toThrow();
+      expect(sender).toHaveBeenCalledTimes(1);
+      expect(sender).toHaveBeenCalledWith(expect.objectContaining({ fillOnly: true }));
+      expect(reaction).not.toHaveBeenCalled();
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("blocks a queued reaction when a draft was handled elsewhere", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      const reaction = vi.spyOn(rt.feishuUser, "addMessageReactionAsUser")
+        .mockResolvedValue({ reactionId: "r1", emojiType: "Get" });
+      for (const state of ["sent", "dismissed", "sending"] as const) {
+        const draft = storeDraft(rt, "om_other_" + state, state);
+        await expect(rt.copilot.reactToDraft(draft.id, "Get")).rejects.toThrow("未发送表情");
+        expect(rt.storage.getCopilotDraft(draft.id)).toEqual(draft);
+      }
+      expect(reaction).not.toHaveBeenCalled();
+      const draft = storeDraft(rt, "om_react_once");
+      await rt.copilot.reactToDraft(draft.id, "Get");
+      await expect(rt.copilot.reactToDraft(draft.id, "Get")).rejects.toThrow();
+      await expect(rt.copilot.approveAndSendDraft(draft.id, "过时的草稿", { expectedDelivery: "send" }))
+        .rejects.toThrow("未重复发送");
+      expect(reaction).toHaveBeenCalledTimes(1);
+      expect(rt.storage.getCopilotDraft(draft.id)).toMatchObject({ status: "sent", digestState: "none" });
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("never resurrects a draft sent or dismissed while an AI rewrite or follow-up was running", async () => {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    try {
+      const ai = vi.spyOn(rt.ai, "draftFeishuReply");
+      for (const method of ["rewrite", "followup"] as const) {
+        const draft = storeDraft(rt, "sim_race_" + method);
+        const started = deferred();
+        const done = deferred();
+        ai.mockImplementationOnce(async () => {
+          started.resolve();
+          await done.promise;
+          return { shouldNotify: true, urgency: "low" as const, summary: "新版", suggestedReply: "迟到的结果", reason: "" };
+        });
+        const pending = method === "rewrite"
+          ? rt.copilot.regenerateDraft(draft.id, undefined, "concise")
+          : rt.copilot.refineDraft(draft.id, { instruction: "请改写", mode: "rewrite", source: "web" });
+        await started.promise;
+        const handled = method === "rewrite"
+          ? await rt.copilot.approveAndSendDraft(draft.id, "已回复")
+          : await rt.copilot.dismissDraft(draft.id);
+        done.resolve();
+        await expect(pending).rejects.toThrow("未覆盖原稿");
+        expect(rt.storage.getCopilotDraft(draft.id)).toEqual(handled);
+      }
+    } finally {
+      await rt.stop();
+    }
+  });
+});
+
 describe("Draft delivery and retention", () => {
   it("blocks explicit blanks on both the console and the card", async () => {
     const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });

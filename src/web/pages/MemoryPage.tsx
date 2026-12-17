@@ -29,6 +29,7 @@ import type {
   CopilotChatType,
   LocalProjectRecord,
   MemoryCategory,
+  MemoryConfig,
   MemoryRecord,
   MemoryStats,
   ProfileDistillCandidateChat,
@@ -50,6 +51,18 @@ import { ConfirmDialog } from "../components/ConfirmDialog";
 
 type SubTab = "memories" | "projects" | "contacts" | "samples";
 
+// Keep the original values even when a search hides the record being edited.
+function useEditor<T extends object>(empty: T) {
+  const [original, setOriginal] = useState(empty);
+  const [draft, setDraft] = useState(empty);
+  const dirty = (Object.keys(original) as Array<keyof T>).some(key => original[key] !== draft[key]);
+  function reset(value = empty) {
+    setOriginal(value);
+    setDraft(value);
+  }
+  return { draft, setDraft, dirty, reset };
+}
+
 const CATEGORY_META: Record<MemoryCategory, { label: string; badge: string }> = {
   commitment: { label: "承诺 / 待办", badge: "high" },
   fact: { label: "项目 / 事实", badge: "neutral" },
@@ -61,17 +74,21 @@ export function MemoryPage({
   config,
   refreshSignal,
   onReloadApp,
+  onConfigSaved,
   onToast,
 }: {
   config: SafeAppConfig | null;
   refreshSignal: number;
   onReloadApp: () => Promise<void>;
+  onConfigSaved: (saved: SafeAppConfig) => void;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [subTab, setSubTab] = useState<SubTab>("memories");
   const [anchor, setAnchor] = useState(location.hash);
   const [pendingField, setPendingField] = useState("");
-  const [settingsDirty, setSettingsDirty] = useState(false);
+
+  const [todayOnly, setTodayOnly] = useState(false);
+  const focusedMemory = /^#(?:task|item)-(\d+)$/.exec(anchor)?.[1];
   const lastJump = useRef("");
   useEffect(() => {
     const jump = () => {
@@ -81,10 +98,15 @@ export function MemoryPage({
       const [section, field] = hash.split("/");
       setSubTab(section === "contacts" || section === "samples" || section === "projects" ? section : "memories");
       setPendingField(section === "samples" && field ? "memory-" + field : "");
-      setSearch("");
-      setDebouncedSearch("");
-      setCategoryFilter(hash.startsWith("task-") || hash === "commitments" ? "commitment" : "all");
-      setStatusFilter("open");
+      // Only an explicit workbench shortcut should override the user's filters.
+      const commitment = hash.startsWith("task-") || hash === "commitments";
+      if (commitment || hash.startsWith("item-") || hash === "today") {
+        setSearch("");
+        setDebouncedSearch("");
+        setCategoryFilter(commitment ? "commitment" : "all");
+        setStatusFilter(commitment ? "open" : "all");
+        setTodayOnly(hash === "today");
+      }
       setShowAddMemory(hash === "add");
     };
     jump();
@@ -105,13 +127,14 @@ export function MemoryPage({
 
   // Local project registry & code locator state
   const [editingProjectId, setEditingProjectId] = useState<number | null>(null);
-  const [projectForm, setProjectForm] = useState({
+  const projectEditor = useEditor({
     rootPath: "",
     name: "",
     aliases: "",
     boundChats: "",
     description: "",
   });
+  const { draft: projectForm, setDraft: setProjectForm } = projectEditor;
   const [discoverParent, setDiscoverParent] = useState("");
   const [discoveredRepos, setDiscoveredRepos] = useState<
     Array<{
@@ -152,13 +175,32 @@ export function MemoryPage({
   const [contactFilter, setContactFilter] = useState<
     "all" | "pinned" | "distilled" | "group" | "p2p"
   >("all");
-  const [contactForm, setContactForm] = useState({
+  const contactEditor = useEditor({
     contactName: "",
     chatType: "p2p" as CopilotChatType,
     relationship: "",
     tonePreference: "",
     notes: "",
   });
+  const { draft: contactForm, setDraft: setContactForm } = contactEditor;
+
+  function editContact(c: ContactProfileRecord, adopt = false) {
+    if (busy === "save-contact") return;
+    if (contactEditor.dirty && !window.confirm("替换尚未保存的联系人画像？")) return;
+    const saved = {
+      contactName: c.contactName, chatType: c.chatType, relationship: c.relationship,
+      tonePreference: c.tonePreference, notes: c.notes,
+    };
+    setEditingContactId(c.id);
+    contactEditor.reset(saved);
+    if (adopt) {
+      setContactForm({
+        ...saved, relationship: c.relationship || c.autoRelationship,
+        tonePreference: c.tonePreference || c.autoTonePreference, notes: c.notes || c.autoSummary,
+      });
+      onToast("已载入 AI 提炼内容，保存后将作为手工规则使用。", "ok");
+    }
+  }
 
   // Cold-start & periodic profile distillation state
   const [distillJob, setDistillJob] = useState<ProfileDistillJobView | null>(null);
@@ -195,52 +237,31 @@ export function MemoryPage({
     matchedProjects: ProjectMatchHit[];
   } | null>(null);
 
-  // Memory settings
-  const [memEnabled, setMemEnabled] = useState(true);
-  const [learnFromReplies, setLearnFromReplies] = useState(true);
-  const [autoExtractCommitments, setAutoExtractCommitments] = useState(true);
-  const [injectIntoDrafts, setInjectIntoDrafts] = useState(true);
-  const [injectProjectsIntoDrafts, setInjectProjectsIntoDrafts] = useState(true);
-  const [autoInvestigateOnDraft, setAutoInvestigateOnDraft] = useState(true);
-  const [morningBriefingEnabled, setMorningBriefingEnabled] = useState(false);
-  const [morningBriefingTime, setMorningBriefingTime] = useState("09:30");
-  const [dailyRecapEnabled, setDailyRecapEnabled] = useState(false);
-  const [dailyRecapTime, setDailyRecapTime] = useState("18:30");
-  const [autoDistillProfiles, setAutoDistillProfiles] = useState(false);
-  const [profileDistillTime, setProfileDistillTime] = useState("23:00");
-  const [profileDistillIntervalDays, setProfileDistillIntervalDays] = useState(5);
-  const [profileDistillMaxChatsPerRun, setProfileDistillMaxChatsPerRun] = useState(6);
-  const [profileDistillMinNewMessages, setProfileDistillMinNewMessages] = useState(15);
-  const [profileDistillImportReplySamples, setProfileDistillImportReplySamples] = useState(true);
-
+  // Keep only the fields this window edited. Background refreshes can then
+  // show changes to other settings without overwriting the user's work.
   const isDeveloperMode = (config?.ui?.mode ?? "developer") === "developer";
+  const [settingsDraft, setSettingsDraft] = useState<Partial<MemoryConfig>>({});
+  const settingsDirty = Object.keys(settingsDraft).length > 0;
+  function editSetting<K extends keyof MemoryConfig>(key: K, value: MemoryConfig[K]) {
+    setSettingsDraft(previous => {
+      const next = { ...previous, [key]: value };
+      if (value === config?.memory[key]) delete next[key];
+      return next;
+    });
+  }
+  const {
+    enabled: memEnabled = true, learnFromReplies = true, autoExtractCommitments = true, injectIntoDrafts = true,
+    injectProjectsIntoDrafts = true, autoInvestigateOnDraft = true, morningBriefingEnabled = false,
+    morningBriefingTime = "09:30", dailyRecapEnabled = false, dailyRecapTime = "18:30", autoDistillProfiles = false,
+    profileDistillTime = "23:00", profileDistillIntervalDays = 5, profileDistillMaxChatsPerRun = 6,
+    profileDistillMinNewMessages = 15, profileDistillImportReplySamples = true,
+  } = { ...config?.memory, ...settingsDraft };
 
   useEffect(() => {
     if (!isDeveloperMode && subTab === "projects") {
       setSubTab("memories");
     }
   }, [isDeveloperMode, subTab]);
-
-  useEffect(() => {
-    if (!config?.memory || settingsDirty) return;
-    const m = config.memory;
-    setMemEnabled(m.enabled);
-    setLearnFromReplies(m.learnFromReplies);
-    setAutoExtractCommitments(m.autoExtractCommitments);
-    setInjectIntoDrafts(m.injectIntoDrafts);
-    setInjectProjectsIntoDrafts(m.injectProjectsIntoDrafts ?? true);
-    setAutoInvestigateOnDraft(m.autoInvestigateOnDraft ?? true);
-    setMorningBriefingEnabled(m.morningBriefingEnabled ?? false);
-    setMorningBriefingTime(m.morningBriefingTime || "09:30");
-    setDailyRecapEnabled(m.dailyRecapEnabled);
-    setDailyRecapTime(m.dailyRecapTime || "18:30");
-    setAutoDistillProfiles(m.autoDistillProfiles ?? false);
-    setProfileDistillTime(m.profileDistillTime || "23:00");
-    setProfileDistillIntervalDays(m.profileDistillIntervalDays ?? 5);
-    setProfileDistillMaxChatsPerRun(m.profileDistillMaxChatsPerRun ?? 6);
-    setProfileDistillMinNewMessages(m.profileDistillMinNewMessages ?? 15);
-    setProfileDistillImportReplySamples(m.profileDistillImportReplySamples ?? true);
-  }, [config]);
 
   const [debouncedSearch, setDebouncedSearch] = useState(search);
 
@@ -257,7 +278,7 @@ export function MemoryPage({
 
   useEffect(() => {
     if (!anchor || lastJump.current === anchor) return;
-    const el = document.getElementById(anchor.slice(1));
+    const el = document.getElementById(focusedMemory ? "task-" + focusedMemory : anchor.slice(1));
     if (!el) return;
     el.scrollIntoView({ block: "center" });
     lastJump.current = anchor;
@@ -273,7 +294,8 @@ export function MemoryPage({
               {
                 category: categoryFilter,
                 status: statusFilter,
-                focusId: /^#task-\d+$/.test(anchor) ? Number(anchor.slice(6)) : undefined,
+                focusId: focusedMemory ? Number(focusedMemory) : undefined,
+                todayOnly,
                 search: debouncedSearch,
                 limit: 100,
               },
@@ -323,7 +345,7 @@ export function MemoryPage({
         onToast(err instanceof Error ? err.message : String(err), "err");
       }
     },
-    [anchor, categoryFilter, statusFilter, contactFilter, debouncedSearch, subTab, onToast],
+    [focusedMemory, todayOnly, categoryFilter, statusFilter, contactFilter, debouncedSearch, subTab, onToast],
   );
 
   // Poll active distillation job smoothly while running
@@ -337,7 +359,7 @@ export function MemoryPage({
             setDistillJob(res.job);
             if (res.job.status !== "running") {
               void loadData();
-              void onReloadApp();
+              void onReloadApp().catch(() => onToast("配置更新后读取失败，请重新加载。", "err"));
             }
           }
         })
@@ -434,13 +456,7 @@ export function MemoryPage({
         onToast("已新增联系人风格画像", "ok");
       }
       setEditingContactId(null);
-      setContactForm({
-        contactName: "",
-        chatType: "p2p",
-        relationship: "",
-        tonePreference: "",
-        notes: "",
-      });
+      contactEditor.reset();
       await loadData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -786,7 +802,7 @@ export function MemoryPage({
         onToast(`已关联工程 ${res.item.name}（索引 ${res.item.fileCount} 个文件）`, "ok");
       }
       setEditingProjectId(null);
-      setProjectForm({ rootPath: "", name: "", aliases: "", boundChats: "", description: "" });
+      projectEditor.reset();
       await loadData();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -949,32 +965,20 @@ export function MemoryPage({
 
   async function handleSaveMemorySettings(e: FormEvent) {
     e.preventDefault();
+    if (!config || busy || !settingsDirty) return;
     setBusy("save-settings");
     try {
-      await api.updateConfig({
-        memory: {
-          enabled: memEnabled,
-          learnFromReplies,
-          autoExtractCommitments,
-          injectIntoDrafts,
-          injectProjectsIntoDrafts,
-          autoInvestigateOnDraft,
-          preferredEditor: config?.memory.preferredEditor ?? "vscode",
-          morningBriefingEnabled,
-          morningBriefingTime: morningBriefingTime.trim() || "09:30",
-          dailyRecapEnabled,
-          dailyRecapTime: dailyRecapTime.trim() || "18:30",
-          autoDistillProfiles,
-          profileDistillTime: profileDistillTime.trim() || "23:00",
-          profileDistillIntervalDays: Math.max(1, Math.min(30, Number(profileDistillIntervalDays) || 5)),
-          profileDistillMaxChatsPerRun: Math.max(1, Math.min(20, Number(profileDistillMaxChatsPerRun) || 6)),
-          profileDistillMinNewMessages: Math.max(3, Math.min(100, Number(profileDistillMinNewMessages) || 15)),
-          profileDistillImportReplySamples,
-        },
-      });
-      setSettingsDirty(false);
+      const memory = { ...settingsDraft };
+      if (memory.morningBriefingTime !== undefined) memory.morningBriefingTime = morningBriefingTime.trim() || "09:30";
+      if (memory.dailyRecapTime !== undefined) memory.dailyRecapTime = dailyRecapTime.trim() || "18:30";
+      if (memory.profileDistillTime !== undefined) memory.profileDistillTime = profileDistillTime.trim() || "23:00";
+      if (memory.profileDistillIntervalDays !== undefined) memory.profileDistillIntervalDays = Math.max(1, Math.min(30, profileDistillIntervalDays || 5));
+      if (memory.profileDistillMaxChatsPerRun !== undefined) memory.profileDistillMaxChatsPerRun = Math.max(1, Math.min(20, profileDistillMaxChatsPerRun || 6));
+      if (memory.profileDistillMinNewMessages !== undefined) memory.profileDistillMinNewMessages = Math.max(3, Math.min(100, profileDistillMinNewMessages || 15));
+      const saved = await api.updateConfig({ memory });
+      onConfigSaved(saved);
+      setSettingsDraft({});
       onToast("数字记忆配置已保存", "ok");
-      await onReloadApp();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -983,7 +987,7 @@ export function MemoryPage({
   }
 
   return (
-    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || Boolean(newTitle || newContent || newContactName || newDueText || newTags)}>
+    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || contactEditor.dirty || projectEditor.dirty || Boolean(newTitle || newContent || newContactName || newDueText || newTags)}>
       {/* Header */}
       <div className="desk-head">
         <div>
@@ -1060,6 +1064,7 @@ export function MemoryPage({
         <form
           id="add"
           onSubmit={handleCreateMemory}
+          inert={busy === "add-mem"}
           className="space-y-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-5 dark:border-indigo-500/30 dark:bg-indigo-500/10"
         >
           <div className="flex items-center justify-between">
@@ -1187,6 +1192,8 @@ export function MemoryPage({
             >
               <Icon className="h-3.5 w-3.5" />
               {label}
+              {((id === "projects" && projectEditor.dirty) || (id === "contacts" && contactEditor.dirty) || (id === "samples" && settingsDirty)) &&
+                <span aria-label="未保存" title="未保存" className="size-2 rounded-full bg-amber-500" />}
             </button>
           ))}
         </nav>
@@ -1208,7 +1215,8 @@ export function MemoryPage({
       {subTab === "memories" && (
         <div className="space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="memory-categories flex flex-wrap gap-1.5">
+            <div role="group" aria-label="分类" className="memory-categories flex flex-wrap items-center gap-1.5">
+              <span className="muted">分类</span>
               {(["all", "commitment", "fact", "preference", "contact_note"] as const).map((cat) => (
                 <button
                   key={cat}
@@ -1227,7 +1235,8 @@ export function MemoryPage({
                 </button>
               ))}
             </div>
-            <div className="flex flex-wrap gap-1.5">
+            <div role="group" aria-label="状态" className="flex flex-wrap items-center gap-1.5">
+              <span className="muted">状态</span>
               {(
                 [
                   { id: "open", label: "进行中" },
@@ -1253,6 +1262,13 @@ export function MemoryPage({
             </div>
           </div>
 
+          {todayOnly && <div className="flex items-center gap-3 text-sm">
+            仅看今日新增
+            <button className="text-blue-600 underline" onClick={() => {
+              setTodayOnly(false);
+              if (location.hash === "#today") location.hash = "memories";
+            }}>不限日期</button>
+          </div>}
           {memories.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
               当前筛选下暂无记忆条目。发送飞书回复或收到高优消息时会自动沉淀承诺，也可以点右上角「新建记忆或待办」手动记录个人沟通偏好。
@@ -1263,7 +1279,7 @@ export function MemoryPage({
                 <div
                   key={m.id}
                   id={"task-" + m.id}
-                  className="px-4 py-3.5 target:bg-blue-50 dark:target:bg-blue-500/10"
+                  className={`px-4 py-3.5 ${focusedMemory === String(m.id) ? "bg-blue-50 dark:bg-blue-500/10" : ""}`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="space-y-1">
@@ -1682,6 +1698,7 @@ export function MemoryPage({
               <form
                 id="projects"
                 onSubmit={handleSaveProject}
+                inert={busy === "save-project"}
                 className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
               >
                 <div className="flex items-center justify-between">
@@ -1693,13 +1710,7 @@ export function MemoryPage({
                       type="button"
                       onClick={() => {
                         setEditingProjectId(null);
-                        setProjectForm({
-                          rootPath: "",
-                          name: "",
-                          aliases: "",
-                          boundChats: "",
-                          description: "",
-                        });
+                        projectEditor.reset();
                       }}
                       className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                     >
@@ -1909,8 +1920,10 @@ export function MemoryPage({
                         <button
                           type="button"
                           onClick={() => {
+                            if (busy === "save-project") return;
+                            if (projectEditor.dirty && !window.confirm("替换尚未保存的工程信息？")) return;
                             setEditingProjectId(p.id);
-                            setProjectForm({
+                            projectEditor.reset({
                               rootPath: p.rootPath,
                               name: p.name,
                               aliases: p.aliases.join(", "),
@@ -2142,6 +2155,7 @@ export function MemoryPage({
           <div className="grid gap-4 lg:grid-cols-3">
             <form
               onSubmit={handleSaveContact}
+              inert={busy === "save-contact"}
               className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
             >
               <div className="flex items-center justify-between">
@@ -2153,13 +2167,7 @@ export function MemoryPage({
                     type="button"
                     onClick={() => {
                       setEditingContactId(null);
-                      setContactForm({
-                        contactName: "",
-                        chatType: "p2p",
-                        relationship: "",
-                        tonePreference: "",
-                        notes: "",
-                      });
+                      contactEditor.reset();
                     }}
                     className="text-xs text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200"
                   >
@@ -2323,16 +2331,7 @@ export function MemoryPage({
                           )}
                           <button
                             type="button"
-                            onClick={() => {
-                              setEditingContactId(c.id);
-                              setContactForm({
-                                contactName: c.contactName,
-                                chatType: c.chatType,
-                                relationship: c.relationship,
-                                tonePreference: c.tonePreference,
-                                notes: c.notes,
-                              });
-                            }}
+                            onClick={() => editContact(c)}
                             className="rounded-lg border border-zinc-200 px-2 py-1 text-[11px] hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                           >
                             编辑手工
@@ -2386,17 +2385,7 @@ export function MemoryPage({
                             <div className="flex items-center gap-2 text-[11px]">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setEditingContactId(c.id);
-                                  setContactForm({
-                                    contactName: c.contactName,
-                                    chatType: c.chatType,
-                                    relationship: c.relationship || c.autoRelationship,
-                                    tonePreference: c.tonePreference || c.autoTonePreference,
-                                    notes: c.notes || c.autoSummary,
-                                  });
-                                  onToast("已将 AI 提炼内容载入左侧手工编辑框，保存后即固化为手工规则", "ok");
-                                }}
+                                onClick={() => editContact(c, true)}
                                 className="text-indigo-600 hover:underline dark:text-indigo-400"
                               >
                                 采纳到手工
@@ -2878,13 +2867,13 @@ export function MemoryPage({
           <div className="grid gap-4 lg:grid-cols-2">
             {/* Memory Settings */}
             <form
-              onChange={() => setSettingsDirty(true)}
+              inert={!config || busy === "save-settings"}
               onSubmit={handleSaveMemorySettings}
               className="space-y-3 rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
             >
               <div className="flex items-center justify-between">
                 <h2 className="text-sm font-semibold">数字记忆引擎配置</h2>
-                <Switch id="memory-enabled" label="启用数字记忆" checked={memEnabled} onChange={v => { setSettingsDirty(true); setMemEnabled(v); }} />
+                <Switch id="memory-enabled" label="启用数字记忆" checked={memEnabled} onChange={v => editSetting("enabled", v)} />
               </div>
               <div className="space-y-3 text-sm">
                 <label className="flex items-center gap-2">
@@ -2892,7 +2881,7 @@ export function MemoryPage({
                     type="checkbox"
                     id="memory-learnFromReplies"
                     checked={learnFromReplies}
-                    onChange={(e) => setLearnFromReplies(e.target.checked)}
+                    onChange={(e) => editSetting("learnFromReplies", e.target.checked)}
                   />
                   发送真实飞书回复后，自动沉淀语气样本与联系人画像
                 </label>
@@ -2901,7 +2890,7 @@ export function MemoryPage({
                     type="checkbox"
                     id="memory-injectIntoDrafts"
                     checked={injectIntoDrafts}
-                    onChange={(e) => setInjectIntoDrafts(e.target.checked)}
+                    onChange={(e) => editSetting("injectIntoDrafts", e.target.checked)}
                   />
                   起草 / 改写回复时，自动注入我的真实风格样本与相关记忆
                 </label>
@@ -2912,7 +2901,7 @@ export function MemoryPage({
                         type="checkbox"
                         id="memory-injectProjectsIntoDrafts"
                         checked={injectProjectsIntoDrafts}
-                        onChange={(e) => setInjectProjectsIntoDrafts(e.target.checked)}
+                        onChange={(e) => editSetting("injectProjectsIntoDrafts", e.target.checked)}
                       />
                       飞书消息自动关联本地工程、疑似文件与根目录 AGENTS.md 指南
                     </label>
@@ -2921,7 +2910,7 @@ export function MemoryPage({
                         type="checkbox"
                         id="memory-autoInvestigateOnDraft"
                         checked={autoInvestigateOnDraft}
-                        onChange={(e) => setAutoInvestigateOnDraft(e.target.checked)}
+                        onChange={(e) => editSetting("autoInvestigateOnDraft", e.target.checked)}
                       />
                       命中本地工程提问时，自动查提交记录/代码并把真实答案直接填入草稿
                     </label>
@@ -2932,7 +2921,7 @@ export function MemoryPage({
                     type="checkbox"
                     id="memory-autoExtractCommitments"
                     checked={autoExtractCommitments}
-                    onChange={(e) => setAutoExtractCommitments(e.target.checked)}
+                    onChange={(e) => editSetting("autoExtractCommitments", e.target.checked)}
                   />
                   从高优来信与我的回复中，自动提取承诺和待办事项
                 </label>
@@ -2942,7 +2931,7 @@ export function MemoryPage({
                       type="checkbox"
                       id="memory-morningBriefingEnabled"
                       checked={morningBriefingEnabled}
-                      onChange={(e) => setMorningBriefingEnabled(e.target.checked)}
+                      onChange={(e) => editSetting("morningBriefingEnabled", e.target.checked)}
                     />
                     每日定时向飞书推送「今日待办晨报」（含当日飞书日程 + 卡片内一键闭环待办）
                   </label>
@@ -2950,7 +2939,7 @@ export function MemoryPage({
                     type="time"
                     id="memory-morningBriefingTime" aria-label="晨报推送时间"
                     value={morningBriefingTime}
-                    onChange={(e) => setMorningBriefingTime(e.target.value)}
+                    onChange={(e) => editSetting("morningBriefingTime", e.target.value)}
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                   />
                 </div>
@@ -2960,7 +2949,7 @@ export function MemoryPage({
                       type="checkbox"
                       id="memory-dailyRecapEnabled"
                       checked={dailyRecapEnabled}
-                      onChange={(e) => setDailyRecapEnabled(e.target.checked)}
+                      onChange={(e) => editSetting("dailyRecapEnabled", e.target.checked)}
                     />
                     每日定时向飞书推送「今日星图复盘卡」（同样支持卡片内一键闭环 / 明天再提醒）
                   </label>
@@ -2968,7 +2957,7 @@ export function MemoryPage({
                     type="time"
                     id="memory-dailyRecapTime" aria-label="复盘推送时间"
                     value={dailyRecapTime}
-                    onChange={(e) => setDailyRecapTime(e.target.value)}
+                    onChange={(e) => editSetting("dailyRecapTime", e.target.value)}
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                   />
                 </div>
@@ -2979,7 +2968,7 @@ export function MemoryPage({
                         type="checkbox"
                         id="memory-autoDistillProfiles"
                         checked={autoDistillProfiles}
-                        onChange={(e) => setAutoDistillProfiles(e.target.checked)}
+                        onChange={(e) => editSetting("autoDistillProfiles", e.target.checked)}
                       />
                       定期自动增量提炼联系人与常用群画像（不覆盖手工设定）
                     </label>
@@ -2987,7 +2976,7 @@ export function MemoryPage({
                       type="time"
                       id="memory-profileDistillTime" aria-label="画像提炼时间"
                       value={profileDistillTime}
-                      onChange={(e) => setProfileDistillTime(e.target.value)}
+                      onChange={(e) => editSetting("profileDistillTime", e.target.value)}
                       className="rounded-md border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
                     />
                   </div>
@@ -3000,7 +2989,7 @@ export function MemoryPage({
                         max={30}
                         id="memory-profileDistillIntervalDays"
                         value={profileDistillIntervalDays}
-                        onChange={(e) => setProfileDistillIntervalDays(Number(e.target.value))}
+                        onChange={(e) => editSetting("profileDistillIntervalDays", Number(e.target.value))}
                         className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
                       />
                     </label>
@@ -3012,7 +3001,7 @@ export function MemoryPage({
                         max={20}
                         id="memory-profileDistillMaxChatsPerRun"
                         value={profileDistillMaxChatsPerRun}
-                        onChange={(e) => setProfileDistillMaxChatsPerRun(Number(e.target.value))}
+                        onChange={(e) => editSetting("profileDistillMaxChatsPerRun", Number(e.target.value))}
                         className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
                       />
                     </label>
@@ -3024,7 +3013,7 @@ export function MemoryPage({
                         max={100}
                         id="memory-profileDistillMinNewMessages"
                         value={profileDistillMinNewMessages}
-                        onChange={(e) => setProfileDistillMinNewMessages(Number(e.target.value))}
+                        onChange={(e) => editSetting("profileDistillMinNewMessages", Number(e.target.value))}
                         className="w-full rounded border border-zinc-200 bg-white px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-900"
                       />
                     </label>
@@ -3034,7 +3023,7 @@ export function MemoryPage({
                       type="checkbox"
                       id="memory-profileDistillImportReplySamples"
                       checked={profileDistillImportReplySamples}
-                      onChange={(e) => setProfileDistillImportReplySamples(e.target.checked)}
+                      onChange={(e) => editSetting("profileDistillImportReplySamples", e.target.checked)}
                     />
                     提炼画像时顺带从真实聊天抽样导入本人回复样本
                   </label>
@@ -3052,10 +3041,10 @@ export function MemoryPage({
                 </button>
                 <button
                   type="submit"
-                  disabled={busy !== null}
+                  disabled={!config || busy !== null || !settingsDirty}
                   className="rounded-lg bg-indigo-600 px-4 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
                 >
-                  保存记忆配置
+                  {busy === "save-settings" ? "保存中…" : "保存记忆配置"}
                 </button>
               </div>
             </form>

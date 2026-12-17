@@ -105,10 +105,12 @@ export const api = {
     request<PluginInfo>(`/api/plugins/${encodeURIComponent(id)}/restart`, { method: "POST" }),
 
   listEvents: (
-    params: { limit?: number; status?: string; search?: string } = {},
+    params: { limit?: number; status?: string; search?: string; todayOnly?: boolean; id?: number } = {},
     opts?: { signal?: AbortSignal },
   ) => {
     const q = new URLSearchParams();
+    if (params.todayOnly) q.set("todayOnly", "1");
+    if (params.id) q.set("id", String(params.id));
     if (params.limit) q.set("limit", String(params.limit));
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
@@ -323,10 +325,10 @@ export const api = {
         body: JSON.stringify({ dryRun }),
       },
     ),
-  sendCopilotDraft: (id: number, replyText?: string) =>
+  sendCopilotDraft: (id: number, replyText: string, expectedDelivery: "fill_only" | "send") =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/send`, {
       method: "POST",
-      body: JSON.stringify({ replyText }),
+      body: JSON.stringify({ replyText, expectedDelivery }),
     }),
   reactCopilotDraft: (id: number, emojiType: string) =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/react`, {
@@ -397,6 +399,7 @@ export const api = {
   listMemories: (
     params: {
       focusId?: number;
+      todayOnly?: boolean;
       category?: string;
       status?: string;
       search?: string;
@@ -406,6 +409,7 @@ export const api = {
     opts?: { signal?: AbortSignal },
   ) => {
     const q = new URLSearchParams();
+    if (params.todayOnly) q.set("todayOnly", "1");
     if (params.category && params.category !== "all") q.set("category", params.category);
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
@@ -708,7 +712,7 @@ export const api = {
     if (params.limit) q.set("limit", String(params.limit));
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
-    return request<{ items: AiCommandRecord[]; counts: AiCommandCounts; totalAll: number }>(
+    return request<{ items: AiCommandRecord[]; counts: AiCommandCounts; totalAll: number; replyFillOnly: boolean }>(
       `/api/ai-commands?${q.toString()}`,
     );
   },
@@ -727,7 +731,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload),
     }),
-  executeAiCommandAction: (id: number, payload: { userNote?: string } = {}) =>
+  executeAiCommandAction: (id: number, payload: { userNote?: string; expectedTurn: number }) =>
     request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/execute-action`, {
       method: "POST",
       body: JSON.stringify(payload),
@@ -763,10 +767,10 @@ export const api = {
     request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/retry`, {
       method: "POST",
     }),
-  notifyAiCommandChat: (id: number, text?: string) =>
+  notifyAiCommandChat: (id: number, text: string | undefined, expectedDelivery: "fill_only" | "send", expectedTurn: number) =>
     request<{ ok: boolean; item: AiCommandRecord }>(`/api/ai-commands/${id}/notify-chat`, {
       method: "POST",
-      body: JSON.stringify({ text }),
+      body: JSON.stringify({ text, expectedDelivery, expectedTurn }),
     }),
   clearAiCommands: () =>
     request<{ deleted: number }>("/api/ai-commands", { method: "DELETE" }),
@@ -782,7 +786,7 @@ export const api = {
   exportBackup: () => request<CyberStarBackupPayload>("/api/system/backup"),
 
   restoreBackup: (payload: {
-    backup: CyberStarBackupPayload;
+    backup: import("../../shared/backup.js").BackupInput;
     mode?: "merge" | "replace";
     restoreConfig?: boolean;
   }) =>

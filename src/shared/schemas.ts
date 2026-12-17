@@ -972,6 +972,7 @@ export interface AiCommandRecord {
 
 export interface AiCommandCounts {
   total: number;
+  todayCompleted?: number;
   running: number;
   awaitingConfirm: number;
   committed: number;
@@ -1002,6 +1003,7 @@ export interface BackupRestoreResult {
   importedContacts: number;
   importedSamples: number;
   configUpdated: boolean;
+  preservedConnections?: Array<"feishu" | "ai">;
 }
 
 export interface ResolvedLinkSummary {

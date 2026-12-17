@@ -145,9 +145,10 @@ export function PluginsPage({
               </div>
 
               <div className="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
-                <code className="text-xs text-zinc-500">
-                  {p.id}
-                </code>
+                <div className="text-xs text-zinc-500">
+                  <code>{p.id}</code>
+                  <div className="mt-1">支持 {p.platforms.map(pl => ({ darwin: "macOS", windows: "Windows", linux: "Linux" })[pl] ?? pl).join("、")}</div>
+                </div>
                 {isPlanned ? (
                   <span className="text-xs text-zinc-400">架构已预留</span>
                 ) : (

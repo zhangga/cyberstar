@@ -1,0 +1,78 @@
+in vec3 coord;
+in vec3 normal;
+in vec2 param;
+flat out vec3 tint;
+flat out float fuzzy;
+void main(){
+    float age=story-12.;
+    float a=portraitIntro();
+    float lift=ss(.37,4.6,age);
+    float swivel=.61-.48*lift+.08*sin(age*1.46);
+    float pitch=(.065-lift*.237)*ss(-.78,-.35,coord.y);
+    float turn=sin(age*1.2)*.065;
+    float shift=ss(2.7,3.43,age);
+    vec3 xyz=coord;
+    vec3 hair=xyz;
+    vec2 line=param;
+    // Radiating fine strands at the rear of the head, as in the signal shot.
+    float stream=ss(.035,.45,coord.x)*ss(-.29,.08,coord.y);
+    float seed=hsh(vec2(line.y,7.5));
+    vec4 sampleID=vec4(hsh(coord.xy*15.),hsh(coord.xz*13.),hsh(coord.yz*13.),hsh(coord.zx*13.));
+    float rev=ss(.33,-.38,coord.x);
+    float phase=TAU*(.36*coord.x-.18*age+seed)+.17*line.y;
+    hair.z+=stream*(.057+.118*seed)*sin(phase+.32);
+    hair.y+=stream*(.13*sin(5.*coord.x-1.1*age+coord.y*8.)+.087*cos(phase));
+    hair.x+=stream*(.33+.56*seed)*(.87+.13*sin(age*2.));
+    xyz=hair;
+    vec3 n=normal;
+    n.xy=rot(pitch)*n.xy;
+    n.xz=rot(-swivel)*n.xz;
+    n.yz=rot(turn)*n.yz;
+    xyz.xy=rot(pitch)*xyz.xy;
+    xyz.xz=rot(-swivel)*xyz.xz;
+    xyz.yz=rot(turn)*xyz.yz;
+    xyz.y+=.051*sin(age*.85)+.068;
+    xyz.x-=.037;
+    vec3 eye=normalize(vec3(0,0,3.2)-xyz);
+    float facing=dot(n,eye);
+    // A cyan sweep is followed by a change of register to gold.
+    float scan=mix(.79,-.77,fract((age+.04)/2.995));
+    float cut=exp(-sq((xyz.y-scan)*28.));
+    float nearCut=exp(-sq((xyz.y-scan)*5.4));
+    float goldpass=ss(2.9,3.05,age)*ss(scan-.08,scan+.08,xyz.y);
+    vec3 sky=mix(blue,ice,.42+.38*sin(coord.z*7.+coord.y*6.+age));
+    vec3 hue=mix(sky,indigo,ss(-.11,.58,coord.x));
+    hue=mix(hue,mix(sun,gold,.5),.52*goldpass*rev);
+    float filament=mod(line.y,5.)<.1?1.:0.;
+    float bright=max(0.,dot(n,normalize(vec3(-.83,.56,.39))));
+    float rim=exp(-sq(facing*6.4));
+    float shade=.028+.32*bright+.19*rim;
+    float flick=pow(sampleID.w,12.);
+    float energy=(.008+.55*filament+.79*flick)*shade*(.44+1.62*seed);
+    float trim=ss(-.85,-.495,coord.y)*ss(.632,.559,coord.y);
+    if(param.x<0.)trim*=ss(-.21,-.377,coord.y);
+    float attr=max(0.,param.x);
+    energy+=.97*attr+.138*rim;
+    hue=mix(hue,sun,.67*ss(.16,.95,attr));
+    hue=mix(hue,sun,.42*ss(.91,.997,seed));
+    if(stream>.001){
+        float spark=pow(.5+.5*sin(coord.x*26.+coord.y*33.-age*3.),13.);
+        energy+=stream*(.15+1.45*filament)*(.33+spark)*(.39+seed);
+    }
+    float occlude=ss(-.09,.14,facing)*.98+.02;
+    float scatter=.004+.054*ss(.79,.999,sampleID.y)+.097*stream;
+    float mist=ss(.974,1.,sampleID.y);
+    xyz+=(sampleID.xyz-.5)*(scatter+.8*mist);
+    float blur=ss(.2,.75,abs(xyz.z-.092))+.5*mist;
+    float diameter=1.77+1.1*flick+.72*cut+blur*5.;
+    float scale=1.+.15*lift;
+    float distance=length(xyz.xy);
+    vec3 ring=vec3(rot(.67*age+sampleID.x*3.+17.*coord.y)*vec2(.55+.19*sin(13.*coord.y),0.),xyz.z*.6);
+    vec3 p=mix(ring,xyz,a)+(sampleID.xyz-.5)*sin(a*PI)*.29;
+    vec2 screen=p.xy*(3.2/(3.2-p.z))*scale;
+    gl_Position=vec4((center()+screen)/extent,0.,1.);
+    gl_PointSize=max(1.35,diameter*U/1080.);
+    float mult=2.9*trim*occlude*a*ss(1.29,.456,distance);
+    tint=mix(hue,mix(ice,sun,shift),cut*.87)*energy*mult*(1.+2.7*cut+.48*nearCut)*sq(2.56*U/1080./gl_PointSize);
+    fuzzy=sat(blur);
+}

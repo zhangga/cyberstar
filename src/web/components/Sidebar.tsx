@@ -73,14 +73,15 @@ export function Sidebar({ activeTab, onNavigate, uiMode, platform, version, host
   const pinned = favorites.flatMap(target => available.get(target) ?? []);
   const keyword = query.trim().toLowerCase();
   const exactName = keyword.replace(/\s/g, "");
+  const favoritesOnly = ["收藏", "星标", "常用", "常用入口", "我的收藏"].includes(exactName);
   const destinations: Destination[] = [
     ...pages, ...actions,
     ...(work?.queue ?? []).map(item => ({
       title: item.title + " · " + item.detail, target: itemTarget(item), group: "待处理", transient: true,
     })),
   ];
-  const candidates: Destination[] = keyword ? [
-    ...pages.filter(item => item.title.toLowerCase().replace(/\s/g, "") === exactName),
+  const candidates: Destination[] = favoritesOnly ? pinned : keyword ? [
+    ...[...pages, ...actions].filter(item => item.title.toLowerCase().replace(/\s/g, "") === exactName),
     ...searchSettings(keyword, uiMode),
     ...destinations.filter(item => item.title.toLowerCase().includes(keyword)),
   ] : [...pinned, ...destinations];
@@ -210,7 +211,9 @@ export function Sidebar({ activeTab, onNavigate, uiMode, platform, version, host
                 onClick={() => toggleFavorite(target)}><Star fill={saved ? "currentColor" : "none"} /></button>}
             </div>;
           })}
-          {!links.length && <p className="p-5 text-center text-sm">没有匹配项，请换一个关键词。</p>}
+          {!links.length && <p className="p-5 text-center text-sm">
+            {favoritesOnly ? "还没有收藏。查找页面或设置，点击右侧星标即可固定。" : "没有匹配项，请换一个关键词。"}
+          </p>}
         </div>
         <p id="find-help" className="muted border-t border-zinc-200 px-4 py-3 dark:border-zinc-700">
           <span className="hidden sm:inline">↑ ↓ 选择　Enter 打开　·　</span>点星标将常用入口固定到侧栏和查找顶部

@@ -51,6 +51,12 @@ import {
   parseSearchQuery,
 } from "./core/textSearch.js";
 
+function startOfLocalDay(): string {
+  const start = new Date();
+  start.setHours(0, 0, 0, 0);
+  return start.toISOString();
+}
+
 function escapeSqlLike(term: string): string {
   return term.replace(/[\\%_]/g, (ch) => `\\${ch}`);
 }
@@ -431,6 +437,7 @@ export class Storage {
         pushed INTEGER NOT NULL DEFAULT 0,
         reply_sent INTEGER NOT NULL DEFAULT 0,
         reply_filled INTEGER NOT NULL DEFAULT 0,
+        completed_at TEXT,
         card_message_id TEXT NOT NULL DEFAULT '',
         error_message TEXT NOT NULL DEFAULT '',
         duration_ms INTEGER NOT NULL DEFAULT 0,
@@ -509,6 +516,13 @@ export class Storage {
     }>;
     if (!aiCmdCols.some((c) => c.name === "reply_filled")) {
       this.db.exec("ALTER TABLE ai_commands ADD COLUMN reply_filled INTEGER NOT NULL DEFAULT 0;");
+    }
+    if (!aiCmdCols.some((c) => c.name === "completed_at")) {
+      // Older rows only recorded the last update. Keep that approximation once.
+      this.transaction(() => {
+        this.db.exec("ALTER TABLE ai_commands ADD COLUMN completed_at TEXT;");
+        this.db.exec("UPDATE ai_commands SET completed_at = updated_at WHERE status IN ('completed','committed')");
+      });
     }
     if (!aiCmdCols.some((c) => c.name === "task_mode")) {
       this.db.exec("ALTER TABLE ai_commands ADD COLUMN task_mode TEXT NOT NULL DEFAULT 'code';");
@@ -689,16 +703,14 @@ export class Storage {
   /** Only select the fields shown on the dashboard. Keep diffs, message bodies
    * and credentials out of the overview response, regardless of queue size. */
   getWorkbench(developer: boolean): Pick<Workbench, "counts" | "today" | "queue" | "recent"> {
-    const start = new Date();
-    start.setHours(0, 0, 0, 0);
-    const since = start.toISOString();
+    const since = startOfLocalDay();
     const count = (sql: string, ...params: string[]) =>
       Number(this.db.prepare(sql).get(...params)?.n ?? 0);
     const counts = { reply: 0, task: 0, command: 0, proposal: 0 };
     const today = {
       drafts: count("SELECT COUNT(*) n FROM copilot_drafts WHERE created_at >= ?", since),
       memories: count("SELECT COUNT(*) n FROM memories WHERE created_at >= ?", since),
-      completed: developer ? count("SELECT COUNT(*) n FROM ai_commands WHERE updated_at >= ? AND status IN ('completed','committed')", since) : 0,
+      completed: developer ? count("SELECT COUNT(*) n FROM ai_commands WHERE completed_at >= ?", since) : 0,
     };
     const queue: WorkItem[] = [];
     const recent: WorkItem[] = [];
@@ -727,9 +739,18 @@ export class Storage {
     return { counts, today, queue, recent: recent.slice(0,5) };
   }
 
-  listEvents(opts: { limit?: number; status?: string; search?: string } = {}): EventRecord[] {
+  listEvents(opts: { limit?: number; status?: string; search?: string; todayOnly?: boolean; id?: number } = {}): EventRecord[] {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
+
+    if (opts.todayOnly) {
+      clauses.push("created_at >= ?");
+      params.push(startOfLocalDay());
+    }
+    if (opts.id && Number.isSafeInteger(opts.id)) {
+      clauses.push("id = ?");
+      params.push(opts.id);
+    }
 
     if (opts.status && opts.status !== "all") {
       clauses.push("status = ?");
@@ -772,9 +793,7 @@ export class Storage {
   }
 
   getStats(): EventStats {
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const todayIso = startOfDay.toISOString();
+    const todayIso = startOfLocalDay();
 
     const totalRow = this.db
       .prepare("SELECT COUNT(*) AS cnt FROM events")
@@ -1090,7 +1109,14 @@ export class Storage {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
 
-    if (opts.status && opts.status !== "all") {
+    if (opts.status === "inbox") {
+      clauses.push("status IN ('pending', 'sending')");
+    } else if (opts.status === "outstanding") {
+      clauses.push("status IN ('pending', 'failed')");
+    } else if (opts.status === "today_drafts") {
+      clauses.push("created_at >= ?");
+      params.push(startOfLocalDay());
+    } else if (opts.status && opts.status !== "all") {
       clauses.push("status = ?");
       params.push(opts.status);
     }
@@ -1471,17 +1497,15 @@ export class Storage {
   }
 
   rebuildMemorySearchIndex(): number {
-    return this.transaction(() => {
-      this.db.exec("DELETE FROM memory_search_tokens");
-      const rows = this.db
-        .prepare("SELECT * FROM memories")
-        .all() as Array<Record<string, unknown>>;
-      for (const row of rows) {
-        this.syncMemorySearchTokens(this.mapMemoryRow(row));
-      }
-      this.setKv("memory_search_index_version", MEMORY_SEARCH_INDEX_VERSION);
-      return rows.length;
-    });
+    return this.transaction(() => this.rebuildMemoryIndexInTransaction());
+  }
+
+  private rebuildMemoryIndexInTransaction(): number {
+    this.db.exec("DELETE FROM memory_search_tokens");
+    const rows = this.db.prepare("SELECT * FROM memories").all() as Array<Record<string, unknown>>;
+    for (const row of rows) this.syncMemorySearchTokens(this.mapMemoryRow(row));
+    this.setKv("memory_search_index_version", MEMORY_SEARCH_INDEX_VERSION);
+    return rows.length;
   }
 
   private searchMemoryTokenScores(
@@ -1669,6 +1693,7 @@ export class Storage {
   listMemories(
     opts: {
       focusId?: number;
+      todayOnly?: boolean;
       category?: string;
       status?: string;
       contactName?: string;
@@ -1681,6 +1706,10 @@ export class Storage {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
 
+    if (opts.todayOnly) {
+      clauses.push("created_at >= ?");
+      params.push(startOfLocalDay());
+    }
     if (opts.category && opts.category !== "all") {
       clauses.push("category = ?");
       params.push(opts.category);
@@ -3326,7 +3355,7 @@ export class Storage {
           changed_files, diff_preview, action_plan, action_executed, action_user_note, action_execution_result,
           agent_session_id, turn_count, progress_log,
           commit_hash, pushed, reply_sent, reply_filled, card_message_id,
-          error_message, duration_ms, created_at, updated_at
+          error_message, duration_ms, created_at, updated_at, completed_at
         ) VALUES (
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?, ?, ?, ?,
@@ -3336,7 +3365,7 @@ export class Storage {
           ?, ?, ?, ?, ?, ?,
           ?, ?, ?,
           ?, ?, ?, ?, ?,
-          ?, ?, ?, ?
+          ?, ?, ?, ?, ?
         )
         `,
       )
@@ -3388,6 +3417,7 @@ export class Storage {
         input.durationMs,
         createdAt,
         updatedAt,
+        input.status === "completed" || input.status === "committed" ? updatedAt : null,
       );
     return {
       ...input,
@@ -3501,7 +3531,8 @@ export class Storage {
           card_message_id = ?,
           error_message = ?,
           duration_ms = ?,
-          updated_at = ?
+          updated_at = ?,
+          completed_at = CASE WHEN ? IN ('completed','committed') THEN COALESCE(completed_at, ?) ELSE NULL END
         WHERE id = ?
         `,
       )
@@ -3537,6 +3568,8 @@ export class Storage {
         next.errorMessage,
         next.durationMs,
         updatedAt,
+        next.status,
+        updatedAt,
         id,
       );
     return next;
@@ -3546,7 +3579,10 @@ export class Storage {
     const clauses: string[] = [];
     const params: (string | number)[] = [];
 
-    if (opts.status && opts.status !== "all") {
+    if (opts.status === "today_completed") {
+      clauses.push("completed_at >= ?");
+      params.push(startOfLocalDay());
+    } else if (opts.status && opts.status !== "all") {
       const statuses = AI_COMMAND_FILTERS.find((filter) => filter.status === opts.status)?.statuses ?? [opts.status];
       clauses.push(`status IN (${statuses.map(() => "?").join(", ")})`);
       params.push(...statuses);
@@ -3576,11 +3612,13 @@ export class Storage {
   getAiCommandCounts(search?: string): AiCommandCounts {
     const { where, params } = this.aiCommandFilter({ search });
     const rows = this.db
-      .prepare(`SELECT status, COUNT(*) AS cnt FROM ai_commands ${where} GROUP BY status`)
-      .all(...params) as Array<{ status: string; cnt: number }>;
+      .prepare(`SELECT status, COUNT(*) AS cnt, COUNT(CASE WHEN completed_at >= ? THEN 1 END) AS today
+        FROM ai_commands ${where} GROUP BY status`)
+      .all(startOfLocalDay(), ...params) as Array<{ status: string; cnt: number; today: number }>;
     const map = Object.fromEntries(rows.map((r) => [r.status, Number(r.cnt)]));
     const counts: AiCommandCounts = {
       total: rows.reduce((sum, row) => sum + row.cnt, 0),
+      todayCompleted: rows.reduce((sum, row) => sum + row.today, 0),
       running: 0, awaitingConfirm: 0, committed: 0, completed: 0, failed: 0, cancelled: 0, reverted: 0,
     };
     for (const { count, statuses } of AI_COMMAND_FILTERS) {
@@ -3637,12 +3675,16 @@ export class Storage {
       replySamples?: Array<Partial<Omit<ReplySampleRecord, "id">>>;
     },
     mode: "merge" | "replace" = "merge",
+    persistConfig?: () => void,
   ): {
     importedMemories: number;
     importedContacts: number;
     importedSamples: number;
   } {
-    const res = this.transaction(() => {
+    if (mode === "replace" && ![input.memories, input.contactProfiles, input.replySamples].every(Array.isArray)) {
+      throw new Error("覆盖恢复需要完整的记忆、联系人画像和回复样本列表。");
+    }
+    return this.transaction(() => {
       if (mode === "replace") {
         this.db.exec("DELETE FROM memories; DELETE FROM contact_profiles; DELETE FROM reply_samples;");
       }
@@ -3669,7 +3711,7 @@ export class Storage {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
-      for (const m of (input.memories ?? []).slice(0, 5000)) {
+      for (const m of input.memories ?? []) {
         const title = String(m.title ?? "").trim();
         if (!title) continue;
         const category =
@@ -3755,7 +3797,7 @@ export class Storage {
           updated_at = excluded.updated_at
         `,
       );
-      for (const c of (input.contactProfiles ?? []).slice(0, 2000)) {
+      for (const c of input.contactProfiles ?? []) {
         const contactName = String(c.contactName ?? "").trim();
         if (!contactName) continue;
         const now = new Date().toISOString();
@@ -3806,7 +3848,7 @@ export class Storage {
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
-      for (const s of (input.replySamples ?? []).slice(0, 5000)) {
+      for (const s of input.replySamples ?? []) {
         const finalReply = String(s.finalReply ?? "").trim();
         if (!finalReply) continue;
         const contactName = String(s.contactName ?? "").trim();
@@ -3831,11 +3873,12 @@ export class Storage {
         importedSamples += 1;
       }
 
+      // Replacing data, rebuilding the derived index and applying the config
+      // must commit together. No partially restored state on write failure.
+      if (mode === "replace" || importedMemories > 0) this.rebuildMemoryIndexInTransaction();
+      persistConfig?.();
       return { importedMemories, importedContacts, importedSamples };
     });
-
-    this.rebuildMemorySearchIndex();
-    return res;
   }
 
   /**

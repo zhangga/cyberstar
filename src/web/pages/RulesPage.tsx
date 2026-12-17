@@ -20,32 +20,36 @@ export function RulesPage({
   onReload: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
-  const [whitelistOnly, setWhitelistOnly] = useState(false);
-  const [whitelist, setWhitelist] = useState("");
-  const [blacklist, setBlacklist] = useState("");
-  const [urgentKeywords, setUrgentKeywords] = useState("");
-  const [mutedKeywords, setMutedKeywords] = useState("");
-  const [privacyMask, setPrivacyMask] = useState(false);
-  const [quietEnabled, setQuietEnabled] = useState(false);
-  const [quietStart, setQuietStart] = useState("23:00");
-  const [quietEnd, setQuietEnd] = useState("08:00");
-  const [dedupWindow, setDedupWindow] = useState(30);
   const [saving, setSaving] = useState(false);
-
-  useEffect(() => {
-    if (!config) return;
-    const f = config.filters;
-    setWhitelistOnly(f.whitelistOnly);
-    setWhitelist(f.whitelistSenders.join("\n"));
-    setBlacklist(f.blacklistSenders.join("\n"));
-    setUrgentKeywords(f.urgentKeywords.join("\n"));
-    setMutedKeywords(f.mutedKeywords.join("\n"));
-    setPrivacyMask(f.privacyMask);
-    setQuietEnabled(f.quietHoursEnabled);
-    setQuietStart(f.quietStart);
-    setQuietEnd(f.quietEnd);
-    setDedupWindow(f.dedupWindowSeconds);
-  }, [config]);
+  const f = config?.filters;
+  const saved = {
+    whitelistOnly: f?.whitelistOnly ?? false,
+    whitelist: f?.whitelistSenders.join("\n") ?? "",
+    blacklist: f?.blacklistSenders.join("\n") ?? "",
+    urgentKeywords: f?.urgentKeywords.join("\n") ?? "",
+    mutedKeywords: f?.mutedKeywords.join("\n") ?? "",
+    privacyMask: f?.privacyMask ?? false,
+    quietEnabled: f?.quietHoursEnabled ?? false,
+    quietStart: f?.quietStart ?? "23:00",
+    quietEnd: f?.quietEnd ?? "08:00",
+    dedupWindow: f?.dedupWindowSeconds ?? 30,
+  };
+  type Fields = typeof saved;
+  // Overlay edited fields only, so retrying a status refresh cannot overwrite
+  // the current draft or roll back unrelated server-side changes.
+  const [changes, setChanges] = useState<Partial<Fields>>({});
+  function edit<K extends keyof Fields>(key: K, value: Fields[K]) {
+    setChanges(previous => {
+      const next = { ...previous };
+      if (saved[key] === value) delete next[key];
+      else next[key] = value;
+      return next;
+    });
+  }
+  const values = { ...saved, ...changes };
+  const { whitelistOnly, whitelist, blacklist, urgentKeywords, mutedKeywords,
+    privacyMask, quietEnabled, quietStart, quietEnd, dedupWindow } = values;
+  const dirty = (Object.keys(changes) as (keyof Fields)[]).some(key => values[key] !== saved[key]);
 
   const ready = !!config;
   useEffect(() => {
@@ -59,18 +63,11 @@ export function RulesPage({
     return () => window.removeEventListener("hashchange", reveal);
   }, [ready]);
 
-  const f = config?.filters;
-  const dirty = f && (
-    whitelistOnly !== f.whitelistOnly || privacyMask !== f.privacyMask ||
-    quietEnabled !== f.quietHoursEnabled || quietStart !== f.quietStart || quietEnd !== f.quietEnd ||
-    dedupWindow !== f.dedupWindowSeconds ||
-    whitelist !== f.whitelistSenders.join("\n") || blacklist !== f.blacklistSenders.join("\n") ||
-    urgentKeywords !== f.urgentKeywords.join("\n") || mutedKeywords !== f.mutedKeywords.join("\n")
-  );
   const emptyWhitelist = whitelistOnly && !splitLines(whitelist).length;
 
   async function handleSave(e: FormEvent) {
     e.preventDefault();
+    if (!dirty || saving) return;
     setSaving(true);
     try {
       await api.updateConfig({
@@ -87,8 +84,10 @@ export function RulesPage({
           dedupWindowSeconds: Number(dedupWindow) || 0,
         },
       });
+      try { await onReload(); }
+      catch { throw new Error("规则已保存，但页面未能刷新。请重新加载后核对。"); }
+      setChanges({});
       onToast("过滤与隐私规则已保存并生效", "ok");
-      await onReload();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
     } finally {
@@ -116,7 +115,7 @@ export function RulesPage({
                 开启后仅转发白名单内的消息，黑名单优先拦截。
               </div>
             </div>
-            <Switch id="rule-only" label="仅转发白名单" checked={whitelistOnly} onChange={setWhitelistOnly} />
+            <Switch id="rule-only" label="仅转发白名单" checked={whitelistOnly} onChange={v => edit("whitelistOnly", v)} />
           </div>
 
           <div>
@@ -126,7 +125,7 @@ export function RulesPage({
             <textarea id="rule-allow"
               rows={4}
               value={whitelist}
-              onChange={(e) => setWhitelist(e.target.value)}
+              onChange={(e) => edit("whitelist", e.target.value)}
               placeholder={"老板\n妈妈\n核心项目群"}
               className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
             />
@@ -140,7 +139,7 @@ export function RulesPage({
             <textarea id="rule-deny"
               rows={4}
               value={blacklist}
-              onChange={(e) => setBlacklist(e.target.value)}
+              onChange={(e) => edit("blacklist", e.target.value)}
               placeholder={"外卖红包群\n订阅号消息"}
               className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
             />
@@ -157,7 +156,7 @@ export function RulesPage({
             <textarea id="rule-urgent"
               rows={3}
               value={urgentKeywords}
-              onChange={(e) => setUrgentKeywords(e.target.value)}
+              onChange={(e) => edit("urgentKeywords", e.target.value)}
               className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
             />
           </div>
@@ -169,7 +168,7 @@ export function RulesPage({
             <textarea id="rule-mute"
               rows={3}
               value={mutedKeywords}
-              onChange={(e) => setMutedKeywords(e.target.value)}
+              onChange={(e) => edit("mutedKeywords", e.target.value)}
               className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
             />
           </div>
@@ -181,7 +180,7 @@ export function RulesPage({
                 隐藏飞书通知卡片中的微信原文。本机仍保留原文，启用 AI 研判后可能读取消息内容。
               </div>
             </div>
-            <Switch id="rule-mask" label="隐私脱敏模式" checked={privacyMask} onChange={setPrivacyMask} />
+            <Switch id="rule-mask" label="隐私脱敏模式" checked={privacyMask} onChange={v => edit("privacyMask", v)} />
           </div>
 
           <div data-setting-row className="flex items-center justify-between gap-4 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950">
@@ -191,7 +190,7 @@ export function RulesPage({
                 {quietEnabled ? "夜间仅提醒白名单和允许转发的紧急消息。" : "可先保存时段，开启免打扰后生效。"}
               </div>
             </div>
-            <Switch id="rule-quiet" label="夜间免打扰时段" checked={quietEnabled} onChange={setQuietEnabled} />
+            <Switch id="rule-quiet" label="夜间免打扰时段" checked={quietEnabled} onChange={v => edit("quietEnabled", v)} />
           </div>
 
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
@@ -200,7 +199,7 @@ export function RulesPage({
               <input id="rule-start"
                 type="time" required
                 value={quietStart}
-                onChange={(e) => setQuietStart(e.target.value)}
+                onChange={(e) => edit("quietStart", e.target.value)}
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
@@ -209,7 +208,7 @@ export function RulesPage({
               <input id="rule-end"
                 type="time" required
                 value={quietEnd}
-                onChange={(e) => setQuietEnd(e.target.value)}
+                onChange={(e) => edit("quietEnd", e.target.value)}
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
@@ -220,7 +219,7 @@ export function RulesPage({
                 min={0}
                 max={86400}
                 value={dedupWindow}
-                onChange={(e) => setDedupWindow(Number(e.target.value))}
+                onChange={(e) => edit("dedupWindow", Number(e.target.value))}
                 className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-2.5 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
@@ -232,13 +231,19 @@ export function RulesPage({
         <span className="text-xs text-zinc-500 dark:text-zinc-400">
           {dirty ? "有未保存的调整，保存后生效。" : "已保存到当前设备。"}
         </span>
-        <button
-          type="submit"
-          disabled={!config || saving || !dirty}
-          className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-        >
-          {saving ? "保存中..." : "保存过滤规则"}
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {dirty && <button type="button" disabled={saving} onClick={() => setChanges({})}
+            className="rounded-lg border border-zinc-200 px-4 py-2 text-sm hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-800">
+            撤销修改
+          </button>}
+          <button
+            type="submit"
+            disabled={!config || saving || !dirty}
+            className="rounded-lg bg-blue-600 px-5 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+          >
+            {saving ? "保存中..." : "保存过滤规则"}
+          </button>
+        </div>
       </div>
     </form>
   );

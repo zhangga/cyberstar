@@ -1,7 +1,7 @@
 {
   "name": "promo",
   "version": "1.0.0",
-  "description": "My Remotion video",
+  "description": "CyberStar · 点亮你的星 / 56 s campaign",
   "repository": {},
   "license": "UNLICENSED",
   "engines": {
@@ -9,8 +9,10 @@
   },
   "private": true,
   "dependencies": {
+    "@remotion/bundler": "4.0.550",
     "@remotion/cli": "4.0.550",
     "@remotion/media": "4.0.550",
+    "@remotion/renderer": "4.0.550",
     "react": "19.3.1",
     "react-dom": "19.3.1",
     "remotion": "4.0.550"
@@ -25,6 +27,8 @@
   },
   "scripts": {
     "dev": "remotion studio",
+    "proof": "node finish.mjs --proof",
+    "finish": "node finish.mjs",
     "build": "remotion bundle",
     "upgrade": "remotion upgrade",
     "lint": "eslint src && tsc"

@@ -1277,6 +1277,7 @@ export class AiCommandRunner {
   private readonly repoLocks = new Map<string, Promise<void>>();
   private executionChain: Promise<void> = Promise.resolve();
   private externalChatSender: ExternalChatSenderFn | null = null;
+  private replyFillOnly: () => boolean = () => false;
   private userIdentityProvider: UserIdentityProviderFn | null = null;
 
   constructor(
@@ -1378,8 +1379,9 @@ export class AiCommandRunner {
     }
   }
 
-  setExternalChatSender(fn: ExternalChatSenderFn): void {
+  setExternalChatSender(fn: ExternalChatSenderFn, replyFillOnly?: () => boolean): void {
     this.externalChatSender = fn;
+    this.replyFillOnly = replyFillOnly ?? (() => false);
   }
 
   setUserIdentityProvider(fn: UserIdentityProviderFn): void {
@@ -1411,7 +1413,7 @@ export class AiCommandRunner {
 
   private async syncCard(cmd: AiCommandRecord, opts: { sendIfMissing?: boolean } = {}): Promise<AiCommandRecord> {
     if (!this.feishu.canSend()) return cmd;
-    const card = FeishuClient.buildAiCommandCard(cmd, this.configManager.config.feishu.domain);
+    const card = FeishuClient.buildAiCommandCard(cmd, this.configManager.config.feishu.domain, this.replyFillOnly());
 
     try {
       if (cmd.cardMessageId) {
@@ -2361,7 +2363,9 @@ export class AiCommandRunner {
     const aiCfg = this.configManager.config.ai;
     const cmdCfg = this.configManager.config.aiCommand;
     const timeoutSec = Math.max(45, cmdCfg.timeoutSeconds);
-    const fullCaps = cmdCfg.enableFullLocalCapabilities !== false;
+    // Planning uses the restricted temporary workspace, even when the user
+    // permits full local tools for an approved execution or a code task.
+    const fullCaps = opts.mode !== "plan" && cmdCfg.enableFullLocalCapabilities !== false;
     const auxTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), `cyberstar-agent-${opts.mode}-`));
     const workDir = opts.cwd && fs.existsSync(opts.cwd) ? opts.cwd : auxTmpDir;
     const validImages = (opts.imagePaths ?? [])
@@ -2489,13 +2493,7 @@ export class AiCommandRunner {
         useResumeId: string | undefined,
         promptText: string,
       ): Promise<{ code: number; text: string; sessionId: string; stderr: string; stdout: string }> => {
-        const agyMode = fullCaps
-          ? "auto"
-          : opts.mode === "plan"
-            ? "plan"
-            : opts.mode === "code"
-              ? "accept-edits"
-              : "auto";
+        const agyMode = opts.mode === "plan" ? "plan" : !fullCaps && opts.mode === "code" ? "accept-edits" : "auto";
         const args: string[] = [
           "--disable-slash-commands",
           "--mode",
@@ -2503,7 +2501,7 @@ export class AiCommandRunner {
           "--output-format",
           "json",
         ];
-        if (fullCaps && opts.mode !== "plan") {
+        if (fullCaps) {
           args.push("--dangerously-skip-permissions");
         }
         if (useResumeId) {
@@ -2949,12 +2947,19 @@ export class AiCommandRunner {
     throw new Error("执行轮次耗尽，未返回最终结论");
   }
 
+  private canRunAutonomously(source: AiCommandRecord["sourceChannel"]): boolean {
+    const { aiCommand, ui } = this.configManager.config;
+    return aiCommand.executionPolicy === "autonomous" && aiCommand.allowExternalActionExecution &&
+      !(source === "draft_card" && ui.mode === "standard");
+  }
+
   /**
    * Entry point for any detected /ai command (Feishu polling, WSClient event, Web Console, or Draft card).
    * Deduplicates by `feishuMessageId` and queues execution asynchronously so chat polling never stalls.
    */
   async enqueueCommand(input: IncomingAiCommandInput): Promise<AiCommandRecord | null> {
     const cmdCfg = this.configManager.config.aiCommand;
+    const requireConfirmation = !this.canRunAutonomously(input.sourceChannel);
     const parsed = parseAiCommandText(input.rawText, cmdCfg.prefix);
     if (!parsed.matched) return null;
 
@@ -3102,8 +3107,7 @@ export class AiCommandRunner {
     if (!input.dryRun) {
       this.scheduleExecution(record.id, {
         // A queued plan must not gain write access if settings change while it waits.
-        requireConfirmation: cmdCfg.executionPolicy === "confirm_before_write" ||
-          (input.sourceChannel === "draft_card" && this.configManager.config.ui.mode === "standard"),
+        requireConfirmation,
         candidates,
         linkedDraft: ctx.linkedDraft,
         linkedTask: ctx.linkedTask,
@@ -3121,7 +3125,7 @@ export class AiCommandRunner {
   private scheduleExecution(
     commandId: number,
     execCtx: {
-      requireConfirmation?: boolean;
+      requireConfirmation: boolean;
       candidates: LocalProjectRecord[];
       linkedDraft: CopilotDraftRecord | null;
       linkedTask: AiCommandRecord | null;
@@ -3147,7 +3151,7 @@ export class AiCommandRunner {
   private async executeQueuedCommand(
     commandId: number,
     execCtx: {
-      requireConfirmation?: boolean;
+      requireConfirmation: boolean;
       candidates: LocalProjectRecord[];
       linkedDraft: CopilotDraftRecord | null;
       linkedTask: AiCommandRecord | null;
@@ -3401,7 +3405,7 @@ export class AiCommandRunner {
   private async executeActionPlanCommand(
     initialCmd: AiCommandRecord,
     execCtx: {
-      requireConfirmation?: boolean;
+      requireConfirmation: boolean;
       linkedDraft: CopilotDraftRecord | null;
       linkedTask: AiCommandRecord | null;
       recentMessages?: Array<{ senderName: string; text: string; isSelf?: boolean }>;
@@ -3430,10 +3434,6 @@ export class AiCommandRunner {
       return;
     }
 
-    const isAutonomous =
-      !execCtx.requireConfirmation &&
-      !(cmd.sourceChannel === "draft_card" && this.configManager.config.ui.mode === "standard") &&
-      cmdCfg.executionPolicy === "autonomous" && cmdCfg.allowExternalActionExecution;
     const ctrl = new AbortController();
     this.activeControllers.set(commandId, ctrl);
     const reporter = this.createProgressReporter(commandId, execCtx.sendCard);
@@ -3449,7 +3449,7 @@ export class AiCommandRunner {
       if (execCtx.sendCard) await this.syncCard(cmd);
       this.emitUpdated("updated", cmd);
 
-      if (isAutonomous) {
+      if (!execCtx.requireConfirmation && this.canRunAutonomously(cmd.sourceChannel)) {
         const prompt = this.buildActionAutonomousPrompt({
           cmd,
           linkedDraft: execCtx.linkedDraft,
@@ -3584,10 +3584,13 @@ export class AiCommandRunner {
    */
   async executeConfirmedAction(
     commandId: number,
-    opts: { userNote?: string; skipPatchCard?: boolean } = {},
+    opts: { userNote?: string; skipPatchCard?: boolean; expectedTurn?: number } = {},
   ): Promise<AiCommandRecord> {
     const initial = this.storage.getAiCommand(commandId);
     if (!initial) throw new Error(`任务 #${commandId} 不存在`);
+    if (opts.expectedTurn !== undefined && initial.turnCount !== opts.expectedTurn) {
+      throw new Error("方案已更新，请重新核对后再确认写入");
+    }
     if (initial.taskMode !== "action") {
       throw new Error(`任务 #${commandId} 不是外部动作执行任务`);
     }
@@ -3631,6 +3634,9 @@ export class AiCommandRunner {
         status: "executing",
         engine: engineSpec.engine,
         actionUserNote: userNote,
+        suggestedChatReply: "",
+        replySent: false,
+        replyFilled: false,
         progressLog: "",
         turnCount: nextTurn,
         errorMessage: "",
@@ -3698,7 +3704,7 @@ export class AiCommandRunner {
         actionExecutionResult: combinedResult,
         summary: execOut.summary || cmd.summary,
         verification: execOut.verification || cmd.verification,
-        ...(execOut.suggestedChatReply ? { suggestedChatReply: execOut.suggestedChatReply } : {}),
+        suggestedChatReply: execOut.suggestedChatReply,
         ...(cliRes.sessionId ? { agentSessionId: cliRes.sessionId } : {}),
         progressLog: reporter.getLog(),
         errorMessage: "",
@@ -3762,6 +3768,9 @@ export class AiCommandRunner {
 
     const wasAwaitingActionConfirm =
       old.taskMode === "action" && old.status === "awaiting_confirm";
+    // A clarification or an edit to an unapproved plan is not an approval.
+    const requireConfirmation = wasAwaitingActionConfirm ||
+      Boolean(old.actionPlan && !old.actionExecuted) || !this.canRunAutonomously(old.sourceChannel);
     const nextTurn = Math.max(1, old.turnCount) + 1;
     const queued = this.storage.updateAiCommand(commandId, {
       status: "queued",
@@ -3770,7 +3779,12 @@ export class AiCommandRunner {
       turnCount: nextTurn,
       replyFilled: false,
       replySent: false,
-      ...(wasAwaitingActionConfirm && cleanText ? { actionUserNote: cleanText } : {}),
+      suggestedChatReply: "",
+      // The previous result remains available to the agent through followUpCtx.
+      // Do not expose it as a new execution, a new commit or a reply candidate.
+      ...(old.taskMode === "action"
+        ? { actionPlan: null, actionExecuted: false, actionExecutionResult: "", actionUserNote: wasAwaitingActionConfirm ? cleanText : "" }
+        : { commitHash: "", pushed: false }),
     })!;
 
     const sendCard =
@@ -3780,7 +3794,7 @@ export class AiCommandRunner {
 
     const followUpCtx = {
       followUpText: cleanText,
-      wasAwaitingActionConfirm,
+      requireConfirmation,
       prevStatus: old.status,
       prevSummary: old.summary,
       prevAnalysis: old.analysis,
@@ -3804,7 +3818,7 @@ export class AiCommandRunner {
     commandId: number,
     ctx: {
       followUpText: string;
-      wasAwaitingActionConfirm: boolean;
+      requireConfirmation: boolean;
       prevStatus: AiCommandRecord["status"];
       prevSummary: string;
       prevAnalysis: string;
@@ -3837,8 +3851,7 @@ export class AiCommandRunner {
           );
         }
 
-        const runAutonomous =
-          cmdCfg.executionPolicy === "autonomous" && cmdCfg.allowExternalActionExecution;
+        const canResume = Boolean(cmd.agentSessionId && cmd.engine === engineSpec.engine);
         cmd =
           this.storage.updateAiCommand(commandId, {
             status: "running",
@@ -3849,7 +3862,7 @@ export class AiCommandRunner {
         if (ctx.sendCard) await this.syncCard(cmd);
         this.emitUpdated("updated", cmd);
 
-        const canResume = Boolean(cmd.agentSessionId && cmd.engine === engineSpec.engine);
+        const runAutonomous = !ctx.requireConfirmation && this.canRunAutonomously(cmd.sourceChannel);
         const { resumePrompt, fallbackPrompt } = this.buildActionFollowUpPrompts({
           cmd,
           followUpText: ctx.followUpText,
@@ -3902,7 +3915,7 @@ export class AiCommandRunner {
               actionPlan: null,
               actionExecuted: execOut.ok,
               actionExecutionResult: combinedResult,
-              ...(execOut.suggestedChatReply ? { suggestedChatReply: execOut.suggestedChatReply } : {}),
+              suggestedChatReply: execOut.suggestedChatReply,
               ...(cliRes.sessionId ? { agentSessionId: cliRes.sessionId } : {}),
               progressLog: reporter.getLog(),
               errorMessage: execOut.ok ? "" : execOut.summary || "追问执行未完全成功",
@@ -3918,8 +3931,8 @@ export class AiCommandRunner {
               analysis: planOut.analysis,
               verification: planOut.verification || cmd.verification,
               actionPlan: needsConfirm ? planOut.actionPlan : null,
-              actionExecuted: needsConfirm ? false : cmd.actionExecuted,
-              ...(planOut.suggestedChatReply ? { suggestedChatReply: planOut.suggestedChatReply } : {}),
+              actionExecuted: false,
+              suggestedChatReply: planOut.suggestedChatReply,
               ...(cliRes.sessionId ? { agentSessionId: cliRes.sessionId } : {}),
               progressLog: reporter.getLog(),
               errorMessage: "",
@@ -4064,7 +4077,7 @@ export class AiCommandRunner {
           analysis: agentOut.analysis,
           verification: agentOut.verification || cmd.verification,
           commitMessage: hasChanges ? defaultCommitMsg : "",
-          ...(agentOut.suggestedChatReply ? { suggestedChatReply: agentOut.suggestedChatReply } : {}),
+          suggestedChatReply: agentOut.suggestedChatReply,
           changedFiles: winningDiff.changedFiles,
           diffPreview: winningDiff.diffPreview,
           ...(capturedSessionId ? { agentSessionId: capturedSessionId } : {}),
@@ -4108,7 +4121,8 @@ export class AiCommandRunner {
       old.status === "running" ||
       old.status === "queued" ||
       old.status === "committing" ||
-      old.status === "executing"
+      old.status === "executing" ||
+      this.inFlightReplies.has(commandId)
     ) {
       throw new Error(`任务 #${commandId} 正在执行中`);
     }
@@ -4120,6 +4134,10 @@ export class AiCommandRunner {
     const reset = this.storage.updateAiCommand(commandId, {
       taskMode: "action",
       status: "queued",
+      turnCount: old.turnCount + 1,
+      suggestedChatReply: "",
+      replyFilled: false,
+      replySent: false,
       errorMessage: "",
       summary: "",
       analysis: "",
@@ -4134,6 +4152,7 @@ export class AiCommandRunner {
     this.emitUpdated("updated", reset);
 
     this.scheduleExecution(commandId, {
+      requireConfirmation: true,
       candidates: [],
       linkedDraft,
       linkedTask: null,
@@ -4177,7 +4196,8 @@ export class AiCommandRunner {
       old.status === "running" ||
       old.status === "queued" ||
       old.status === "committing" ||
-      old.status === "executing"
+      old.status === "executing" ||
+      this.inFlightReplies.has(commandId)
     ) {
       throw new Error(`任务 #${commandId} 正在执行中`);
     }
@@ -4205,7 +4225,10 @@ export class AiCommandRunner {
       actionExecuted: false,
       actionExecutionResult: "",
       agentSessionId: "",
-      turnCount: 1,
+      turnCount: old.turnCount + 1,
+      suggestedChatReply: "",
+      replyFilled: false,
+      replySent: false,
       progressLog: "",
       commitHash: "",
       pushed: false,
@@ -4214,6 +4237,7 @@ export class AiCommandRunner {
     this.emitUpdated("updated", reset);
 
     this.scheduleExecution(commandId, {
+      requireConfirmation: true,
       candidates,
       linkedDraft,
       linkedTask: null,
@@ -4561,10 +4585,16 @@ export class AiCommandRunner {
   async notifyLinkedChat(
     commandId: number,
     customText?: string,
-    opts: { skipPatchCard?: boolean } = {},
+    opts: { skipPatchCard?: boolean; expectedTurn?: number; expectedDelivery?: "send" | "fill_only" } = {},
   ): Promise<AiCommandRecord> {
     const cmd = this.storage.getAiCommand(commandId);
     if (!cmd) throw new Error(`任务 #${commandId} 不存在`);
+    if (opts.expectedTurn !== undefined && cmd.turnCount !== opts.expectedTurn) {
+      throw new Error("任务已进入新一轮，请核对最新结果后再同步");
+    }
+    if (opts.expectedDelivery !== undefined && opts.expectedDelivery !== (this.replyFillOnly() ? "fill_only" : "send")) {
+      throw new Error("发送方式已变更，请刷新任务并重新确认");
+    }
     if (!cmd.linkedChatId) {
       throw new Error("该任务未关联外部飞书会话，无需同步发送");
     }

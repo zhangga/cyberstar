@@ -4,9 +4,10 @@ import {
   MessageSquare, Search, Send, SlidersHorizontal, Sparkles, Upload, Users, X,
 } from "lucide-react";
 import type {
-  AIConfig, AIProvider, CyberStarBackupPayload, FeishuConfig, FeishuDomain, OverviewResponse,
+  AIConfig, AIProvider, FeishuConfig, FeishuDomain, OverviewResponse,
   ReasoningEffort, ReceiveIdType, SafeAppConfig, UiMode,
 } from "../../shared/schemas.js";
+import { parseBackup, preservedConnections, type BackupInput } from "../../shared/backup.js";
 import { api } from "../lib/api";
 import { focusSetting, searchSettings } from "../lib/settingsSearch";
 import { Switch } from "../components/Badge";
@@ -136,6 +137,31 @@ function useSection<T extends object>(saved: T | undefined) {
   return { value: draft ?? saved, dirty: draft !== null, edit, reset, result, setResult, fail };
 }
 
+function useFeishuSettings(saved?: FeishuConfig) {
+  const form = useSection(saved);
+  const [others, setOthers] = useState<Partial<Record<ReceiveIdType, string>>>({});
+  const pending = Object.keys(others) as ReceiveIdType[];
+  function selectRecipient(type: ReceiveIdType, value?: string) {
+    if (!form.value || !saved) return;
+    const { receiveIdType: current, receiveId } = form.value;
+    const original = (id: ReceiveIdType) => id === saved.receiveIdType ? saved.receiveId : "";
+    const drafts = { ...others };
+    if (receiveId !== original(current)) drafts[current] = receiveId;
+    else delete drafts[current];
+    form.edit({ receiveIdType: type, receiveId: value ?? drafts[type] ?? original(type) });
+    delete drafts[type];
+    setOthers(drafts);
+  }
+  function reset() { form.reset(); setOthers({}); }
+  return { ...form, selectRecipient, pending, reset, finishSave: form.reset, dirty: form.dirty || pending.length > 0 };
+}
+
+function connectionNotice(keys: Array<"feishu" | "ai"> = []) {
+  if (!keys.length) return "";
+  const names = keys.map(k => k === "feishu" ? "飞书" : "AI").join("、");
+  return `\n备份的应用或服务地址与本机不一致。为避免误用密钥，保留本机的${names}配置。`;
+}
+
 type AIProfile = Omit<AIConfig, "enabled" | "provider" | "systemPrompt">;
 const providerNames: Record<AIProvider, string> = {
   openai: "OpenAI 兼容 API", agy_cli: "本地 Antigravity CLI", codex_cli: "本地 Codex CLI",
@@ -210,13 +236,15 @@ export function SettingsPage({
   const [lookupMobile, setLookupMobile] = useState("");
   const [chats, setChats] = useState<Array<{ chatId: string; name: string }>>([]);
   const [aiModels, setAiModels] = useState<string[]>([]);
-  const fs = useSection<FeishuConfig>(config?.feishu);
+  const fs = useFeishuSettings(config?.feishu);
+  const [secretChanged, setSecretChanged] = useState(false);
+  const secretBound = useRef(false);
   const ai = useAISettings(config?.ai);
   const probe = useRef<AbortController | null>(null);
   const [elapsed, setElapsed] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
   const [restoreMode, setRestoreMode] = useState<"merge" | "replace">("merge");
-  const [pendingBackup, setPendingBackup] = useState<CyberStarBackupPayload | null>(null);
+  const [pendingBackup, setPendingBackup] = useState<BackupInput | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const uiMode: UiMode = config?.ui?.mode ?? "developer";
 
@@ -255,6 +283,11 @@ export function SettingsPage({
     }
   }
 
+  async function refreshAfterWrite(message = "配置已保存") {
+    try { await onReload(); }
+    catch { throw new Error(message + "，但页面未能刷新。请重新加载后核对。"); }
+  }
+
   async function handleSwitchUiMode(nextMode: UiMode) {
     const pause = nextMode === "standard" && disableDevelopment;
     if (nextMode === uiMode && !pause) return;
@@ -268,7 +301,7 @@ export function SettingsPage({
         } : {}),
       });
       setDisableDevelopment(false);
-      await onReload();
+      await refreshAfterWrite("模式已切换");
       onToast(pause ? "已关闭 /ai 监听、工程自动排查和工程注入" : "已切换界面模式，后台设置保持不变", "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -306,22 +339,19 @@ export function SettingsPage({
   async function handlePickBackupFile(e: ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     e.target.value = "";
-    if (!file) return;
+    if (!file || changed) return;
+    setBusy("backup-read");
     try {
-      const text = await file.text();
-      const parsed = JSON.parse(text) as Partial<CyberStarBackupPayload>;
-      if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1) {
-        onToast("无法识别的备份文件（需要 CyberStar v1 备份 JSON）", "err");
-        return;
-      }
-      setPendingBackup(parsed as CyberStarBackupPayload);
-    } catch {
-      onToast("备份文件不是有效的 JSON 格式", "err");
+      setPendingBackup(parseBackup(JSON.parse(await file.text()), restoreMode));
+    } catch (err) {
+      onToast(err instanceof SyntaxError ? "备份文件不是有效的 JSON 格式" : err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      setBusy(null);
     }
   }
 
   async function handleConfirmRestore() {
-    if (!pendingBackup) return;
+    if (!pendingBackup || changed) return;
     setBusy("backup-restore");
     try {
       const res = await api.restoreBackup({
@@ -330,13 +360,14 @@ export function SettingsPage({
         restoreConfig: true,
       });
       fs.reset();
+      setSecretChanged(false);
       ai.reset();
       setAiModels([]);
       setChats([]);
       setPendingBackup(null);
-      await onReload();
+      await refreshAfterWrite("备份已导入");
       onToast(
-        `恢复完成（${res.mode === "replace" ? "覆盖" : "合并"}）：导入 ${res.importedMemories} 条记忆、${res.importedContacts} 个联系人、${res.importedSamples} 条样本`,
+        `恢复完成（${res.mode === "replace" ? "覆盖" : "合并"}）：导入 ${res.importedMemories} 条记忆、${res.importedContacts} 个联系人、${res.importedSamples} 条样本` + connectionNotice(res.preservedConnections),
         "ok",
       );
     } catch (err) {
@@ -367,7 +398,12 @@ export function SettingsPage({
 
   function changeApplication(patch: Partial<FeishuConfig>) {
     setChats([]);
-    fs.edit({ ...patch, appSecret: "" });
+    // A secret pasted before the first App ID is not bound yet. After the
+    // ID is entered, never reuse that secret with another app or platform.
+    if (appSecret && (patch.domain || secretBound.current)) {
+      setSecretChanged(true);
+      fs.edit({ ...patch, appSecret: "" });
+    } else fs.edit(patch);
   }
 
   async function feishuAction(action: "save" | "verify" | "send") {
@@ -386,8 +422,9 @@ export function SettingsPage({
     try {
       if (action === "save") {
         await api.updateConfig({ feishu });
-        await onReload();
-        fs.reset();
+        await refreshAfterWrite();
+        fs.finishSave();
+        setSecretChanged(false);
         const missing = !feishu.appSecret && !savedSecret ? "请补充应用凭证后再次保存。"
           : !feishu.receiveId ? "请补充接收目标后再次保存。" : "";
         fs.setResult({ ok: true, text: "已保存飞书配置。" + missing });
@@ -420,7 +457,7 @@ export function SettingsPage({
       } else {
         const res = await api.lookupFeishuUser({ email: lookupEmail.trim(), mobile: lookupMobile.trim() });
         if (!res.ok || !res.openId) throw new Error(res.error || "未找到对应的飞书用户");
-        fs.edit({ receiveId: res.openId, receiveIdType: "open_id" });
+        fs.selectRecipient("open_id", res.openId);
         fs.setResult({ ok: true, text: "已填入个人 open_id，请核对后保存。" });
       }
     } catch (err) {
@@ -456,7 +493,7 @@ export function SettingsPage({
     try {
       if (action === "save") {
         await api.updateConfig({ ai: { ...request, enabled, systemPrompt: systemPrompt.trim() } });
-        await onReload();
+        await refreshAfterWrite();
         ai.finishSave();
         setAiModels([]);
         ai.setResult({ ok: true, text: enabled ? "已保存并启用 AI 配置。" : "已保存配置，AI 当前关闭。" });
@@ -513,6 +550,11 @@ export function SettingsPage({
             </span>
           </header>
           <p className={hint}>通过机器人接收提醒。凭证验证和测试发送均使用当前填写的内容，不会自动保存。</p>
+          {/* The lookup controls below have their own form owner so Enter never saves configuration. */}
+          <form id="lookup-person" onSubmit={e => {
+            e.preventDefault();
+            if (!locked && lookupReady && (lookupEmail.trim() || lookupMobile.trim())) void lookup(false);
+          }} />
           <form className="mt-5" onSubmit={e => { e.preventDefault(); void feishuAction("save"); }}>
             <fieldset disabled={locked} className="min-w-0 space-y-4">
               <div className="grid gap-4 md:grid-cols-3">
@@ -526,20 +568,29 @@ export function SettingsPage({
                 <div>
                   <label className={label} htmlFor="app-id">App ID</label>
                   <input className={field} id="app-id" value={appId} placeholder="cli_xxxxxxxxxxxxxxxx" required={needsSecret || !!appSecret}
+                    onBlur={() => { if (appSecret && feishu.appId) secretBound.current = true; }}
                     onChange={e => changeApplication({ appId: e.target.value })} />
                 </div>
                 <div>
                   <label className={label} htmlFor="app-secret">App Secret</label>
                   <input className={field} id="app-secret" type="password" autoComplete="new-password" value={appSecret}
                     placeholder={savedSecret ? `已保存 ${config.feishu.appSecretPreview}，留空保留` : "输入对应的应用密钥"} required={needsSecret}
-                    onChange={e => { fs.edit({ appSecret: e.target.value }); setChats([]); }} />
+                    onChange={e => {
+                      secretBound.current = !!feishu.appId;
+                      setSecretChanged(false);
+                      fs.edit({ appSecret: e.target.value });
+                      setChats([]);
+                    }} />
                 </div>
               </div>
+              {(secretChanged || needsSecret) && !savedSecret && !appSecret && (
+                <p role="status" className="text-sm text-amber-700 dark:text-amber-300">应用或平台已切换，请重新填写对应的 App Secret。</p>
+              )}
               <div className="grid gap-4 md:grid-cols-3">
                 <div>
                   <label className={label} htmlFor="recipient-type">接收目标类型</label>
                   <select className={field} id="recipient-type" value={receiveIdType}
-                    onChange={e => fs.edit({ receiveIdType: e.target.value as ReceiveIdType, receiveId: "" })}>
+                    onChange={e => fs.selectRecipient(e.target.value as ReceiveIdType)}>
                     {Object.entries(recipientNames).map(([value, name]) => <option key={value} value={value}>{name}</option>)}
                   </select>
                 </div>
@@ -550,13 +601,18 @@ export function SettingsPage({
                 </div>
               </div>
 
+              {fs.pending.length > 0 && (
+                <p role="status" className="text-sm text-amber-700 dark:text-amber-300">
+                  {fs.pending.map(type => recipientNames[type]).join("、")} 有未保存的目标。保存仅应用当前类型，其他草稿会保留到离开设置页。
+                </p>
+              )}
               <details className="rounded-lg bg-zinc-50 p-3 text-sm dark:bg-zinc-950">
                 <summary className="cursor-pointer font-medium">查询个人或群聊 ID</summary>
                 <p className={`mt-2 ${hint}`}>查询使用已保存的应用凭证。{!lookupReady && "请先保存当前应用凭证，接收目标可暂时留空。"}</p>
                 <div className="mt-3 grid gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)_auto]">
-                  <input id="lookup-email" value={lookupEmail} onChange={e => setLookupEmail(e.target.value)} aria-label="飞书邮箱" placeholder="飞书邮箱" className={field} />
-                  <input id="lookup-phone" value={lookupMobile} onChange={e => setLookupMobile(e.target.value)} aria-label="手机号" placeholder="或手机号" className={field} />
-                  <button type="button" className={secondary} disabled={!lookupReady || !(lookupEmail.trim() || lookupMobile.trim())} onClick={() => void lookup(false)}>
+                  <input id="lookup-email" form="lookup-person" value={lookupEmail} onChange={e => setLookupEmail(e.target.value)} aria-label="飞书邮箱" placeholder="飞书邮箱" className={field} />
+                  <input id="lookup-phone" form="lookup-person" value={lookupMobile} onChange={e => setLookupMobile(e.target.value)} aria-label="手机号" placeholder="或手机号" className={field} />
+                  <button type="submit" form="lookup-person" className={secondary} disabled={!lookupReady || !(lookupEmail.trim() || lookupMobile.trim())}>
                     <Search className="h-4 w-4" />查询个人
                   </button>
                 </div>
@@ -565,8 +621,8 @@ export function SettingsPage({
                     <Users className="h-4 w-4" />拉取群聊列表
                   </button>
                   {chats.length > 0 && (
-                    <select aria-label="机器人所在群聊" className={`${field} max-w-full flex-1`} defaultValue="" onChange={e => {
-                      if (e.target.value) fs.edit({ receiveIdType: "chat_id", receiveId: e.target.value });
+                    <select aria-label="机器人所在群聊" className={`${field} max-w-full flex-1`} value={receiveIdType === "chat_id" ? receiveId : ""} onChange={e => {
+                      if (e.target.value) fs.selectRecipient("chat_id", e.target.value);
                     }}>
                       <option value="">选择群聊</option>
                       {chats.map(c => <option key={c.chatId} value={c.chatId}>{c.name} ({c.chatId})</option>)}
@@ -585,7 +641,11 @@ export function SettingsPage({
                 }}>
                   <Send className="h-4 w-4" />发送测试卡片
                 </button>
-                {fs.dirty && <button type="button" className={secondary} onClick={fs.reset}>撤销修改</button>}
+                {fs.dirty && <button type="button" className={secondary} onClick={() => {
+                  fs.reset();
+                  setSecretChanged(false);
+                  setChats([]);
+                }}>{fs.pending.length ? "撤销全部飞书修改" : "撤销修改"}</button>}
               </div>
             </fieldset>
           </form>
@@ -805,8 +865,8 @@ export function SettingsPage({
             ? `备份时间：${pendingBackup.exportedAt || "未知"}\n包含：${pendingBackup.memories?.length ?? 0} 条记忆、${pendingBackup.contactProfiles?.length ?? 0} 个联系人画像、${pendingBackup.replySamples?.length ?? 0} 条风格样本。\n${
                 restoreMode === "replace"
                   ? "覆盖模式将先清空本机现有记忆、联系人与样本，再导入备份（本机已保存的密钥不受影响）。"
-                  : "合并模式将保留本机现有数据并自动去重，同时恢复规则与非密钥配置。"
-              }`
+                  : "合并模式将合并记忆与样本。同名同会话的联系人画像可能更新。"
+              }${pendingBackup.config ? "\n将同时恢复备份中的规则和非密钥配置。" + connectionNotice(preservedConnections(config, pendingBackup.config)) : ""}`
             : ""
         }
         confirmLabel={restoreMode === "replace" ? "确认覆盖恢复" : "确认合并导入"}

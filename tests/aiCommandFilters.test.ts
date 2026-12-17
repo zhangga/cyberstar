@@ -43,7 +43,7 @@ describe("AI command status filters", () => {
   it("partitions all statuses and preserves every exact status query", async () => {
     const { counts } = await list();
     expect(counts).toEqual({
-      total: 10, running: 4, awaitingConfirm: 1, completed: 1, committed: 1, cancelled: 1, reverted: 1, failed: 1,
+      total: 10, todayCompleted: 2, running: 4, awaitingConfirm: 1, completed: 1, committed: 1, cancelled: 1, reverted: 1, failed: 1,
     });
     const statuses: string[] = [];
     for (const filter of AI_COMMAND_FILTERS) {
@@ -63,7 +63,7 @@ describe("AI command status filters", () => {
     expect(limited.items).toHaveLength(1);
     expect(limited.totalAll).toBe(10);
     expect(limited.counts).toEqual({
-      total: 2, running: 1, awaitingConfirm: 0, completed: 0, committed: 0, cancelled: 0, reverted: 0, failed: 1,
+      total: 2, todayCompleted: 0, running: 1, awaitingConfirm: 0, completed: 0, committed: 0, cancelled: 0, reverted: 0, failed: 1,
     });
     const active = await list({ search, status: "active" });
     expect(active.counts).toEqual(limited.counts);

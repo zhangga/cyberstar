@@ -55,7 +55,11 @@ const ENGINE_LABELS: Record<AiCommandEngine, string> = {
   openai_tools: "OpenAI API + 本地工具",
 };
 
-const filters = [{ status: "all", count: "total" }, ...AI_COMMAND_FILTERS] as const;
+const filters = [
+  { status: "all", count: "total" },
+  ...AI_COMMAND_FILTERS,
+  { status: "today_completed", count: "todayCompleted" },
+] as const;
 const sections = [
   { id: "history", label: "任务记录", Icon: ListChecks },
   { id: "new", label: "新建任务", Icon: Plus },
@@ -68,7 +72,8 @@ function getLocation() {
   const section = field ? "config" : sections.find((tab) => tab.id === hash)?.id ?? "history";
   const commandId = /^command-\d+$/.test(hash) ? Number(hash.slice(8)) : null;
   const statusFilter =
-    hash === "pending" ? "awaiting_confirm" : hash === "active" || Object.hasOwn(STATUS_META, hash) ? hash : "all";
+    hash === "today-completed" ? "today_completed" :
+      hash === "pending" ? "awaiting_confirm" : hash === "active" || Object.hasOwn(STATUS_META, hash) ? hash : "all";
   return { section, statusFilter, commandId, field };
 }
 
@@ -79,29 +84,55 @@ function replyFor(cmd: AiCommandRecord) {
   );
 }
 
-function clearEdit(id: number) {
-  return (prev: Record<number, string>) => {
-    const next = { ...prev };
-    delete next[id];
-    return next;
-  };
+type EditField = "commit" | "action" | "reply" | "followup";
+type TaskEdit = { turn: number } & Partial<Record<EditField, string>>;
+type TaskEdits = Record<number, TaskEdit>;
+
+function taskEdit(edits: TaskEdits, cmd: AiCommandRecord) {
+  const edit = edits[cmd.id];
+  return edit?.turn === cmd.turnCount ? edit : undefined;
+}
+
+// Filtering out a task must not discard its edits. Only a newer turn or an
+// operation which has settled the edited field can invalidate that field.
+function reconcileEdits(prev: TaskEdits, items: AiCommandRecord[]): TaskEdits {
+  if (!Object.keys(prev).length) return prev;
+  const next = { ...prev };
+  for (const cmd of items) {
+    const edit = taskEdit(prev, cmd);
+    if (!edit || cmd.status === "reverted") {
+      delete next[cmd.id];
+      continue;
+    }
+    const kept = { ...edit };
+    if (cmd.status !== "awaiting_confirm" && cmd.status !== "committing") {
+      delete kept.commit;
+      delete kept.action;
+    }
+    if (cmd.replySent || cmd.replyFilled) delete kept.reply;
+    if (Object.keys(kept).length === 1) delete next[cmd.id];
+    else next[cmd.id] = kept;
+  }
+  return next;
 }
 
 export function AiCommandPage({
   config,
   refreshSignal,
   contextSignal = 0,
+  onConfigSaved,
   onReloadApp,
   onToast,
 }: {
-  config: SafeAppConfig | null;
+  config: SafeAppConfig;
   refreshSignal: number;
   contextSignal?: number;
+  onConfigSaved: (saved: SafeAppConfig) => void;
   onReloadApp: () => Promise<void>;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [commands, setCommands] = useState<AiCommandRecord[]>([]);
-  const [results, setResults] = useState<{ counts: AiCommandCounts; totalAll: number; query: string }>();
+  const [results, setResults] = useState<{ counts: AiCommandCounts; totalAll: number; query: string; replyFillOnly: boolean }>();
   const [projects, setProjects] = useState<LocalProjectRecord[]>([]);
   const [recentDrafts, setRecentDrafts] = useState<CopilotDraftRecord[]>([]);
   const [route, setLocation] = useState(getLocation);
@@ -110,7 +141,7 @@ export function AiCommandPage({
   const [query, setQuery] = useState("");
   const [loadedKey, setLoadedKey] = useState("");
   const [loadError, setLoadError] = useState("");
-  const [configDirty, setConfigDirty] = useState(false);
+  const [policyChanges, setPolicyChanges] = useState<Partial<SafeAppConfig["aiCommand"]>>({});
   const [contextRefresh, setContextRefresh] = useState(0);
   const revision = useRef(0);
   const loadKey = JSON.stringify([statusFilter, commandId, query]);
@@ -119,10 +150,23 @@ export function AiCommandPage({
   const selectedFilter = filters.find(filter => filter.status === statusFilter);
   const selectedCount = selectedFilter && counts ? counts[selectedFilter.count] : undefined;
   const [expandedDiff, setExpandedDiff] = useState<Record<number, boolean>>({});
-  const [commitMsgMap, setCommitMsgMap] = useState<Record<number, string>>({});
-  const [actionNoteMap, setActionNoteMap] = useState<Record<number, string>>({});
-  const [replyTextMap, setReplyTextMap] = useState<Record<number, string>>({});
-  const [followupTextMap, setFollowupTextMap] = useState<Record<number, string>>({});
+  const [edits, setEdits] = useState<TaskEdits>({});
+  const [notify, setNotify] = useState<{ cmd: AiCommandRecord; text: string; fillOnly: boolean } | null>(null);
+  function editTask(cmd: AiCommandRecord, key: EditField, value: string, initial = "") {
+    setEdits(prev => {
+      const next = { ...prev };
+      const edit: TaskEdit = { turn: cmd.turnCount, ...taskEdit(prev, cmd) };
+      if (value === initial) delete edit[key];
+      else edit[key] = value;
+      if (Object.keys(edit).length === 1) delete next[cmd.id];
+      else next[cmd.id] = edit;
+      return next;
+    });
+  }
+
+  function acceptTaskUpdate(item: AiCommandRecord) {
+    setEdits(prev => reconcileEdits(prev, [item]));
+  }
   const [busy, setBusy] = useState<string | null>(null);
   const [confirmState, setConfirmState] = useState<
     | null
@@ -139,53 +183,31 @@ export function AiCommandPage({
   const [selectedDraftId, setSelectedDraftId] = useState<number>(0);
   const [sendCard, setSendCard] = useState(true);
 
-  // Config state
-  const [enabled, setEnabled] = useState(true);
-  const [prefix, setPrefix] = useState("/ai");
-  const [engine, setEngine] = useState<AiCommandEngine>("codex_cli");
-  const [commitMode, setCommitMode] = useState<AiCommandCommitMode>("confirm_before_commit");
-  const [executionPolicy, setExecutionPolicy] = useState<AiCommandExecutionPolicy>("confirm_before_write");
-  const [enableFullLocalCapabilities, setEnableFullLocalCapabilities] = useState(true);
-  const [allowDirectCommitKeyword, setAllowDirectCommitKeyword] = useState(false);
-  const [allowExternalActionExecution, setAllowExternalActionExecution] = useState(true);
-  const [allowBareBotDm, setAllowBareBotDm] = useState(true);
-  const [timeoutSeconds, setTimeoutSeconds] = useState(300);
-  const [lookbackMinutes, setLookbackMinutes] = useState(15);
-  const [codexModel, setCodexModel] = useState("");
-  const [agyModel, setAgyModel] = useState("");
-  const [extraSystemPrompt, setExtraSystemPrompt] = useState("");
+  const savedPolicy = config.aiCommand;
+  const configDirty = Object.keys(policyChanges).length > 0;
+  const {
+    enabled, prefix, engine, commitMode, executionPolicy, enableFullLocalCapabilities,
+    allowDirectCommitKeyword, allowExternalActionExecution, allowBareBotDm, timeoutSeconds,
+    lookbackMinutes, codexModel, agyModel, extraSystemPrompt,
+  } = { ...savedPolicy, ...policyChanges };
+
+  function changePolicy<K extends keyof typeof savedPolicy>(key: K, value: (typeof savedPolicy)[K]) {
+    setPolicyChanges(prev => {
+      const next = { ...prev };
+      if (value === savedPolicy[key]) delete next[key];
+      else next[key] = value;
+      return next;
+    });
+  }
 
   useEffect(() => {
     if (field) focusSetting(`aiCommand.${field}`);
   }, [route, field]);
 
-  useEffect(() => {
-    if (!config?.aiCommand) return;
-    const c = config.aiCommand;
-    setEnabled(c.enabled);
-    if (configDirty) return;
-    setPrefix(c.prefix || "/ai");
-    setEngine(c.engine);
-    setCommitMode(c.commitMode);
-    setExecutionPolicy(c.executionPolicy ?? "confirm_before_write");
-    setEnableFullLocalCapabilities(c.enableFullLocalCapabilities ?? true);
-    setAllowDirectCommitKeyword(c.allowDirectCommitKeyword);
-    setAllowExternalActionExecution(c.allowExternalActionExecution ?? true);
-    setAllowBareBotDm(c.allowBareBotDm ?? true);
-    setTimeoutSeconds(c.timeoutSeconds);
-    setLookbackMinutes(c.lookbackMinutes);
-    setCodexModel(c.codexModel);
-    setAgyModel(c.agyModel);
-    setExtraSystemPrompt(c.extraSystemPrompt);
-  }, [config, configDirty]);
-
   const unsaved = Boolean(
     cmdText ||
       configDirty ||
-      Object.keys(commitMsgMap).length ||
-      Object.keys(actionNoteMap).length ||
-      Object.keys(replyTextMap).length ||
-      Object.values(followupTextMap).some(Boolean),
+      Object.keys(edits).length,
   );
 
   useEffect(() => {
@@ -241,7 +263,7 @@ export function AiCommandPage({
   const loadData = useCallback(async () => {
     const id = ++revision.current;
     try {
-      const { items, counts, totalAll } = await api.listAiCommands({
+      const { items, counts, totalAll, replyFillOnly } = await api.listAiCommands({
         status: statusFilter,
         search: query,
         limit: 50,
@@ -252,7 +274,8 @@ export function AiCommandPage({
       }
       if (revision.current !== id) return;
       setCommands(items);
-      setResults({ counts, totalAll, query });
+      setEdits(prev => reconcileEdits(prev, items));
+      setResults({ counts, totalAll, query, replyFillOnly });
       setLoadedKey(loadKey);
       setLoadError("");
     } catch (err) {
@@ -274,8 +297,8 @@ export function AiCommandPage({
   async function handleToggleEnabled(next: boolean) {
     setBusy("toggle");
     try {
-      await api.updateConfig({ aiCommand: { enabled: next } });
-      setEnabled(next);
+      const saved = await api.updateConfig({ aiCommand: { enabled: next } });
+      onConfigSaved(saved);
       onToast(`${activePrefix} 聊天指令监听已${next ? "开启" : "关闭"}`, "ok");
       await onReloadApp();
     } catch (err) {
@@ -287,27 +310,18 @@ export function AiCommandPage({
 
   async function handleSaveConfig(e: FormEvent) {
     e.preventDefault();
+    if (busy || !configDirty) return;
     setBusy("save-cfg");
     try {
-      await api.updateConfig({
-        aiCommand: {
-          prefix: prefix.trim() || "/ai",
-          engine,
-          commitMode,
-          executionPolicy,
-          enableFullLocalCapabilities,
-          allowDirectCommitKeyword,
-          allowExternalActionExecution,
-          allowBareBotDm,
-          timeoutSeconds: Math.max(30, Math.min(1800, Number(timeoutSeconds) || 300)),
-          lookbackMinutes: Math.max(1, Math.min(120, Number(lookbackMinutes) || 15)),
-          codexModel: codexModel.trim(),
-          agyModel: agyModel.trim(),
-          extraSystemPrompt: extraSystemPrompt.trim(),
-        },
-      });
+      const patch = { ...policyChanges };
+      if (patch.prefix !== undefined) patch.prefix = patch.prefix.trim() || "/ai";
+      if (patch.codexModel !== undefined) patch.codexModel = patch.codexModel.trim();
+      if (patch.agyModel !== undefined) patch.agyModel = patch.agyModel.trim();
+      if (patch.extraSystemPrompt !== undefined) patch.extraSystemPrompt = patch.extraSystemPrompt.trim();
+      const saved = await api.updateConfig({ aiCommand: patch });
+      onConfigSaved(saved);
+      setPolicyChanges({});
       onToast("AI 任务执行策略已保存并生效", "ok");
-      setConfigDirty(false);
       await onReloadApp();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -351,9 +365,9 @@ export function AiCommandPage({
   async function handleExecuteAction(cmd: AiCommandRecord) {
     setBusy(`exec-${cmd.id}`);
     try {
-      const userNote = (actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? "").trim();
-      const res = await api.executeAiCommandAction(cmd.id, { userNote });
-      setActionNoteMap(clearEdit(cmd.id));
+      const userNote = (taskEdit(edits, cmd)?.action ?? cmd.actionUserNote ?? "").trim();
+      const res = await api.executeAiCommandAction(cmd.id, { userNote, expectedTurn: cmd.turnCount });
+      acceptTaskUpdate(res.item);
       onToast(
         res.item.actionExecuted
           ? `任务 #${cmd.id} 已确认执行并验收：${res.item.summary}`
@@ -373,9 +387,9 @@ export function AiCommandPage({
   async function handleReplanAction(cmd: AiCommandRecord) {
     setBusy(`replan-${cmd.id}`);
     try {
-      const userNote = (actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? "").trim();
-      await api.replanAiCommandAction(cmd.id, { userNote });
-      setActionNoteMap(clearEdit(cmd.id));
+      const userNote = (taskEdit(edits, cmd)?.action ?? cmd.actionUserNote ?? "").trim();
+      const { item } = await api.replanAiCommandAction(cmd.id, { userNote });
+      acceptTaskUpdate(item);
       onToast(`正在为任务 #${cmd.id} 重新拟定方案`, "ok");
       await loadRef.current();
     } catch (err) {
@@ -386,12 +400,15 @@ export function AiCommandPage({
   }
 
   async function handleFollowup(cmd: AiCommandRecord) {
-    const message = (followupTextMap[cmd.id] ?? "").trim();
+    const edit = taskEdit(edits, cmd);
+    const message = (edit?.followup ?? "").trim();
     if (!message) return;
+    if (edit && (edit.reply !== undefined || edit.commit !== undefined || edit.action !== undefined) &&
+        !window.confirm("继续追问会替换本轮结果，本轮未提交的编辑不会带入新一轮。确定继续吗？")) return;
     setBusy(`followup-${cmd.id}`);
     try {
       const res = await api.followupAiCommand(cmd.id, message);
-      setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: "" }));
+      acceptTaskUpdate(res.item);
       onToast(
         `已发送任务 #${cmd.id} 的第 ${res.item.turnCount} 轮追问${cmd.agentSessionId ? "（已继续原会话）" : ""}`,
         "ok",
@@ -407,9 +424,9 @@ export function AiCommandPage({
   async function handleCommit(cmd: AiCommandRecord, push: boolean) {
     setBusy(`commit-${cmd.id}-${push ? "push" : "local"}`);
     try {
-      const msg = (commitMsgMap[cmd.id] ?? cmd.commitMessage).trim();
+      const msg = (taskEdit(edits, cmd)?.commit ?? cmd.commitMessage).trim();
       const res = await api.commitAiCommand(cmd.id, { commitMessage: msg, push });
-      setCommitMsgMap(clearEdit(cmd.id));
+      acceptTaskUpdate(res.item);
       onToast(
         res.item.pushed
           ? `任务 #${cmd.id} 已提交并推送（${res.item.commitHash}）`
@@ -443,7 +460,8 @@ export function AiCommandPage({
   async function handleRevert(cmd: AiCommandRecord) {
     setBusy(`revert-${cmd.id}`);
     try {
-      await api.revertAiCommand(cmd.id);
+      const { item } = await api.revertAiCommand(cmd.id);
+      acceptTaskUpdate(item);
       onToast(`已撤销任务 #${cmd.id} 的本次代码改动`, "ok");
       await loadRef.current();
     } catch (err) {
@@ -457,7 +475,8 @@ export function AiCommandPage({
   async function handleCancel(cmd: AiCommandRecord) {
     setBusy(`cancel-${cmd.id}`);
     try {
-      await api.cancelAiCommand(cmd.id);
+      const { item } = await api.cancelAiCommand(cmd.id);
+      acceptTaskUpdate(item);
       onToast(`已取消任务 #${cmd.id}`, "ok");
       await loadRef.current();
     } catch (err) {
@@ -470,7 +489,8 @@ export function AiCommandPage({
   async function handleRetry(cmd: AiCommandRecord) {
     setBusy(`retry-${cmd.id}`);
     try {
-      await api.retryAiCommand(cmd.id);
+      const { item } = await api.retryAiCommand(cmd.id);
+      acceptTaskUpdate(item);
       onToast(`已重新启动任务 #${cmd.id}`, "ok");
       await loadRef.current();
     } catch (err) {
@@ -480,13 +500,13 @@ export function AiCommandPage({
     }
   }
 
-  async function handleNotifyChat(cmd: AiCommandRecord) {
-    const text = (replyTextMap[cmd.id] ?? replyFor(cmd)).trim();
-    if (!text || busy || cmd.replySent || cmd.replyFilled) return;
+  async function handleNotifyChat() {
+    if (!notify || busy) return;
+    const { cmd, text, fillOnly } = notify;
     setBusy(`notify-${cmd.id}`);
     try {
-      const { item } = await api.notifyAiCommandChat(cmd.id, text);
-      setReplyTextMap(clearEdit(cmd.id));
+      const { item } = await api.notifyAiCommandChat(cmd.id, text, fillOnly ? "fill_only" : "send", cmd.turnCount);
+      acceptTaskUpdate(item);
       setCommands((prev) => prev.map((c) => (c.id === item.id ? item : c)));
       onToast(
         item.replySent
@@ -497,7 +517,9 @@ export function AiCommandPage({
       await loadRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadRef.current();
     } finally {
+      setNotify(null);
       setBusy(null);
     }
   }
@@ -506,10 +528,7 @@ export function AiCommandPage({
     setBusy("clear");
     try {
       const res = await api.clearAiCommands();
-      setFollowupTextMap({});
-      setCommitMsgMap({});
-      setActionNoteMap({});
-      setReplyTextMap({});
+      setEdits({});
       setExpandedDiff({});
       onToast(`已清空 ${res.deleted} 条 AI 任务记录`, "ok");
       await loadRef.current();
@@ -521,12 +540,12 @@ export function AiCommandPage({
     }
   }
 
-  const activePrefix = config?.aiCommand.prefix || "/ai";
-  const savedPolicy = config?.aiCommand;
-  const canWriteOffice = savedPolicy?.allowExternalActionExecution;
-  const autoWrite = canWriteOffice && savedPolicy?.executionPolicy === "autonomous";
-  const fillOnly =
-    config?.feishuCopilot.webAutoFillOnly && config.feishuCopilot.replyDeliveryMode === "web_browser";
+  const activePrefix = savedPolicy.prefix || "/ai";
+  const canWriteOffice = savedPolicy.allowExternalActionExecution;
+  const autoWrite = canWriteOffice && savedPolicy.executionPolicy === "autonomous";
+  const fillOnly = results?.replyFillOnly ?? (
+    config.feishuCopilot.webAutoFillOnly && config.feishuCopilot.replyDeliveryMode === "web_browser"
+  );
 
   return (
     <div className="min-w-0 space-y-5 [overflow-wrap:anywhere]" data-dirty={unsaved}>
@@ -715,218 +734,216 @@ export function AiCommandPage({
       )}
       {section === "config" && (
         <div className="rounded-2xl border border-zinc-200 bg-white p-4 sm:p-6 dark:border-zinc-800 dark:bg-zinc-900">
-          <form
-            onSubmit={handleSaveConfig}
-            onChange={() => setConfigDirty(true)}
-            className="space-y-6"
-          >
-            <section className="space-y-4">
-              <h2 className="text-base font-semibold">指令与执行权限</h2>
-              <div className="grid gap-4 sm:grid-cols-2 [&>div]:min-w-0">
-                <div>
-                  <label htmlFor="aiCommand.prefix" className="mb-1.5 block text-sm font-medium">触发前缀</label>
-                  <input
-                    id="aiCommand.prefix"
-                    value={prefix}
-                    onChange={(e) => setPrefix(e.target.value)}
-                    placeholder="/ai"
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                  />
+          <form onSubmit={handleSaveConfig}>
+            <fieldset disabled={busy === "save-cfg"} className="min-w-0 space-y-6">
+              <section className="space-y-4">
+                <h2 className="text-base font-semibold">指令与执行权限</h2>
+                <div className="grid gap-4 sm:grid-cols-2 [&>div]:min-w-0">
+                  <div>
+                    <label htmlFor="aiCommand.prefix" className="mb-1.5 block text-sm font-medium">触发前缀</label>
+                    <input
+                      id="aiCommand.prefix"
+                      value={prefix}
+                      onChange={(e) => changePolicy("prefix", e.target.value)}
+                      placeholder="/ai"
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="aiCommand.engine" className="mb-1.5 block text-sm font-medium">执行引擎</label>
+                    <select
+                      id="aiCommand.engine"
+                      value={engine}
+                      onChange={(e) => changePolicy("engine", e.target.value as AiCommandEngine)}
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    >
+                      <option value="codex_cli">Codex CLI（推荐）</option>
+                      <option value="agy_cli">Antigravity CLI</option>
+                      <option value="openai_tools">OpenAI API + 本地代码工具</option>
+                    </select>
+                    {engine !== "openai_tools" && (
+                      <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
+                        使用 <code>{engine === "codex_cli" ? "codex exec" : "agy"}</code> 运行
+                      </p>
+                    )}
+                  </div>
                 </div>
+                <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
+                  <input
+                    id="aiCommand.allowBareBotDm"
+                    type="checkbox"
+                    className="mt-1"
+                    checked={allowBareBotDm}
+                    onChange={(e) => changePolicy("allowBareBotDm", e.target.checked)}
+                  />
+                  <span>
+                    <strong>机器人私聊免前缀</strong> · 在机器人私聊中直接发送任务即可触发。其他会话仍需前缀。
+                  </span>
+                </label>
+                <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
+                  <input
+                    id="aiCommand.enableFullLocalCapabilities"
+                    type="checkbox"
+                    className="mt-1"
+                    checked={enableFullLocalCapabilities}
+                    onChange={(e) => changePolicy("enableFullLocalCapabilities", e.target.checked)}
+                  />
+                  <span>
+                    <strong>完整本机工具权限</strong> ·
+                    执行任务时可使用本机技能、命令行、浏览器和桌面操作。拟定办公方案时始终使用受限模式。
+                  </span>
+                </label>
+              </section>
+
+              <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
+                <h2 className="text-base font-semibold">办公动作</h2>
+                <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
+                  <input
+                    id="aiCommand.allowExternalActionExecution"
+                    type="checkbox"
+                    className="mt-1"
+                    checked={allowExternalActionExecution}
+                    onChange={(e) => changePolicy("allowExternalActionExecution", e.target.checked)}
+                  />
+                  <span>
+                    <strong>允许办公动作写入</strong> · 使用本机工具更新飞书表格、文档、任务或内部单据。
+                    {allowExternalActionExecution && (executionPolicy === "autonomous" ? "当前为自主执行，可能直接写入。" : "写入前需人工确认。")}
+                  </span>
+                </label>
                 <div>
-                  <label htmlFor="aiCommand.engine" className="mb-1.5 block text-sm font-medium">执行引擎</label>
+                  <label htmlFor="aiCommand.executionPolicy" className="mb-1.5 block text-sm font-medium">
+                    写入策略（表格、文档、浏览器和桌面）
+                  </label>
                   <select
-                    id="aiCommand.engine"
-                    value={engine}
-                    onChange={(e) => setEngine(e.target.value as AiCommandEngine)}
+                    id="aiCommand.executionPolicy"
+                    value={executionPolicy}
+                    onChange={(e) => changePolicy("executionPolicy", e.target.value as AiCommandExecutionPolicy)}
                     className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
                   >
-                    <option value="codex_cli">Codex CLI（推荐）</option>
-                    <option value="agy_cli">Antigravity CLI</option>
-                    <option value="openai_tools">OpenAI API + 本地代码工具</option>
+                    <option value="confirm_before_write">写入前确认（推荐）</option>
+                    <option value="autonomous">自主执行，可能直接写入</option>
                   </select>
-                  {engine !== "openai_tools" && (
-                    <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">
-                      使用 <code>{engine === "codex_cli" ? "codex exec" : "agy --mode auto"}</code> 运行
+                </div>
+              </section>
+
+              <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
+                <h2 className="text-base font-semibold">代码提交</h2>
+                <div>
+                  <label htmlFor="aiCommand.commitMode" className="mb-1.5 block text-sm font-medium">修改代码后的提交策略</label>
+                  <select
+                    id="aiCommand.commitMode"
+                    value={commitMode}
+                    onChange={(e) => changePolicy("commitMode", e.target.value as AiCommandCommitMode)}
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  >
+                    <option value="confirm_before_commit">审查改动后确认提交（推荐）</option>
+                    <option value="auto_local_commit">Git 自动本地提交</option>
+                    <option value="auto_commit_and_push">验证后自动提交并推送</option>
+                  </select>
+                  {commitMode !== "confirm_before_commit" && (
+                    <p className="mt-2 text-sm text-amber-800 dark:text-amber-300">
+                      {commitMode === "auto_local_commit"
+                        ? "推送和 SVN 提交仍需确认。"
+                        : "此模式会直接写入远端仓库，包括 SVN 提交。"}
                     </p>
                   )}
                 </div>
-              </div>
-              <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
-                <input
-                  id="aiCommand.allowBareBotDm"
-                  type="checkbox"
-                  className="mt-1"
-                  checked={allowBareBotDm}
-                  onChange={(e) => setAllowBareBotDm(e.target.checked)}
-                />
-                <span>
-                  <strong>机器人私聊免前缀</strong> · 在机器人私聊中直接发送任务即可触发。其他会话仍需前缀。
-                </span>
-              </label>
-              <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
-                <input
-                  id="aiCommand.enableFullLocalCapabilities"
-                  type="checkbox"
-                  className="mt-1"
-                  checked={enableFullLocalCapabilities}
-                  onChange={(e) => setEnableFullLocalCapabilities(e.target.checked)}
-                />
-                <span>
-                  <strong>完整本机工具权限</strong> ·
-                  允许使用本机技能、命令行、浏览器和桌面操作。关闭后仅在受限工作区内运行。
-                </span>
-              </label>
-            </section>
-
-            <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
-              <h2 className="text-base font-semibold">办公动作</h2>
-              <label className="flex items-start gap-2.5 text-sm leading-relaxed text-zinc-700 dark:text-zinc-200">
-                <input
-                  id="aiCommand.allowExternalActionExecution"
-                  type="checkbox"
-                  className="mt-1"
-                  checked={allowExternalActionExecution}
-                  onChange={(e) => setAllowExternalActionExecution(e.target.checked)}
-                />
-                <span>
-                  <strong>允许办公动作写入</strong> · 使用本机工具更新飞书表格、文档、任务或内部单据。
-                  {allowExternalActionExecution && (executionPolicy === "autonomous" ? "当前为自主执行，可能直接写入。" : "写入前需人工确认。")}
-                </span>
-              </label>
-              <div>
-                <label htmlFor="aiCommand.executionPolicy" className="mb-1.5 block text-sm font-medium">
-                  写入策略（表格、文档、浏览器和桌面）
+                <label className="flex items-start gap-2.5 rounded-lg bg-amber-50 p-3 text-sm leading-relaxed text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
+                  <input
+                    id="aiCommand.allowDirectCommitKeyword"
+                    type="checkbox"
+                    className="mt-1"
+                    checked={allowDirectCommitKeyword}
+                    onChange={(e) => changePolicy("allowDirectCommitKeyword", e.target.checked)}
+                  />
+                  <span>
+                    <strong>允许关键词跳过确认</strong> · 在 <code>{prefix || "/ai"}</code>{" "}
+                    指令中写明「直接提交」「自动提交」或「直接push」时，允许跳过卡片确认，直接提交并推送。
+                  </span>
                 </label>
-                <select
-                  id="aiCommand.executionPolicy"
-                  value={executionPolicy}
-                  onChange={(e) => setExecutionPolicy(e.target.value as AiCommandExecutionPolicy)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="confirm_before_write">写入前确认（推荐）</option>
-                  <option value="autonomous">自主执行，可能直接写入</option>
-                </select>
-              </div>
-            </section>
+              </section>
 
-            <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
-              <h2 className="text-base font-semibold">代码提交</h2>
-              <div>
-                <label htmlFor="aiCommand.commitMode" className="mb-1.5 block text-sm font-medium">修改代码后的提交策略</label>
-                <select
-                  id="aiCommand.commitMode"
-                  value={commitMode}
-                  onChange={(e) => setCommitMode(e.target.value as AiCommandCommitMode)}
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                >
-                  <option value="confirm_before_commit">审查改动后确认提交（推荐）</option>
-                  <option value="auto_local_commit">Git 自动本地提交</option>
-                  <option value="auto_commit_and_push">验证后自动提交并推送</option>
-                </select>
-                {commitMode !== "confirm_before_commit" && (
-                  <p className="mt-2 text-sm text-amber-800 dark:text-amber-300">
-                    {commitMode === "auto_local_commit"
-                      ? "推送和 SVN 提交仍需确认。"
-                      : "此模式会直接写入远端仓库，包括 SVN 提交。"}
-                  </p>
-                )}
-              </div>
-              <label className="flex items-start gap-2.5 rounded-lg bg-amber-50 p-3 text-sm leading-relaxed text-amber-900 dark:bg-amber-500/10 dark:text-amber-200">
-                <input
-                  id="aiCommand.allowDirectCommitKeyword"
-                  type="checkbox"
-                  className="mt-1"
-                  checked={allowDirectCommitKeyword}
-                  onChange={(e) => setAllowDirectCommitKeyword(e.target.checked)}
-                />
-                <span>
-                  <strong>允许关键词跳过确认</strong> · 在 <code>{prefix || "/ai"}</code>{" "}
-                  指令中写明「直接提交」「自动提交」或「直接push」时，允许跳过卡片确认，直接提交并推送。
+              <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
+                <h2 className="text-base font-semibold">运行时间与模型</h2>
+                <div className="grid gap-4 sm:grid-cols-2 [&>div]:min-w-0">
+                  <div>
+                    <label htmlFor="aiCommand.timeoutSeconds" className="mb-1.5 block text-sm font-medium">单任务超时（秒）</label>
+                    <input
+                      id="aiCommand.timeoutSeconds"
+                      type="number"
+                      min={30}
+                      max={1800}
+                      value={timeoutSeconds}
+                      onChange={(e) => changePolicy("timeoutSeconds", Number(e.target.value))}
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="aiCommand.lookbackMinutes" className="mb-1.5 block text-sm font-medium">指令回溯窗口（分钟）</label>
+                    <input
+                      id="aiCommand.lookbackMinutes"
+                      type="number"
+                      min={1}
+                      max={120}
+                      value={lookbackMinutes}
+                      onChange={(e) => changePolicy("lookbackMinutes", Number(e.target.value))}
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="aiCommand.codexModel" className="mb-1.5 block text-sm font-medium">Codex 指定模型（留空用默认）</label>
+                    <input
+                      id="aiCommand.codexModel"
+                      value={codexModel}
+                      onChange={(e) => changePolicy("codexModel", e.target.value)}
+                      placeholder="留空沿用本机 Codex 默认模型"
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                  <div>
+                    <label htmlFor="aiCommand.agyModel" className="mb-1.5 block text-sm font-medium">AGY 指定模型（留空用默认）</label>
+                    <input
+                      id="aiCommand.agyModel"
+                      value={agyModel}
+                      onChange={(e) => changePolicy("agyModel", e.target.value)}
+                      placeholder="留空沿用本机 AGY 默认模型"
+                      className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                    />
+                  </div>
+                </div>
+                <div>
+                  <label htmlFor="aiCommand.extraSystemPrompt" className="mb-1.5 block text-sm font-medium">附加工程规范 / 提交约束（可选）</label>
+                  <textarea
+                    id="aiCommand.extraSystemPrompt"
+                    rows={2}
+                    value={extraSystemPrompt}
+                    onChange={(e) => changePolicy("extraSystemPrompt", e.target.value)}
+                    placeholder="修改代码后运行 npm test，并按 Conventional Commits 规范填写提交说明。"
+                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
+                  />
+                </div>
+              </section>
+
+              <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-zinc-200 bg-white px-4 py-4 text-sm sm:-mx-6 sm:-mb-6 sm:px-6 dark:border-zinc-700 dark:bg-zinc-900">
+                <span className="text-sm text-zinc-500 dark:text-zinc-400">
+                  {configDirty ? "本页有未保存的修改" : "设置已同步"}
                 </span>
-              </label>
-            </section>
-
-            <section className="border-t border-zinc-200 pt-6 dark:border-zinc-800 space-y-4">
-              <h2 className="text-base font-semibold">运行时间与模型</h2>
-              <div className="grid gap-4 sm:grid-cols-2 [&>div]:min-w-0">
-                <div>
-                  <label htmlFor="aiCommand.timeoutSeconds" className="mb-1.5 block text-sm font-medium">单任务超时（秒）</label>
-                  <input
-                    id="aiCommand.timeoutSeconds"
-                    type="number"
-                    min={30}
-                    max={1800}
-                    value={timeoutSeconds}
-                    onChange={(e) => setTimeoutSeconds(Number(e.target.value))}
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="aiCommand.lookbackMinutes" className="mb-1.5 block text-sm font-medium">指令回溯窗口（分钟）</label>
-                  <input
-                    id="aiCommand.lookbackMinutes"
-                    type="number"
-                    min={1}
-                    max={120}
-                    value={lookbackMinutes}
-                    onChange={(e) => setLookbackMinutes(Number(e.target.value))}
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="aiCommand.codexModel" className="mb-1.5 block text-sm font-medium">Codex 指定模型（留空用默认）</label>
-                  <input
-                    id="aiCommand.codexModel"
-                    value={codexModel}
-                    onChange={(e) => setCodexModel(e.target.value)}
-                    placeholder="留空沿用本机 Codex 默认模型"
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                  />
-                </div>
-                <div>
-                  <label htmlFor="aiCommand.agyModel" className="mb-1.5 block text-sm font-medium">AGY 指定模型（留空用默认）</label>
-                  <input
-                    id="aiCommand.agyModel"
-                    value={agyModel}
-                    onChange={(e) => setAgyModel(e.target.value)}
-                    placeholder="留空沿用本机 AGY 默认模型"
-                    className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 font-mono text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                  />
-                </div>
-              </div>
-              <div>
-                <label htmlFor="aiCommand.extraSystemPrompt" className="mb-1.5 block text-sm font-medium">附加工程规范 / 提交约束（可选）</label>
-                <textarea
-                  id="aiCommand.extraSystemPrompt"
-                  rows={2}
-                  value={extraSystemPrompt}
-                  onChange={(e) => setExtraSystemPrompt(e.target.value)}
-                  placeholder="修改代码后运行 npm test，并按 Conventional Commits 规范填写提交说明。"
-                  className="w-full rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none dark:border-zinc-700 dark:bg-zinc-950"
-                />
-              </div>
-            </section>
-
-            <div className="sticky bottom-0 z-10 -mx-4 -mb-4 flex flex-wrap items-center justify-between gap-3 rounded-b-2xl border-t border-zinc-200 bg-white px-4 py-4 text-sm sm:-mx-6 sm:-mb-6 sm:px-6 dark:border-zinc-700 dark:bg-zinc-900">
-              <span className="text-sm text-zinc-500 dark:text-zinc-400">
-                {configDirty ? "本页有未保存的修改" : "设置已同步"}
-              </span>
-              <div className="flex items-center gap-3">
-                {configDirty && (
-                  <button type="button" disabled={busy !== null} onClick={() => setConfigDirty(false)}>
-                    撤销修改
+                <div className="flex items-center gap-3">
+                  {configDirty && (
+                    <button type="button" disabled={busy !== null} onClick={() => setPolicyChanges({})}>
+                      撤销修改
+                    </button>
+                  )}
+                  <button
+                    type="submit"
+                    disabled={busy !== null || !configDirty}
+                    className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
+                  >
+                    {busy === "save-cfg" ? "保存中…" : "保存执行策略"}
                   </button>
-                )}
-                <button
-                  type="submit"
-                  disabled={busy !== null || !configDirty}
-                  className="rounded-lg bg-blue-600 px-4 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:opacity-50"
-                >
-                  {busy === "save-cfg" ? "保存中…" : "保存执行策略"}
-                </button>
+                </div>
               </div>
-            </div>
+            </fieldset>
           </form>
         </div>
       )}
@@ -938,15 +955,15 @@ export function AiCommandPage({
                 <button
                   key={status}
                   aria-pressed={statusFilter === status}
-                  onClick={() => show(status === "awaiting_confirm" ? "pending" : status)}
-                  title={status === "active" ? "排队中、执行中、动作执行中和提交中" : undefined}
+                  onClick={() => show(status === "today_completed" ? "today-completed" : status === "awaiting_confirm" ? "pending" : status)}
+                  title={status === "today_completed" ? "今天完成和提交的任务" : status === "active" ? "排队中、执行中、动作执行中和提交中" : undefined}
                   className={`inline-flex items-center gap-1.5 rounded-lg px-2 py-2 text-sm font-medium ${
                     statusFilter === status
                       ? "bg-blue-100 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
                       : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
                   }`}
                 >
-                  {status === "all" ? "全部" : status === "active" ? "进行中" : STATUS_META[status].label}
+                  {status === "all" ? "全部" : status === "today_completed" ? "今日完成" : status === "active" ? "进行中" : STATUS_META[status].label}
                   <span className={`text-xs tabular-nums ${status === "failed" && counts?.failed ? "text-rose-600 dark:text-rose-400" : ""}`}>
                     {counts?.[count] ?? "–"}
                   </span>
@@ -965,6 +982,9 @@ export function AiCommandPage({
               />
             </label>
           </div>
+          {statusFilter === "today_completed" && (
+            <p className="text-sm text-zinc-600 dark:text-zinc-400">此处汇总今天完成和提交的任务。</p>
+          )}
           {!selectedFilter && (
             <p className="text-sm text-zinc-600 dark:text-zinc-400">
               仅查看「{STATUS_META[statusFilter].label}」的任务
@@ -1026,9 +1046,10 @@ export function AiCommandPage({
               {commands.map((cmd) => {
                 const meta = STATUS_META[cmd.status] ?? { label: cmd.status, tone: "neutral" };
                 const showDiff = Boolean(expandedDiff[cmd.id] ?? cmd.status === "awaiting_confirm");
-                const commitVal = commitMsgMap[cmd.id] ?? cmd.commitMessage;
-
-                const replyVal = replyTextMap[cmd.id] ?? replyFor(cmd);
+                const edit = taskEdit(edits, cmd);
+                const commitVal = edit?.commit ?? cmd.commitMessage;
+                const replyVal = edit?.reply ?? replyFor(cmd);
+                const followup = edit?.followup ?? "";
                 return (
                   <div
                     key={cmd.id}
@@ -1248,13 +1269,8 @@ export function AiCommandPage({
                               <input
                                 id={`action-note-${cmd.id}`}
                                 readOnly={busy !== null}
-                                value={actionNoteMap[cmd.id] ?? cmd.actionUserNote ?? ""}
-                                onChange={(e) => {
-                                  setActionNoteMap((prev) => ({
-                                    ...prev,
-                                    [cmd.id]: e.target.value,
-                                  }));
-                                }}
+                                value={edit?.action ?? cmd.actionUserNote ?? ""}
+                                onChange={(e) => editTask(cmd, "action", e.target.value, cmd.actionUserNote ?? "")}
                                 placeholder="例如，将第一项改为计划归还，其余继续使用"
                                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
                               />
@@ -1307,9 +1323,7 @@ export function AiCommandPage({
                                 id={`commit-message-${cmd.id}`}
                                 readOnly={busy !== null}
                                 value={commitVal}
-                                onChange={(e) => {
-                                  setCommitMsgMap((prev) => ({ ...prev, [cmd.id]: e.target.value }));
-                                }}
+                                onChange={(e) => editTask(cmd, "commit", e.target.value, cmd.commitMessage)}
                                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-mono text-sm outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-900"
                               />
                             </div>
@@ -1382,21 +1396,20 @@ export function AiCommandPage({
                                 value={replyVal}
                                 readOnly={busy !== null}
                                 aria-invalid={!replyVal.trim()}
-                                onChange={(e) =>
-                                  setReplyTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
-                                }
+                                onChange={(e) => editTask(cmd, "reply", e.target.value, replyFor(cmd))}
                                 className="block w-full min-w-0 rounded-lg border border-zinc-200 bg-white px-3 py-2 text-sm outline-none focus:border-blue-500 dark:border-zinc-700 dark:bg-zinc-900"
                               />
                               <div className="flex flex-wrap items-center justify-between gap-3">
                                 <span className="text-xs text-zinc-500 dark:text-zinc-400">
                                   {!replyVal.trim()
                                     ? "请输入同步内容后再发送。"
-                                    : config?.feishuCopilot.appendAiGeneratedTag &&
-                                      `发送时附加 ${config.feishuCopilot.aiGeneratedTagText}`}
+                                    : fillOnly ? "只填入网页输入框，需在飞书手动发送。" : "确认后将使用你的飞书账号直接发送。"}
+                                  {replyVal.trim() && config.feishuCopilot.appendAiGeneratedTag &&
+                                    ` 将附加 ${config.feishuCopilot.aiGeneratedTagText}`}
                                 </span>
                                 <button
                                   disabled={busy !== null || !replyVal.trim()}
-                                  onClick={() => void handleNotifyChat(cmd)}
+                                  onClick={() => setNotify({ cmd, text: replyVal.trim(), fillOnly })}
                                   className="inline-flex items-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-medium text-white hover:bg-blue-700 disabled:opacity-50"
                                 >
                                   <MessageSquareShare className="size-4" />
@@ -1404,7 +1417,7 @@ export function AiCommandPage({
                                     ? "处理中…"
                                     : fillOnly
                                       ? "填入飞书网页版"
-                                      : "确认同步到原会话"}
+                                      : "发送到原会话"}
                                 </button>
                               </div>
                             </div>
@@ -1454,28 +1467,28 @@ export function AiCommandPage({
                         <input
                           aria-label={`追问任务 #${cmd.id}`}
                           readOnly={busy !== null}
-                          value={followupTextMap[cmd.id] ?? ""}
-                          onChange={(e) =>
-                            setFollowupTextMap((prev) => ({ ...prev, [cmd.id]: e.target.value }))
-                          }
+                          value={followup}
+                          onChange={(e) => editTask(cmd, "followup", e.target.value)}
                           onKeyDown={(e) => {
                             if (e.key === "Enter" && !e.nativeEvent.isComposing && !e.shiftKey) {
                               e.preventDefault();
-                              if ((followupTextMap[cmd.id] ?? "").trim() && busy === null) {
+                              if (followup.trim() && busy === null) {
                                 void handleFollowup(cmd);
                               }
                             }
                           }}
                           placeholder={
-                            cmd.agentSessionId
-                              ? "在原会话中继续追问或补充要求"
-                              : "继续追问或补充任务要求"
+                            cmd.taskMode === "action" && cmd.status === "awaiting_confirm"
+                              ? "补充要求或询问方案，写入前仍需确认"
+                              : cmd.agentSessionId
+                                ? "在原会话中继续追问或补充要求"
+                                : "继续追问或补充任务要求"
                           }
                           className="min-w-0 flex-1 rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-2 text-sm outline-none focus:border-emerald-500 dark:border-zinc-700 dark:bg-zinc-950"
                         />
                         <button
                           type="button"
-                          disabled={busy !== null || !(followupTextMap[cmd.id] ?? "").trim()}
+                          disabled={busy !== null || !followup.trim()}
                           onClick={() => void handleFollowup(cmd)}
                           className="inline-flex shrink-0 items-center justify-center gap-1.5 rounded-lg bg-blue-600 px-3 py-2 text-sm font-semibold text-white hover:bg-blue-700 disabled:bg-zinc-100 disabled:text-zinc-600 dark:disabled:bg-zinc-800 dark:disabled:text-zinc-300"
                         >
@@ -1491,7 +1504,7 @@ export function AiCommandPage({
 
                     {(cmd.status === "failed" || cmd.status === "cancelled") && (
                       <div className="mt-3 flex flex-wrap gap-2">
-                        {cmd.taskMode === "action" && cmd.actionPlan && !cmd.actionExecuted && (
+                        {cmd.status === "failed" && cmd.taskMode === "action" && cmd.actionPlan && !cmd.actionExecuted && (
                           <button
                             type="button"
                             disabled={busy !== null}
@@ -1548,6 +1561,23 @@ export function AiCommandPage({
         </>
       )}
       <ConfirmDialog
+        open={notify !== null}
+        title={notify?.fillOnly ? "填入飞书网页版？" : "用本人账号发送到飞书？"}
+        description={notify ? [
+          `任务 #${notify.cmd.id} · 第 ${notify.cmd.turnCount} 轮`,
+          `目标会话「${notify.cmd.linkedChatName || notify.cmd.linkedChatId}」`,
+          notify.fillOnly ? "仅填入输入框，需到飞书手动发送。" : "确认后将立即发送以下内容。",
+          "",
+          notify.text,
+          ...(config.feishuCopilot.appendAiGeneratedTag ? [`将附加 ${config.feishuCopilot.aiGeneratedTagText}`] : []),
+        ].join("\n") : ""}
+        confirmLabel={notify?.fillOnly ? "确认填入" : "确认发送"}
+        danger={false}
+        busy={busy !== null}
+        onCancel={() => setNotify(null)}
+        onConfirm={() => void handleNotifyChat()}
+      />
+      <ConfirmDialog
         open={confirmState !== null}
         danger={confirmState?.type !== "commit-push" && confirmState?.type !== "execute-action"}
         title={
@@ -1567,9 +1597,9 @@ export function AiCommandPage({
           confirmState?.type === "clear"
             ? `将删除全部${results?.totalAll == null ? "" : ` ${results.totalAll} 条`} AI 任务记录，包括当前筛选外的任务。此操作不可撤销，不影响本地代码仓库。`
             : confirmState?.type === "execute-action"
-              ? `方案：${confirmState.cmd.actionPlan?.title || confirmState.cmd.summary}\n目标：${confirmState.cmd.actionPlan?.targetSummary || "目标资源"}\n变更数：${confirmState.cmd.actionPlan?.changes.length ?? 0} 项${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim() ? `\n补充要求：${(actionNoteMap[confirmState.cmd.id] ?? confirmState.cmd.actionUserNote ?? "").trim()}` : ""}\n确认后将使用本机工具写入目标，并核验写入结果。`
+              ? `方案：${confirmState.cmd.actionPlan?.title || confirmState.cmd.summary}\n目标：${confirmState.cmd.actionPlan?.targetSummary || "目标资源"}\n变更数：${confirmState.cmd.actionPlan?.changes.length ?? 0} 项${(taskEdit(edits, confirmState.cmd)?.action ?? confirmState.cmd.actionUserNote ?? "").trim() ? `\n补充要求：${(taskEdit(edits, confirmState.cmd)?.action ?? confirmState.cmd.actionUserNote ?? "").trim()}` : ""}\n确认后将使用本机工具写入目标，并核验写入结果。`
               : confirmState?.type === "commit-push"
-                ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(commitMsgMap[confirmState.cmd.id] ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n${confirmState.cmd.vcsType === "svn" ? "确认后将直接提交到 SVN 服务器。" : "确认后将直接提交并推送到远端仓库。"}`
+                ? `工程：${confirmState.cmd.projectName || "当前工程"}（${confirmState.cmd.changedFiles.length} 个改动文件）\n提交说明：${(taskEdit(edits, confirmState.cmd)?.commit ?? confirmState.cmd.commitMessage).trim() || "(默认)"}\n${confirmState.cmd.vcsType === "svn" ? "确认后将直接提交到 SVN 服务器。" : "确认后将直接提交并推送到远端仓库。"}`
                 : confirmState?.type === "revert"
                   ? `将还原或清理任务 #${confirmState.cmd.id} 涉及的 ${confirmState.cmd.changedFiles.length} 个本地改动文件，未提交修改将被丢弃。`
                   : ""
@@ -1594,6 +1624,13 @@ export function AiCommandPage({
         onCancel={() => setConfirmState(null)}
         onConfirm={() => {
           if (!confirmState) return;
+          if ("cmd" in confirmState &&
+              !commands.some(cmd => cmd.id === confirmState.cmd.id && cmd.turnCount === confirmState.cmd.turnCount &&
+                cmd.status === confirmState.cmd.status)) {
+            setConfirmState(null);
+            onToast("任务已更新，请核对最新内容后重新确认。", "err");
+            return;
+          }
           if (confirmState.type === "clear") void handleClear();
           else if (confirmState.type === "execute-action") void handleExecuteAction(confirmState.cmd);
           else if (confirmState.type === "commit-push") void handleCommit(confirmState.cmd, true);

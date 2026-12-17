@@ -1,6 +1,7 @@
 // Optical coordinates. One unit = half the shorter side of the frame.
 uniform vec2 res;
 uniform float t;
+uniform float story;
 uniform sampler3D field;
 const float PI=3.14159265359, TAU=6.28318530718;
 const vec3 ice=vec3(.095,.64,1.24), blue=vec3(.042,.215,1.3), indigo=vec3(.33,.14,1.1);
@@ -13,6 +14,8 @@ float sq(float f){return f*f;}
 float ss(float a,float b,float f){return smoothstep(0.,1.,(f-a)/(b-a));}
 float s(float a,float b){return ss(a,b,t);}
 float bell(float a,float b){return exp(-sq((t-a)/b));}
+float portraitIntro(){return ss(11.58,12.55,story)*ss(18.42,17.45,story);}
+float hubIntro(){return ss(29.36,30.44,story);}
 mat2 rot(float a){float c=cos(a),d=sin(a);return mat2(c,d,-d,c);}
 float hsh(vec2 p) {
     vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));
@@ -35,8 +38,8 @@ vec2 center(){
         return mix(V?vec2(0.,.22):vec2(.725,.226),vec2(0),a)+vec2(0.,.17*s(-.8,3.7));
     }
     if(t<12.)return V?vec2(0.,-.48):vec2(.79,.015);
-    if(t<20.)return V?vec2(0.,-.45):vec2(.81,.035);
     vec2 c=V?vec2(0.,.08):vec2(.718,.20);
+    if(t<20.)return mix(V?vec2(0.,-.45):vec2(.81,.035),c,ss(35.48,36.,story));
     if(t<26.)return mix(c,vec2(0.,.19),s(23.7,26.));
     return vec2(0.,.19-.115*s(26.,29.)+.04*s(30.,34.));
 }

@@ -24,6 +24,13 @@ describe("settings search", () => {
     ["Meego 指定空间", "/plugins#meego/projectKeys"],
     ["提交策略", "/ai-commands#config/commitMode"],
     ["隐私 脱敏", "/rules#rule-mask"],
+    ["巡检策略", "/copilot#strategy"],
+    ["后台巡检", "/copilot#inbox/autoScan"],
+    ["自动巡检", "/copilot#inbox/autoScan"],
+    ["专注", "/copilot#inbox/focus"],
+    ["快捷操作", "/copilot#inbox/actionShortcuts"],
+    ["快速回复", "/copilot#inbox/actionShortcuts"],
+    ["微信 模拟演练", "/#simulate"],
   ])("maps %s to a specific field", (term, target) => {
     expect(targets(term)[0]).toBe(target);
   });
