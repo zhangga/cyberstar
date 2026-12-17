@@ -556,74 +556,29 @@ export class FeishuClient {
                 : fillOnly ? "填入飞书网页版，手动发送" : "✅ 确认以本人身份发送",
             },
           },
-        ],
-      });
-
-      // Quick one-click tone rewrite row
-      bodyElements.push({
-        tag: "column_set",
-        flex_mode: "trisect",
-        horizontal_spacing: "6px",
-        columns: [
+          // Submit the editor value with the rewrite intent, never as a send action.
           {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [
-              {
+            tag: "column_set",
+            flex_mode: "trisect",
+            horizontal_spacing: "6px",
+            columns: [
+              ["concise", "⚡ 更简短"],
+              ["polite", "🤝 更委婉"],
+              ["defer", "⏰ 稍后处理"],
+            ].map(([style, content]) => ({
+              tag: "column",
+              width: "weighted",
+              weight: 1,
+              elements: [{
                 tag: "button",
+                name: `btn_rewrite_${draft.id}_${style}`,
+                form_action_type: "submit",
                 type: "default",
                 size: "small",
                 width: "fill",
-                text: { tag: "plain_text", content: "⚡ 更简短" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: { action: "rewrite", style: "concise", draftId: String(draft.id) },
-                  },
-                ],
-              },
-            ],
-          },
-          {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [
-              {
-                tag: "button",
-                type: "default",
-                size: "small",
-                width: "fill",
-                text: { tag: "plain_text", content: "🤝 更委婉" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: { action: "rewrite", style: "polite", draftId: String(draft.id) },
-                  },
-                ],
-              },
-            ],
-          },
-          {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [
-              {
-                tag: "button",
-                type: "default",
-                size: "small",
-                width: "fill",
-                text: { tag: "plain_text", content: "⏰ 稍后处理" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: { action: "rewrite", style: "defer", draftId: String(draft.id) },
-                  },
-                ],
-              },
-            ],
+                text: { tag: "plain_text", content },
+              }],
+            })),
           },
         ],
       });

@@ -1124,7 +1124,7 @@ export function CopilotPage({
         onRewrite={(style) => {
           if (busy) return;
           if (modified) setDraftConfirm({ kind: "rewrite", draft: d, style });
-          else void handleRegenerate(d.id, style);
+          else void handleRegenerate(d, style);
         }}
         onRefine={() => {
           setOpenTools(d.id);
@@ -1134,11 +1134,14 @@ export function CopilotPage({
     );
   }
 
-  async function handleRegenerate(id: number, style?: CopilotRewriteStyle) {
+  async function handleRegenerate(current: CopilotDraftRecord, style: CopilotRewriteStyle) {
+    const { id } = current;
     setBusy(`regen-${id}-${style ?? "default"}`);
     try {
       const submitted = replyEdits.get(id);
-      const { draft } = await api.regenerateCopilotDraft(id, style ? { style } : {});
+      const { draft } = await api.regenerateCopilotDraft(id, {
+        style, replyText: submitted?.messageId === current.feishuMessageId ? submitted.text : undefined,
+      });
       applyDraftResult(draft, submitted);
 
       const styleLabel =
@@ -2645,7 +2648,7 @@ export function CopilotPage({
             draftConfirm.kind === "replace"
               ? `「${draftConfirm.label}」成功后，当前手动编辑的文字将不再保留。`
               : draftConfirm.kind === "rewrite"
-                ? "AI 将重新生成回复并更新飞书卡片，当前手动编辑的文字会被替换。"
+                ? "AI 将根据当前编辑的文字改写回复，成功后替换原稿并更新飞书卡片。"
                 : (draftConfirm.reaction.draft.feishuMessageId.startsWith("sim_")
                     ? "这是模拟草稿，演练后将标为已处理。"
                     : `表情会直接发到「${draftConfirm.reaction.draft.chatName || draftConfirm.reaction.draft.senderName || "原会话"}」并标记为已发送。${fillOnly ? "网页版仅填入设置只适用于文字回复。" : ""}`) +
@@ -2672,7 +2675,7 @@ export function CopilotPage({
               onToast("草稿状态已变化，请重新检查。", "err");
               return;
             }
-            if (draftConfirm.kind === "rewrite") void handleRegenerate(draft.id, draftConfirm.style);
+            if (draftConfirm.kind === "rewrite") void handleRegenerate(draft, draftConfirm.style);
             else if (draftConfirm.kind === "replace") draftConfirm.run();
             else scheduleReaction(draftConfirm.reaction);
           }}

@@ -352,7 +352,7 @@ export const api = {
     }),
   regenerateCopilotDraft: (
     id: number,
-    opts: { instruction?: string; style?: CopilotRewriteStyle } = {},
+    opts: { instruction?: string; style?: CopilotRewriteStyle; replyText?: string } = {},
   ) =>
     request<{ ok: boolean; draft: CopilotDraftRecord }>(
       `/api/copilot/drafts/${id}/regenerate`,

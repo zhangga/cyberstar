@@ -1543,7 +1543,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
       };
     }
 
-    const actionKind =
+    // A rewrite submit includes reply_text too. Its button name takes precedence over send.
+    const rewriteButton = actionName.match(/^btn_rewrite_(\d+)_(concise|polite|defer)$/);
+    if (actionName.startsWith("btn_rewrite_") && !rewriteButton) {
+      return { toast: { type: "warning", content: "改写按钮已失效，请刷新卡片" } };
+    }
+    const actionKind = rewriteButton ? "rewrite" :
       String(actionValue.action ?? "") ||
       (actionName.startsWith("btn_meego_publish_") || "meego_comment" in formValue
         ? "meego_publish"
@@ -1900,7 +1905,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     // Resolve draft ID from actionName ("btn_send_12" / "btn_refine_12"), actionValue.draftId, or cardMessageId
-    let draftId = Number(actionValue.draftId ?? 0);
+    let draftId = Number(rewriteButton?.[1] ?? actionValue.draftId ?? 0);
     if (!Number.isFinite(draftId) || draftId <= 0) {
       const m = actionName.match(/^btn_(?:send|refine)_(\d+)(?:_(?:send|fill_only))?$/);
       if (m) draftId = Number(m[1]);
@@ -2128,7 +2133,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     if (actionKind === "rewrite") {
-      const rawStyle = String(actionValue.style ?? "");
+      const rawStyle = rewriteButton?.[2] ?? String(actionValue.style ?? "");
+      const replyText = typeof formValue.reply_text === "string" ? formValue.reply_text : undefined;
       const style: CopilotRewriteStyle =
         rawStyle === "concise" || rawStyle === "polite" || rawStyle === "defer"
           ? rawStyle
@@ -2138,22 +2144,25 @@ export class FeishuCopilotPlugin extends BasePlugin {
       // If LLM is enabled, run asynchronously to stay well under Feishu's 3-second callback timeout,
       // then patch the card in-place with the newly generated draft.
       if (this.ai.isReady()) {
-        void this.regenerateDraft(draft.id, undefined, style).catch(() => {});
+        void this.regenerateDraft(draft.id, undefined, style, { replyText }).catch(() => {});
         return {
           toast: { type: "info", content: `正在按「${styleMeta.label}」风格重写草稿...` },
         };
       }
 
-      const updated = await this.regenerateDraft(draft.id, undefined, style, {
-        skipPatchCard: true,
-      });
-      return {
-        toast: { type: "success", content: `已切换为「${styleMeta.label}」风格草稿` },
-        card: {
-          type: "raw",
-          data: this.buildDraftCard(updated),
-        },
-      };
+      try {
+        const updated = await this.regenerateDraft(draft.id, undefined, style, {
+          skipPatchCard: true,
+          replyText,
+        });
+        return {
+          toast: { type: "success", content: `已切换为「${styleMeta.label}」风格模板` },
+          card: { type: "raw", data: this.buildDraftCard(updated) },
+        };
+      } catch (err) {
+        // Replacing the card here would reset the user's unsaved form input.
+        return { toast: { type: "warning", content: err instanceof Error ? err.message : String(err) } };
+      }
     }
 
     if (actionKind === "react") {
@@ -2589,7 +2598,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     draftId: number,
     extraInstruction?: string,
     rewriteStyle?: CopilotRewriteStyle,
-    opts: { skipPatchCard?: boolean } = {},
+    opts: { skipPatchCard?: boolean; replyText?: string } = {},
   ): Promise<CopilotDraftRecord> {
     let draft = this.storage.getCopilotDraft(draftId);
     if (!draft) {
@@ -2608,6 +2617,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
     });
 
     const cachedLinks = this.buildCachedLinkContext(draft.originalText);
+    // Feishu submits the prefilled suggestion even when the user hasn't edited it.
+    const hasManualEdits = !!draft.editedReply ||
+      (opts.replyText !== undefined && opts.replyText !== draft.suggestedReply);
+    if (hasManualEdits && !this.ai.isReady()) {
+      throw new Error("AI 未启用或配置不完整，无法改写，已保留手动编辑的内容");
+    }
     const aiRes = await this.ai.draftFeishuReply({
       chatName: draft.chatName,
       chatType: draft.chatType,
@@ -2619,6 +2634,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
       extraInstruction,
       rewriteStyle,
+      rewriteSource: resolveReplyText(opts.replyText, draft.editedReply || draft.suggestedReply),
       allowSilentSkip: false,
       memoryContext: draftCtx.memoryPromptBlock,
       projectAgentsContext: draftCtx.projectAgentsContext,
@@ -2626,16 +2642,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
       enableEmojiReactions: this.configManager.config.feishuCopilot.enableEmojiReactions,
     });
 
-    const agentsSuffix = this.formatAgentsGuideSuffix(draftCtx.agentsGuideProjects);
-    const linkSuffix =
-      cachedLinks.hits.length > 0 ? ` · 🔗 已结合 ${cachedLinks.hits.length} 个链接摘要` : "";
     this.assertDraftCurrent(draft);
+    const suggestedReply = aiRes.suggestedReply?.trim();
+    if (!suggestedReply) throw new Error("AI 未返回有效回复，已保留原稿");
     const updated = this.storage.updateCopilotDraft(draft.id, {
-      urgency: aiRes.urgency,
-      aiSummary: aiRes.summary,
-      aiReason: `${aiRes.reason}${agentsSuffix}${linkSuffix}`,
-      suggestedReply: aiRes.suggestedReply,
-      suggestedReaction: aiRes.suggestedReaction ?? "",
+      suggestedReply,
       editedReply: "",
       status: "pending",
       errorMessage: "",

@@ -101,6 +101,141 @@ describe("Legacy draft retention", () => {
   });
 });
 
+describe("Explicit draft rewrites", () => {
+  function setup() {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    rt.configManager.updateFromPatch({
+      feishu: { receiveId: "ou_owner" },
+      ai: { enabled: true, provider: "openai", baseUrl: "https://example.com/v1", apiKey: "test", model: "test" },
+    });
+    const draft = storeDraft(rt, "om_rewrite");
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("offline"));
+    const respond = (reply: unknown, notify = false) => fetch.mockResolvedValueOnce(Response.json({
+      choices: [{ message: { content: JSON.stringify({ should_notify: notify, suggested_reply: reply }) } }],
+    }));
+    return { rt, draft, fetch, respond };
+  }
+
+  it("rewrites the current form input without sending, even when the model says not to notify", async () => {
+    const { rt, draft, fetch, respond } = setup();
+    try {
+      const card = FeishuClient.buildCopilotDraftCard(draft);
+      const form = (card.body as { elements: { tag: string }[] }).elements.find(e => e.tag === "form");
+      const send = vi.spyOn(rt.copilot, "approveAndSendDraft");
+      const regenerate = vi.spyOn(rt.copilot, "regenerateDraft");
+      for (const style of ["concise", "polite", "defer"]) {
+        const name = `btn_rewrite_${draft.id}_${style}`;
+        expect(JSON.stringify(form)).toContain(name);
+        respond(`新回复-${style}`);
+        await rt.copilot.handleCardAction({
+          operator: { open_id: "ou_owner" },
+          action: { name, form_value: { reply_text: `刚输入-${style}` } },
+        });
+        await regenerate.mock.results.at(-1)?.value;
+        expect(fetch.mock.calls.at(-1)?.[1]?.body).toContain(`刚输入-${style}`);
+        expect(rt.storage.getCopilotDraft(draft.id)).toMatchObject({
+          suggestedReply: `新回复-${style}`, editedReply: "", status: "pending", aiReason: draft.aiReason,
+        });
+      }
+      expect(send).not.toHaveBeenCalled();
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("uses stored edits for legacy cards and leaves automatic suppression intact", async () => {
+    const { rt, draft, fetch, respond } = setup();
+    try {
+      respond("简短回复");
+      const updated = await rt.copilot.regenerateDraft(draft.id, undefined, "concise");
+      expect(fetch.mock.calls[0][1]?.body).toContain(draft.editedReply);
+      expect(fetch.mock.calls[0][1]?.body).not.toContain("静默不回复原则");
+      expect(updated.suggestedReply).toBe("简短回复");
+      respond("再次缩短");
+      const regenerate = vi.spyOn(rt.copilot, "regenerateDraft");
+      await rt.copilot.handleCardAction({
+        operator: { open_id: "ou_owner" },
+        action: { value: { action: "rewrite", style: "concise", draftId: String(draft.id) } },
+      });
+      await regenerate.mock.results[0].value;
+      expect(fetch.mock.calls[1][1]?.body).toContain(updated.suggestedReply);
+      expect(rt.storage.getCopilotDraft(draft.id)?.suggestedReply).toBe("再次缩短");
+      respond("不应展示");
+      expect(await rt.ai.draftFeishuReply({ chatType: "group", chatName: "测试", senderName: "同事", messageText: "同步结果" }))
+        .toMatchObject({ shouldNotify: false, suggestedReply: "" });
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it.each([
+    ["disabled", { enabled: false }],
+    ["incomplete", { model: "" }],
+  ] as const)("protects manual edits on the web and cards when AI is %s", async (_, ai) => {
+    const { rt, draft, fetch } = setup();
+    try {
+      rt.configManager.updateFromPatch({ ai });
+      expect(rt.ai.isReady()).toBe(false);
+      const app = createApp(rt);
+      const operator = { open_id: "ou_owner" };
+      const legacy = await rt.copilot.handleCardAction({
+        operator,
+        action: { value: { action: "rewrite", style: "polite", draftId: String(draft.id) } },
+      });
+      expect(legacy.toast).toMatchObject({ type: "warning", content: expect.stringContaining("已保留") });
+      expect(legacy.card).toBeUndefined();
+      expect(rt.storage.getCopilotDraft(draft.id)).toEqual(draft);
+
+      const original = rt.storage.updateCopilotDraft(draft.id, { editedReply: "" })!;
+      const res = await app.request(`/api/copilot/drafts/${draft.id}/regenerate`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ style: "concise", replyText: "周四下午三点，不是上午" }),
+      });
+      expect(res.status).toBe(400);
+      expect(await res.json()).toMatchObject({ error: expect.stringContaining("已保留") });
+      expect(rt.storage.getCopilotDraft(draft.id)).toEqual(original);
+
+      const rewrite = (text: string) => rt.copilot.handleCardAction({
+        operator,
+        action: { name: `btn_rewrite_${draft.id}_concise`, form_value: { reply_text: text } },
+      });
+      const edited = await rewrite("刚在卡片输入的回复");
+      expect(edited.toast).toMatchObject({ type: "warning", content: expect.stringContaining("已保留") });
+      expect(edited.card).toBeUndefined();
+      expect(rt.storage.getCopilotDraft(draft.id)).toEqual(original);
+
+      const unchanged = await rewrite(original.suggestedReply);
+      expect(unchanged.toast).toMatchObject({ type: "success" });
+      expect(rt.storage.getCopilotDraft(draft.id)?.suggestedReply).toBe("收到，我稍后确认回复。");
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("leaves the draft untouched on blank, malformed or failed rewrites", async () => {
+    const { rt, draft, respond, fetch } = setup();
+    try {
+      const app = createApp(rt);
+      respond("  ");
+      respond("", true);
+      respond({ invalid: true });
+      fetch.mockResolvedValueOnce(Response.json({ choices: [{ message: { content: "not JSON" } }] }));
+      for (let i = 0; i < 5; i++) {
+        const res = await app.request(`/api/copilot/drafts/${draft.id}/regenerate`, {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ style: "concise", replyText: "工作台手动编辑" }),
+        });
+        expect(res.status).toBe(400);
+        expect(fetch.mock.calls.at(-1)?.[1]?.body).toContain("工作台手动编辑");
+        expect(rt.storage.getCopilotDraft(draft.id)).toEqual(draft);
+      }
+    } finally {
+      await rt.stop();
+    }
+  });
+});
+
 describe("Copilot delivery safeguards", () => {
   function deferred() {
     let resolve!: () => void;
@@ -203,6 +338,7 @@ describe("Copilot delivery safeguards", () => {
   it("never resurrects a draft sent or dismissed while an AI rewrite or follow-up was running", async () => {
     const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
     try {
+      vi.spyOn(rt.ai, "isReady").mockReturnValue(true);
       const ai = vi.spyOn(rt.ai, "draftFeishuReply");
       for (const method of ["rewrite", "followup"] as const) {
         const draft = storeDraft(rt, "sim_race_" + method);

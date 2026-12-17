@@ -867,8 +867,11 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       const body = (await c.req.json().catch(() => ({}))) as {
         instruction?: string;
         style?: "concise" | "polite" | "defer";
+        replyText?: string;
       };
-      const draft = await rt.copilot.regenerateDraft(id, body.instruction, body.style);
+      const draft = await rt.copilot.regenerateDraft(id, body.instruction, body.style, {
+        replyText: body.replyText,
+      });
       return c.json({ ok: true, draft });
     } catch (err) {
       return c.json(
