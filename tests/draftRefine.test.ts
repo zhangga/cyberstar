@@ -18,7 +18,7 @@ import { LocalProjectIndex } from "../src/server/core/projectIndex.js";
 import { ProjectInvestigator } from "../src/server/core/projectInvestigator.js";
 import { FeishuCopilotPlugin } from "../src/server/plugins/feishuCopilot.js";
 import { Storage } from "../src/server/storage.js";
-import type { CopilotDraftRecord, LocalProjectRecord } from "../src/shared/schemas.js";
+import type { CopilotDraftRecord, LocalProjectRecord, ProjectInvestigationResult } from "../src/shared/schemas.js";
 
 function makeProject(partial: Partial<LocalProjectRecord> & { id: number; name: string }): LocalProjectRecord {
   const now = new Date().toISOString();
@@ -254,6 +254,7 @@ describe("Card 2.0 refine form, Bot DM quote-reply, and FeishuCopilotPlugin.refi
   }
 
   afterEach(() => {
+    vi.restoreAllMocks();
     for (const s of storages.splice(0)) {
       try {
         s.close();
@@ -339,8 +340,113 @@ describe("Card 2.0 refine form, Bot DM quote-reply, and FeishuCopilotPlugin.refi
     expect(patchCardSpy).toHaveBeenCalledTimes(1);
   });
 
+  const partialResult: ProjectInvestigationResult = {
+    ok: true,
+    engineUsed: "openai_tools",
+    projectsInspected: [{ id: 2, name: "Client_Demo", rootPath: "/work/Client_Demo" }],
+    hasClearAnswer: false,
+    summary: "已找到布局配置表，尚未核实表内是否有数据。",
+    analysis: "已定位配置文件，未读取到数据行。",
+    locations: [],
+    suggestedReply: "",
+    steps: [],
+    durationMs: 10,
+  };
+
+  it("refreshes the reply on the card when a follow-up only partially answers the question", async () => {
+    const { copilot, storage, patchCardSpy, draft, recB } = setupHarness();
+    const { summary } = partialResult;
+    const instruction = "查下布局配置表里有没有数据";
+    const reply = "布局配置表找到了，里面有没有数据还没确认。";
+    const respond = (body: object) => Response.json({ choices: [{ message: { content: JSON.stringify(body) } }] });
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected request"))
+      .mockResolvedValueOnce(respond({
+        has_clear_answer: false, summary, analysis: partialResult.analysis, suggested_reply: "",
+      }))
+      .mockResolvedValueOnce(respond({ should_notify: false, suggested_reply: reply }));
+    const refine = vi.spyOn(copilot, "refineDraft");
+    await copilot.handleCardAction({
+      operator: { open_id: "ou_owner_1" },
+      action: {
+        name: `btn_refine_${draft.id}`,
+        form_value: { refine_project: `project:${recB.id}`, refine_instruction: instruction },
+      },
+      context: { open_message_id: draft.cardMessageId },
+    });
+    await refine.mock.results[0].value;
+
+    const updated = storage.getCopilotDraft(draft.id)!;
+    expect(updated.aiSummary).toBe(summary);
+    expect(updated.suggestedReply).not.toBe(draft.suggestedReply);
+    expect(updated.suggestedReply).toBe(reply);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    const rewrite = JSON.parse(String(fetch.mock.calls[1][1]?.body)).messages[1].content;
+    expect(rewrite).toContain(instruction);
+    expect(rewrite).toContain(draft.originalText);
+    expect(rewrite).toContain(summary);
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+    expect(patchCardSpy.mock.calls[0][1].body).toMatchObject({
+      elements: expect.arrayContaining([expect.objectContaining({
+        tag: "form",
+        elements: expect.arrayContaining([expect.objectContaining({ name: "reply_text", default_value: reply })]),
+      })]),
+    });
+  });
+
+  it("also rewrites a repeated suggestion from the standalone project check", async () => {
+    const { copilot, investigator, ai, draft, patchCardSpy } = setupHarness();
+    vi.spyOn(investigator, "investigate").mockResolvedValue({
+      ...partialResult, hasClearAnswer: true, suggestedReply: ` ${draft.suggestedReply} `,
+    });
+    const reply = "布局配置表已定位，数据还需核实。";
+    vi.spyOn(ai, "draftFeishuReply").mockResolvedValue({
+      shouldNotify: true, urgency: "normal", summary: "", suggestedReply: reply, reason: "",
+    });
+    const updated = await copilot.investigateAndPatchDraft(draft.id);
+    expect(updated?.suggestedReply).toBe(reply);
+    expect(updated?.aiSummary).toBe(partialResult.summary);
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["offline", "empty", "unchanged", "disabled"])("flags a failed follow-up rewrite (%s) without losing edits", async (mode) => {
+    const { copilot, storage, investigator, ai, draft, patchCardSpy } = setupHarness();
+    const editedReply = "我手动改过的内容";
+    storage.updateCopilotDraft(draft.id, { editedReply, status: "failed", errorMessage: "上次发送失败" });
+    vi.spyOn(investigator, "investigate").mockResolvedValue(partialResult);
+    const rewrite = vi.spyOn(ai, "draftFeishuReply").mockRejectedValue(new Error("offline"));
+    if (mode === "disabled") vi.spyOn(ai, "isReady").mockReturnValue(false);
+    if (mode === "empty" || mode === "unchanged") {
+      rewrite.mockResolvedValue({
+        shouldNotify: true, urgency: "normal", summary: "", reason: "",
+        suggestedReply: mode === "empty" ? "  " : draft.suggestedReply,
+      });
+    }
+    const result = await copilot.refineDraft(draft.id, { instruction: "查下配置表", source: "web" });
+    expect(result.error).toContain("已保留原稿");
+    expect(result.draft).toMatchObject({
+      aiSummary: partialResult.summary, suggestedReply: draft.suggestedReply, editedReply,
+      status: "failed", errorMessage: "上次发送失败",
+    });
+    expect(JSON.stringify(patchCardSpy.mock.calls[0][1])).toContain("已保留原稿");
+    if (mode === "disabled") expect(rewrite).not.toHaveBeenCalled();
+  });
+
+  it("discards a late investigation rewrite after the owner handles the draft", async () => {
+    const { copilot, storage, investigator, ai, draft, patchCardSpy } = setupHarness();
+    vi.spyOn(investigator, "investigate").mockResolvedValue(partialResult);
+    vi.spyOn(ai, "draftFeishuReply").mockImplementation(async () => {
+      await copilot.dismissDraft(draft.id);
+      return { shouldNotify: true, urgency: "normal", summary: "", reason: "", suggestedReply: "迟到的回复" };
+    });
+    await expect(copilot.refineDraft(draft.id, { instruction: "查下配置表", source: "card" }))
+      .rejects.toThrow("未覆盖原稿");
+    expect(storage.getCopilotDraft(draft.id)).toMatchObject({ status: "dismissed", suggestedReply: draft.suggestedReply });
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+  });
+
   it("handles Bot DM direct quote-reply to a draft card with owner guard and deduplication", async () => {
-    const { storage, copilot, investigator, patchCardSpy, draft, recB } = setupHarness();
+    const { storage, copilot, investigator, ai, patchCardSpy, draft, recB } = setupHarness();
+    const rewrite = vi.spyOn(ai, "draftFeishuReply").mockRejectedValue(new Error("unexpected rewrite"));
     const invSpy = vi.spyOn(investigator, "investigate").mockResolvedValue({
       ok: true,
       engineUsed: "openai_tools",
@@ -383,6 +489,7 @@ describe("Card 2.0 refine form, Bot DM quote-reply, and FeishuCopilotPlugin.refi
     expect(invSpy).toHaveBeenCalledTimes(1);
     expect(invSpy.mock.calls[0][0].projectIds).toEqual([recB.id]);
     expect(patchCardSpy).toHaveBeenCalledTimes(1);
+    expect(rewrite).not.toHaveBeenCalled();
 
     const updated = storage.getCopilotDraft(draft.id)!;
     expect(updated.suggestedReply).toContain("客户端代码");

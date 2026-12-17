@@ -18,6 +18,7 @@ import {
   type FeishuCopilotConfig,
   type NetworkProbeKind,
   type NetworkProbeResult,
+  type ProjectInvestigationResult,
   type ProjectMatchHit,
   type ResolvedLinkSummary,
 } from "../../shared/schemas.js";
@@ -2685,26 +2686,74 @@ export class FeishuCopilotPlugin extends BasePlugin {
       return draft;
     }
 
-    const locText =
-      inv.locations.length > 0
-        ? ` · 定位：${inv.locations
-            .slice(0, 2)
-            .map((l) => `${l.project}/${l.relPath}:${l.line}`)
-            .join("、")}`
-        : "";
-    const projNames = inv.projectsInspected.map((p) => p.name).join("、");
-    this.assertDraftCurrent(draft);
-    const updated = this.storage.updateCopilotDraft(draft.id, {
-      aiSummary: inv.summary || draft.aiSummary,
-      aiReason: `🔍 已查本地工程 ${projNames}（${inv.steps.length}步）${locText}`,
-      suggestedReply: inv.suggestedReply || draft.suggestedReply,
-      editedReply: "",
-    });
-    if (!updated) return null;
-
+    const { draft: updated } = await this.applyDraftInvestigation(draft, inv, invCtx.memoryPromptBlock);
     await this.patchDraftCard(updated);
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
+  }
+
+  private async applyDraftInvestigation(
+    draft: CopilotDraftRecord,
+    inv: ProjectInvestigationResult,
+    memoryContext?: string,
+    followup?: { instruction: string; shortInst: string },
+  ): Promise<DraftRefineResult> {
+    const newReply = (text: string) => {
+      const reply = text.trim();
+      return reply === draft.suggestedReply.trim() || reply === draft.editedReply.trim() ? "" : reply;
+    };
+    let suggestedReply = inv.hasClearAnswer === false ? "" : newReply(inv.suggestedReply);
+
+    // The investigator intentionally withholds uncertain answers. For an explicit check,
+    // rewrite the latest findings, not the stale reply or the investigator's private analysis.
+    if (!suggestedReply && this.ai.isReady()) {
+      this.assertDraftCurrent(draft);
+      const rewritten = await this.ai.draftFeishuReply({
+        chatName: draft.chatName,
+        chatType: draft.chatType,
+        senderName: draft.senderName,
+        messageText: draft.originalText,
+        selfName: this.feishuUser.getSafeStatus().userName || undefined,
+        customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
+        memoryContext,
+        rewriteSource: inv.summary,
+        extraInstruction: [
+          followup ? `用户最新追问：${followup.instruction}` : "",
+          `上一版回复（仅供对照，不是事实依据）：${draft.editedReply || draft.suggestedReply}`,
+          "将本轮工程排查摘要改写成给同事的简短回复，直接回应原消息和追问，不要重复上一版。",
+          "只陈述本轮已核实的事实，明确说明尚未确认的部分，必要时只追问缺失信息。不得猜测结论、透露内部路径或转述用户指示。",
+        ].filter(Boolean).join("\n"),
+        allowSilentSkip: false,
+        enableEmojiReactions: false,
+      }).catch(() => null);
+      if (rewritten) suggestedReply = newReply(rewritten.suggestedReply);
+    }
+
+    const projectsInspected = inv.projectsInspected.map((p) => p.name);
+    const names = projectsInspected.join("、");
+    const locations = inv.locations.slice(0, 2).map((l) => `${l.project}/${l.relPath}:${l.line}`);
+    const error = suggestedReply ? "" : "本轮排查未生成新回复，已保留原稿";
+    const aiReason = [
+      `${followup ? "💬 已按指示重查工程" : "🔍 已查本地工程"} ${names}（${inv.steps.length}步）`,
+      error,
+      locations.length ? `定位：${locations.join("、")}` : "",
+      followup ? `指示：${followup.shortInst}` : "",
+    ].filter(Boolean).join(" · ");
+
+    this.assertDraftCurrent(draft);
+    const updated = this.storage.updateCopilotDraft(draft.id, {
+      aiSummary: inv.summary || draft.aiSummary,
+      aiReason,
+      ...(suggestedReply ? { suggestedReply, editedReply: "", suggestedReaction: "" } : {}),
+      ...(suggestedReply && followup ? { status: "pending", errorMessage: "" } : {}),
+    })!;
+    return {
+      draft: updated,
+      action: "investigate",
+      projectsInspected,
+      summaryNote: error || `已排查工程 ${names} 并更新草稿`,
+      ...(error ? { error } : {}),
+    };
   }
 
   /**
@@ -3163,30 +3212,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
           throw new Error(failMsg);
         }
 
-        const locText =
-          inv.locations.length > 0
-            ? ` · 定位：${inv.locations
-                .slice(0, 2)
-                .map((l) => `${l.project}/${l.relPath}:${l.line}`)
-                .join("、")}`
-            : "";
-        const projNames = inv.projectsInspected.map((p) => p.name);
-        const updated = this.storage.updateCopilotDraft(draft.id, {
-          aiSummary: inv.summary || draft.aiSummary,
-          aiReason: `💬 已按指示重查工程 ${projNames.join("、")}（${inv.steps.length}步）${locText} · 指示：${shortInst}`,
-          suggestedReply: inv.suggestedReply || draft.suggestedReply,
-          editedReply: "",
-          status: "pending",
-          errorMessage: "",
-        })!;
-
-        await patchAndEmit(updated);
-        return {
-          draft: updated,
-          action: "investigate",
-          summaryNote: `已改查工程 ${projNames.join("、")} 并更新草稿`,
-          projectsInspected: projNames,
-        };
+        const result = await this.applyDraftInvestigation(draft, inv, refineInvCtx.memoryPromptBlock, {
+          instruction: effectiveInstruction,
+          shortInst,
+        });
+        await patchAndEmit(result.draft);
+        return result;
       }
 
       // ---- Branch 2: Resolve links via configured local CLI Agent ----
@@ -3369,11 +3400,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
     }
 
     try {
-      await this.refineDraft(input.draft.id, {
+      const result = await this.refineDraft(input.draft.id, {
         instruction: enrichedInstruction,
         source: "bot_dm",
       });
-      if (this.feishuUser.getSafeStatus().authorized) {
+      if (!result.error && this.feishuUser.getSafeStatus().authorized) {
         void this.feishuUser
           .addMessageReactionAsUser(input.messageId, "DONE")
           .catch(() => {});
