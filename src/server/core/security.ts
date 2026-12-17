@@ -334,6 +334,8 @@ export function resolveWindowsNodeBinary(
     isFileSync?: (p: string) => boolean;
   } = {},
 ): string | null {
+  // The shim and PATH always use Windows syntax, including when inspected on other hosts.
+  const { join, basename, delimiter } = path.win32;
   const checkFile = (candidate: string): boolean => {
     if (!candidate) return false;
     try {
@@ -347,33 +349,33 @@ export function resolveWindowsNodeBinary(
 
   // 1) Sibling node.exe next to the `.cmd` shim (mirrors npm's own shim logic)
   if (cmdDir) {
-    const sibling = path.join(cmdDir, "node.exe");
+    const sibling = join(cmdDir, "node.exe");
     if (checkFile(sibling)) return sibling;
   }
 
   // 2) Search PATH for node.exe
   const pathEnv = opts.pathEnv ?? process.env.PATH ?? "";
   const pathDirs = pathEnv
-    .split(";")
+    .split(delimiter)
     .map((d) => d.trim().replace(/^"|"$/g, ""))
     .filter(Boolean);
   for (const dir of pathDirs) {
-    const candidate = path.join(dir, "node.exe");
+    const candidate = join(dir, "node.exe");
     if (checkFile(candidate)) return candidate;
   }
 
   // 3) Common Windows Node.js installation paths (in case Electron GUI PATH is minimal)
   const commonCandidates = [
-    process.env.ProgramFiles ? path.join(process.env.ProgramFiles, "nodejs", "node.exe") : "",
+    process.env.ProgramFiles ? join(process.env.ProgramFiles, "nodejs", "node.exe") : "",
     process.env["ProgramFiles(x86)"]
-      ? path.join(process.env["ProgramFiles(x86)"], "nodejs", "node.exe")
+      ? join(process.env["ProgramFiles(x86)"], "nodejs", "node.exe")
       : "",
-    process.env.NVM_SYMLINK ? path.join(process.env.NVM_SYMLINK, "node.exe") : "",
+    process.env.NVM_SYMLINK ? join(process.env.NVM_SYMLINK, "node.exe") : "",
     process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, "Volta", "bin", "node.exe")
+      ? join(process.env.LOCALAPPDATA, "Volta", "bin", "node.exe")
       : "",
     process.env.LOCALAPPDATA
-      ? path.join(process.env.LOCALAPPDATA, "Programs", "nodejs", "node.exe")
+      ? join(process.env.LOCALAPPDATA, "Programs", "nodejs", "node.exe")
       : "",
   ];
   for (const candidate of commonCandidates) {
@@ -383,7 +385,7 @@ export function resolveWindowsNodeBinary(
   // 4) Use process.execPath ONLY when running under genuine Node.js (never Electron GUI binary)
   const isElectron = opts.isElectron ?? Boolean("electron" in process.versions);
   const execPath = opts.execPath ?? process.execPath;
-  if (!isElectron && path.basename(execPath).toLowerCase() === "node.exe" && checkFile(execPath)) {
+  if (!isElectron && basename(execPath).toLowerCase() === "node.exe" && checkFile(execPath)) {
     return execPath;
   }
 

@@ -1012,7 +1012,7 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
     expect(resolvedMissing).toBeNull();
 
     // Sibling node.exe next to .cmd takes priority
-    const siblingNode = path.join(npmDir, "node.exe");
+    const siblingNode = path.win32.join(npmDir, "node.exe");
     const resolvedSibling = resolveWindowsNodeBinary(npmDir, {
       pathEnv: "C:\\Program Files\\nodejs",
       execPath: electronExe,
@@ -1021,5 +1021,13 @@ describe("Two-Phase Confirm-Before-Write Action Execution", () => {
         p.toLowerCase() === siblingNode.toLowerCase() || p.toLowerCase() === realNode.toLowerCase(),
     });
     expect(resolvedSibling?.toLowerCase()).toBe(siblingNode.toLowerCase());
+
+    const standalone = "D:\\Standalone\\node.exe";
+    expect(resolveWindowsNodeBinary("", {
+      pathEnv: "",
+      execPath: standalone,
+      isElectron: false,
+      isFileSync: candidate => candidate === standalone,
+    })).toBe(standalone);
   });
 });
