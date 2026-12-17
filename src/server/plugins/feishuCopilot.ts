@@ -9,6 +9,7 @@ import {
   stripAiGeneratedTag,
   type CopilotChatType,
   type CopilotDraftRecord,
+  type CopilotDraftResult,
   type CopilotFocusState,
   type CopilotRewriteStyle,
   type CopilotStatusResponse,
@@ -124,6 +125,7 @@ function shouldAutoInvestigateQuestion(text: string, excludeFileNames: string[] 
     /[?？]|谁|哪|什么|怎么|为啥|为什么|报错|异常|失败|崩|卡|提交|commit|svn|git|日志|版本|分支|改动|改了|代码|配置|接口|函数|文件|查一下|查下|看下|帮我看|定位|原因|排查/i.test(
       clean,
     ) ||
+    /(?:(?:是不是|是否)\s*(?:没有?|有)|有没(?:有)?)\s*数据/.test(clean) ||
     /[A-Za-z0-9_.-]+\.(?:ts|tsx|js|jsx|go|py|cpp|h|cs|java|json|yaml|yml|md|ps1|sh)/i.test(clean) ||
     /[a-z][A-Z][a-z]/.test(clean)
   );
@@ -4139,18 +4141,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
               shouldAutoInvestigateQuestion(recallQuestion, recallExcludeFiles),
           );
 
-          let aiRes: {
-            shouldNotify: boolean;
-            urgency: "high" | "normal" | "low";
-            summary: string;
-            suggestedReply: string;
-            suggestedReaction?: string;
-            reason: string;
-          };
+          let inv: ProjectInvestigationResult | undefined;
           let autoInvTag = "";
 
           if (canAutoInvestigate && this.investigator && recallCtx.matchedProjects.length > 0) {
-            const inv = await this.investigator.investigate({
+            inv = await this.investigator.investigate({
               question: recallQuestion,
               chatName: entry.chat.name,
               senderName: enrichedMsg.senderName || entry.chat.name,
@@ -4158,7 +4153,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
               projectIds: recallCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
               maxSteps: 5,
             });
-            if (inv.ok && inv.suggestedReply) {
+            if (inv.ok) {
               const locStr =
                 inv.locations.length > 0
                   ? `（${inv.locations
@@ -4167,37 +4162,22 @@ export class FeishuCopilotPlugin extends BasePlugin {
                       .join("、")}）`
                   : "";
               autoInvTag = `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`;
-              aiRes = {
-                shouldNotify: true,
-                urgency: "normal",
-                summary: inv.summary || enrichedMsg.text.slice(0, 50),
-                suggestedReply: inv.suggestedReply,
-                reason: autoInvTag,
-              };
-            } else {
-              aiRes = await this.ai.draftFeishuReply({
-                chatName: entry.chat.name,
-                chatType: entry.chat.chatType,
-                senderName: enrichedMsg.senderName || entry.chat.name,
-                messageText: enrichedMsg.text,
-                selfName,
-                hostPlatform,
-                quotedMessage: quotedRecallObj,
-                recentContext,
-                urgentKeywords: this.configManager.config.filters.urgentKeywords,
-                customSystemPrompt: cfg.systemPrompt,
-                mentionHint: `用户主动给这条消息贴了「${recallLabel}」表情要求 CyberStar 捞回处理，请认真分析并起草回复`,
-                allowSilentSkip: false,
-                memoryContext: recallCtx.memoryPromptBlock,
-                projectAgentsContext: recallCtx.projectAgentsContext,
-                calendarContext: calCtx.promptBlock || undefined,
-                historyContext: histCtx.promptBlock || undefined,
-                linkContext: recallCachedLinks.promptBlock || undefined,
-                enableEmojiReactions: cfg.enableEmojiReactions,
-              });
             }
+          }
+
+          const findings = inv?.ok ? inv.summary.trim() : "";
+          const directReply = inv?.ok && inv.hasClearAnswer !== false ? inv.suggestedReply.trim() : "";
+          let aiRes: CopilotDraftResult;
+          if (directReply) {
+            aiRes = {
+              shouldNotify: true,
+              urgency: "normal",
+              summary: findings || enrichedMsg.text.slice(0, 50),
+              suggestedReply: directReply,
+              reason: autoInvTag,
+            };
           } else {
-            aiRes = await this.ai.draftFeishuReply({
+            const recallInput = {
               chatName: entry.chat.name,
               chatType: entry.chat.chatType,
               senderName: enrichedMsg.senderName || entry.chat.name,
@@ -4208,15 +4188,37 @@ export class FeishuCopilotPlugin extends BasePlugin {
               recentContext,
               urgentKeywords: this.configManager.config.filters.urgentKeywords,
               customSystemPrompt: cfg.systemPrompt,
-              mentionHint: `用户主动给这条消息贴了「${recallLabel}」表情要求 CyberStar 捞回处理，请认真分析并起草回复`,
+              mentionHint: `用户主动贴了「${recallLabel}」表情要求起草回复`,
+              extraInstruction: [
+                "这是用户主动捞回的消息，即使是本人自聊或群聊未点名，也请针对消息本身拟答。",
+                findings ? `本轮工程排查摘要（仅作事实参考）：${findings}` : "",
+                "只陈述已核实的事实。证据不足时说明尚未确认的部分，必要时追问具体缺失信息，不要编造结论或透露内部路径。",
+              ].filter(Boolean).join("\n"),
               allowSilentSkip: false,
+              useTemplateFallback: false,
               memoryContext: recallCtx.memoryPromptBlock,
               projectAgentsContext: recallCtx.projectAgentsContext,
               calendarContext: calCtx.promptBlock || undefined,
               historyContext: histCtx.promptBlock || undefined,
               linkContext: recallCachedLinks.promptBlock || undefined,
               enableEmojiReactions: cfg.enableEmojiReactions,
-            });
+            };
+            aiRes = await this.ai.draftFeishuReply(recallInput);
+            if (findings) aiRes = { ...aiRes, summary: findings, reason: autoInvTag };
+
+            // A recall always creates a pending card. Retry once in drafting-only mode if
+            // the model treated it as ordinary inbox triage and supplied no reply.
+            if (!aiRes.suggestedReply.trim()) {
+              const retry = this.ai.isReady()
+                ? await this.ai.draftFeishuReply({ ...recallInput, rewriteSource: findings }).catch(() => null)
+                : null;
+              const reply = retry?.suggestedReply.trim();
+              aiRes = {
+                ...aiRes,
+                suggestedReply: reply || "这个情况还没确认，方便补充一下具体场景吗？",
+                reason: [autoInvTag, reply ? "已按要求补写回复" : "未生成有效回复，已使用兜底文案"].filter(Boolean).join(" · "),
+              };
+            }
           }
 
           const recallPrefix = `[${recallLabel}·表情捞回] `;

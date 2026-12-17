@@ -934,6 +934,8 @@ export class AITriageClient {
     explicitlyAddressedToMe?: boolean;
     addressingHint?: string;
     allowSilentSkip?: boolean;
+    // Callers with their own recovery path can request the raw (possibly empty) reply.
+    useTemplateFallback?: boolean;
     memoryContext?: string;
     projectAgentsContext?: string;
     calendarContext?: string;
@@ -955,7 +957,7 @@ export class AITriageClient {
     const fallbackSummary =
       preview.length > 56 ? `${preview.slice(0, 56)}…` : preview || "（非文本消息）";
     const styleMeta = input.rewriteStyle ? REWRITE_STYLE_PROMPTS[input.rewriteStyle] : null;
-    const fallbackReply = styleMeta
+    const fallbackReply = input.useTemplateFallback === false ? "" : styleMeta
       ? input.chatType === "p2p"
         ? styleMeta.fallbackP2P
         : styleMeta.fallbackGroup
@@ -1085,6 +1087,9 @@ export class AITriageClient {
       ) {
         effectiveSystemPrompt = `${effectiveSystemPrompt}${PROFILE_MEMORY_PROMPT_EXTENSION}`;
       }
+      if (input.allowSilentSkip === false) {
+        effectiveSystemPrompt += "\n本次已明确要求起草回复，不适用静默规则。should_notify 必须为 true，suggested_reply 不得为空。证据不足时请明确尚未确认的部分或简短询问缺失信息。";
+      }
 
       const content = await this.completeText({
         systemPrompt: effectiveSystemPrompt,
@@ -1101,9 +1106,9 @@ export class AITriageClient {
 
       const rawHasClear = parsed.has_clear_answer ?? parsed.hasClearAnswer;
       const hasClearAnswer = typeof rawHasClear === "boolean" ? rawHasClear : undefined;
-      let shouldNotify =
-        typeof parsed.should_notify === "boolean" ? parsed.should_notify : true;
-      const rawSuggestedReply = String(parsed.suggested_reply ?? "").trim();
+      const rawSuggestedReply = typeof parsed.suggested_reply === "string" ? parsed.suggested_reply.trim() : "";
+      // A notification decision must not discard text the user explicitly requested.
+      let shouldNotify = input.allowSilentSkip === false || parsed.should_notify !== false;
       let aiReaction = allowReactions
         ? normalizeFeishuEmojiType(parsed.suggested_reaction ?? parsed.suggestedReaction)
         : "";

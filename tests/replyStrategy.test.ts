@@ -33,6 +33,115 @@ afterEach(() => {
   }
 });
 
+describe("Explicit reaction recalls", () => {
+  function setupRecall() {
+    const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
+    rt.configManager.updateFromPatch({
+      ai: { provider: "openai", enabled: true, baseUrl: "https://api.example.com/v1", apiKey: "test", model: "m" },
+      feishuCopilot: { reactionRecallEnabled: true, wsCallbacksEnabled: false },
+      aiCommand: { enabled: false },
+    });
+    const now = Date.now();
+    const message: FeishuUserMessageItem = {
+      messageId: "om_self_question", chatId: "oc_self", msgType: "text", text: "现在活动奖励是不是没数据啊",
+      senderId: "ou_me", senderName: "小林", senderType: "user", deleted: false, threadId: "",
+      createdAtMs: now, createdAtIso: new Date(now).toISOString(),
+    };
+    const user = rt.feishuUser;
+    vi.spyOn(user, "getSafeStatus").mockReturnValue({ ...user.getSafeStatus(), authorized: true, openId: "ou_me", userName: "小林" });
+    vi.spyOn(user, "listUserChats").mockResolvedValue([
+      { chatId: message.chatId, name: "小林", chatType: "p2p", p2pTargetId: "ou_me", external: false },
+    ]);
+    vi.spyOn(user, "listChatMessages").mockResolvedValue([message]);
+    vi.spyOn(user, "batchQueryMessageReactions").mockResolvedValue(new Map([[message.messageId, [{
+      reactionId: "react_typing", operatorId: "ou_me", operatorType: "user", emojiType: "Typing", actionTimeMs: now,
+    }]]]));
+    vi.spyOn(rt.feishu, "canSend").mockReturnValue(true);
+    const sendCard = vi.spyOn(rt.feishu, "sendCard").mockResolvedValue("om_recall_card");
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("Unexpected request"));
+    const respond = (data: object) => fetch.mockResolvedValueOnce(Response.json({
+      choices: [{ message: { content: JSON.stringify(data) } }],
+    }));
+    return { rt, message, sendCard, fetch, respond };
+  }
+
+  it.each([false, true])("retries a blank first draft on self-chat recall (should_notify=%s)", async (notify) => {
+    const { rt, sendCard, respond, fetch } = setupRecall();
+    try {
+      respond({
+        should_notify: notify, has_clear_answer: false, summary: "活动奖励是否有数据尚未确认",
+        reason: "本人在自聊中提问", suggested_reply: "  ",
+      });
+      const reply = "还没确认奖励数据，你看的是哪一期活动？";
+      respond({ suggested_reply: reply });
+      const scan = await rt.copilot.scanUnreadMessages();
+      expect(scan.reactionRecalled).toBe(1);
+      const draft = rt.storage.getCopilotDraft(scan.drafts[0].id)!;
+      expect(draft.status).toBe("pending");
+      expect(draft.suggestedReply).toBe(reply);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect((await rt.copilot.scanUnreadMessages()).reactionRecalled).toBe(0);
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(sendCard.mock.calls[0][0])).toContain(`"default_value":"${reply}"`);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("keeps a usable reply even when the model would not notify on the original message", async () => {
+    const { rt, fetch, respond } = setupRecall();
+    try {
+      const reply = "你说的是本期还是上期的奖励？";
+      respond({ should_notify: false, suggested_reply: reply });
+      const scan = await rt.copilot.scanUnreadMessages();
+      expect(scan.drafts[0].suggestedReply).toBe(reply);
+      expect(fetch).toHaveBeenCalledTimes(1);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("investigates data questions without punctuation and uses partial findings in the first reply", async () => {
+    const { rt, fetch, respond, message } = setupRecall();
+    try {
+      const project = rt.storage.upsertLocalProject({
+        name: "demo-server", rootPath: makeTmpDir(), description: "", aliases: ["活动奖励"],
+        techStack: [], gitBranch: "main", boundChats: [], enabled: true,
+      });
+      const summary = "已找到奖励配置表，尚未核实有效数据行。";
+      const investigate = vi.spyOn(rt.investigator, "investigate").mockResolvedValue({
+        ok: true, engineUsed: "openai_tools", projectsInspected: [project], hasClearAnswer: false,
+        summary, analysis: "内部排查记录", suggestedReply: "", steps: [], locations: [], durationMs: 1,
+      });
+      const reply = "奖励配置表找到了，还没确认里面有没有有效数据。";
+      respond({ suggested_reply: reply });
+      const scan = await rt.copilot.scanUnreadMessages();
+      expect(investigate).toHaveBeenCalledWith(expect.objectContaining({ question: message.text, projectIds: [project.id] }));
+      expect(fetch.mock.calls[0][1]?.body).toContain(summary);
+      expect(fetch.mock.calls[0][1]?.body).not.toContain("内部排查记录");
+      expect(scan.drafts[0]).toMatchObject({ suggestedReply: reply, aiSummary: summary, status: "pending" });
+      expect(scan.drafts[0].aiReason).toContain("已自动查本地工程 demo-server");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it.each(["empty", "offline"])("keeps the card editable if the explicit retry fails (%s)", async (mode) => {
+    const { rt, fetch, respond, sendCard } = setupRecall();
+    try {
+      respond({ should_notify: false, suggested_reply: " " });
+      if (mode === "empty") respond({ suggested_reply: "  " });
+      const { drafts } = await rt.copilot.scanUnreadMessages();
+      expect(drafts[0].suggestedReply.trim()).not.toBe("");
+      expect(drafts[0].aiReason).toContain("兜底");
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+    } finally {
+      await rt.stop();
+    }
+  });
+});
+
 describe("Reply Strategy Optimizations (Silence Policy, Project AGENTS.md, AI Marker Switch)", () => {
   it("handles AI-generated tag application and stripping idempotently", () => {
     expect(applyAiGeneratedTag("好的，已完成处理。", { enabled: true })).toBe(
