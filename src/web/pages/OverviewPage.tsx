@@ -1,14 +1,19 @@
-import { useState, useEffect, type FormEvent } from "react";
+import { useState, useEffect, useRef, type FormEvent } from "react";
 import {
   ArrowRight, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock3,
   FlaskConical, Layers3, ListChecks, MessageSquareText, Orbit, Play, Plus, RefreshCw,
   SquareTerminal, Zap, Activity, Inbox, Settings2, Send, ShieldCheck, CircleAlert, ChartColumn,
+  Check, Undo2, X, CalendarClock, Star, UserRound,
 } from "lucide-react";
 import type { EventRecord, OverviewResponse, SafeAppConfig } from "../../shared/schemas.js";
 import type { QueueKind, Workbench, WorkItem } from "../../shared/workbench.js";
 import { api } from "../lib/api";
 import { EventRow } from "../components/EventRow";
 import { itemTarget } from "../components/Sidebar";
+import { ReplyPreview } from "../components/ReplyPreview";
+import { MorningPreview } from "../components/MorningPreview";
+import { ValuePanel } from "../components/ValuePanel";
+import "./OverviewPage.css";
 
 const kinds = {
   reply: { name: "飞书回复", short: "飞书", icon: MessageSquareText, path: "/copilot#outstanding" },
@@ -29,7 +34,7 @@ function when(iso: string) {
 function activity(item: WorkItem) {
   const names: Record<string, string> = {
     failed: "处理失败", pending: item.kind === "reply" ? "生成回复草稿" : "生成评论提案",
-    sent: "已回复", dismissed: "已忽略", published: "已发布评论", skipped: "已跳过",
+    sent: "已回复", resolved: "已处理", dismissed: "已忽略", published: "已发布评论", skipped: "已跳过",
     open: "新增记忆", done: "完成待办", archived: "记忆已归档", awaiting_confirm: "方案待确认",
     committed: "已提交代码", completed: "任务已完成", reverted: "已回退", cancelled: "已取消",
   };
@@ -45,8 +50,6 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
   onToast: (msg: string, tone?: "ok" | "err") => void;
   work: Workbench | null;
 }) {
-  const [filter, setFilter] = useState<QueueKind | "all">("all");
-  const [limit, setLimit] = useState(6);
   const [refreshing, setRefreshing] = useState(false);
   const [showTools, setShowTools] = useState(location.hash === "#simulate");
   const [guide, setGuide] = useState<boolean | null>(() => {
@@ -78,20 +81,19 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
   const now = new Date();
   const hour = now.getHours();
   const greeting = hour < 5 ? "夜深了" : hour < 12 ? "早上好" : hour < 14 ? "中午好" : hour < 18 ? "下午好" : "晚上好";
-  const tasks = work.queue.filter(t => filter === "all" || t.kind === filter);
   const connected = work.account.valid && work.account.missing === 0;
   const running = overview.plugins.find(p => p.id === "feishu_copilot")?.state === "running";
   const steps: [string, boolean, string][] = [
-    ["配置飞书应用", overview.feishuCanSend, "/settings#feishu"],
+    [overview.feishuConfigured && !overview.feishuCanSend ? "设置接收目标" : "配置飞书应用", overview.feishuCanSend, "/settings#feishu"],
     ["选择 AI 引擎", overview.aiReady, "/settings#ai"],
-    ["授权飞书账号", connected, "/copilot#channels"],
+    [work.account.valid && work.account.missing ? "补齐飞书权限" : "授权飞书账号", connected, "/copilot#channels"],
     ["开启自动巡检", config.feishuCopilot.enabled, "/copilot#strategy"],
   ];
   const done = steps.filter(([, ok]) => ok).length;
-  const isNew = done < 3 && !total;
-  const ready = done === steps.length;
-  const guideOpen = guide ?? isNew;
+  const nextStep = steps.find(([, ok]) => !ok);
+  const guideOpen = guide ?? Boolean(nextStep && !total);
   const { stats, macDiagnostics: mac } = overview;
+  const { briefing } = work;
   const events = [
     ["今日转发", stats.todayForwarded, "累计", stats.forwarded, "forwarded", Send],
     ["今日拦截", stats.todayFiltered, "累计", stats.filtered, "filtered", ShieldCheck],
@@ -116,8 +118,8 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
       <div className="desk-head">
         <h1>工作台</h1>
         <div className="flex items-center gap-2">
-          {ready && <button type="button" className="icon-button line" aria-label="快速上手" title="快速上手"
-            aria-expanded={guideOpen} onClick={() => toggleGuide(!guideOpen)}><Orbit /></button>}
+          <button type="button" className="icon-button line" aria-label="快速上手" title="快速上手"
+            aria-expanded={guideOpen} onClick={() => toggleGuide(!guideOpen)}><Orbit /></button>
           <button className="icon-button line" onClick={async () => {
             setRefreshing(true);
             try { if (await onRefresh()) onToast("已更新工作台", "ok"); } finally { setRefreshing(false); }
@@ -126,85 +128,57 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
         </div>
       </div>
 
-      <section className="sky" aria-label="今日概览">
-        <div className="sky-text">
-          <time>{now.toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "long" })}</time>
-          <h2>{greeting}{work.account.name ? "，" + work.account.name : ""}</h2>
-          <p>{isNew ? "完成基础配置，开始接收飞书消息。" : total
-            ? <>有 <strong>{total}</strong> 件事等你处理</> : "待处理事项已清空"}</p>
+      <section className="sky daily-sky" aria-label="今日概览">
+        <div className="daily-head">
+          <time dateTime={briefing?.dateLabel}>{now.toLocaleDateString("zh-CN", { month: "long", day: "numeric", weekday: "long" })}</time>
+          <div className="daily-links">
+            <MorningPreview config={config} onToast={onToast} onSettings={() => onNavigate("/memory#samples/morningBriefingEnabled")} />
+            <button onClick={() => onNavigate("/memory#habits")}><UserRound />个人习惯</button>
+          </div>
         </div>
-        <div className="sky-stats">
-          <button onClick={() => onNavigate("/copilot#today-drafts")}>今日草稿 <strong>{work.today.drafts}</strong></button>
-          <button onClick={() => onNavigate("/memory#today")}>新增记忆 <strong>{work.today.memories}</strong></button>
-          {dev && <button onClick={() => onNavigate("/ai-commands#today-completed")}>今日完成任务 <strong>{work.today.completed}</strong></button>}
+        <div className="sky-text">
+          <h2>{greeting}{work.account.name ? "，" + work.account.name : ""}</h2>
+          {briefing && briefing.open > 0 ? (
+            <button className="daily-dates" onClick={() => onNavigate("/memory#commitments")}
+              title={"查看全部 " + briefing.open + " 项未完成承诺"}>
+              <span data-late={briefing.overdue > 0}>逾期 <strong>{briefing.overdue}</strong></span>
+              <span>今日到期 <strong>{briefing.today}</strong></span>
+              <span>明日到期 <strong>{briefing.tomorrow}</strong></span>
+              <span>承诺追踪<ChevronRight /></span>
+            </button>
+          ) : <div className="daily-dates">
+            <span>{total ? <>有 <strong>{total}</strong> 件事等你处理</>
+              : nextStep ? "设置副驾，筛选待回消息。" : "待处理事项已清空"}</span>
+            <button onClick={() => onNavigate("/memory#commitments")}>承诺追踪<ChevronRight /></button>
+          </div>}
         </div>
       </section>
 
-      {(!ready || guideOpen) && <section className="surface">
+      {guideOpen && <section className="surface">
         <button className="line-title" aria-expanded={guideOpen} onClick={() => toggleGuide(!guideOpen)}>
           <Orbit />快速上手 <span className="muted">{done} / {steps.length}</span>
           <ChevronDown className={"ml-auto " + (guideOpen ? "rotate-180" : "")} />
         </button>
-        {guideOpen && <div className="px-5 pb-5">
+        <div className="px-5 pb-5">
           <div className="grid gap-2 sm:grid-cols-2 xl:grid-cols-4">{steps.map(([name, ok, url]) =>
-            <button key={name} className="step" onClick={() => onNavigate(url)}>
-              {ok ? <CheckCircle2 className="text-emerald-600" /> : <Circle />} {name}<ChevronRight className="ml-auto" />
+            <button key={url} className="step" onClick={() => onNavigate(url)} aria-current={url === nextStep?.[2] ? "step" : undefined}>
+              {ok ? <><CheckCircle2 className="text-emerald-600" /><span className="sr-only">已完成</span></> :
+                url === nextStep?.[2] ? <b>下一步</b> : <Circle />} {name}<ChevronRight className="ml-auto" />
             </button>)}</div>
           <div className="mt-3 flex flex-wrap gap-4 text-sm text-blue-600 dark:text-blue-300">
             <button onClick={() => onNavigate("/settings#general")}>使用模式 · {dev ? "研发工程师" : "通用办公"}</button>
             {dev && <button onClick={() => onNavigate("/memory#projects")}>{overview.projectCount ? "已关联本地工程 · " + overview.projectCount : "关联本地工程（可选）"}</button>}
           </div>
-        </div>}
+        </div>
       </section>}
-      <section className="surface event-strip" aria-label="微信通知与模拟演练统计">
-        <h2>微信通知<small>含模拟演练</small></h2>
-        {events.map(([name, value, period, count, key, Icon]) =>
-          <button key={key} type="button" data-kind={key} data-alert={key === "failed" && value > 0}
-            title={"查看微信通知与模拟演练 · " + name} onClick={() => onNavigate("/history#" + (key === "all" ? "all" : "today/" + key))}>
-            <Icon aria-hidden="true" />
-            <span>{name}<small>{period} {count.toLocaleString("zh-CN")} 条</small></span>
-            <strong>{value.toLocaleString("zh-CN")}</strong>
-          </button>)}
-      </section>
       <div className="desk-grid">
-        <section className="surface queue">
-          <div className="line-title"><Inbox />待处理 <span className="tiny-count">{total}</span></div>
-          <div className="filter-row">
-            {(["all", ...tabs] as const).map(key => <button key={key} aria-pressed={filter === key}
-              onClick={() => { setFilter(key); setLimit(6); }}>
-              {key === "all" ? "全部" : <>
-                <span className="max-[380px]:sr-only">{kinds[key].name}</span>
-                <span aria-hidden="true" className="min-[380px]:hidden">{kinds[key].short}</span>
-                {" "}<span className="filter-count">{work.counts[key]}</span>
-              </>}
-            </button>)}
-          </div>
-          {tasks.slice(0,limit).map(item => {
-            const {icon: Icon, name} = kinds[item.kind];
-            return <button className="queue-item" key={item.kind + item.id} onClick={() => onNavigate(itemTarget(item))}>
-              <span className={"source-icon " + item.kind}><Icon /></span>
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-2">
-                  <strong className="truncate">{item.title}</strong>
-                  {item.state === "failed" ? <em>发送失败</em> : item.priority === "high" && <em>高优</em>}
-                </span>
-                <span className="muted mt-1 block truncate">{name}　{item.detail}</span>
-              </span>
-              <time className="muted">{when(item.time)}</time><ChevronRight className="row-arrow" />
-            </button>;
-          })}
-          {!tasks.length && <div className="quiet">
-            <CheckCircle2 /><h3>{filter === "all" ? "暂时没有待处理事项" : "暂无待处理的" + kinds[filter].name}</h3>
-            <p>{isNew ? "连接飞书后，待回复的消息会出现在这里。" : "你可以查看历史记录，或记下一条新的待办。"}</p>
-            <button onClick={() => onNavigate(filter !== "all" ? kinds[filter].path : isNew ? steps.find(s => !s[1])![2] : "/memory#add")}>
-              {filter !== "all" ? "打开" + kinds[filter].name : isNew ? "继续配置" : "新建待办"} <ArrowRight /></button>
-          </div>}
-          {tasks.length > limit && <button className="more" onClick={() => setLimit(n => n + 6)}>显示更多 <ChevronDown /></button>}
-          {limit >= tasks.length && (filter === "all" ? tabs : [filter]).map(key =>
-            work.counts[key] > work.queue.filter(t => t.kind === key).length &&
-            <button className="more" key={key} onClick={() => onNavigate(kinds[key].path)}>查看全部{ kinds[key].name } <ArrowRight /></button>)}
-        </section>
+        {work.valueReport && <ValuePanel report={work.valueReport} onNavigate={onNavigate} />}
+        <WorkQueue {...{ work, tabs, total, nextStep, onRefresh, onToast, onNavigate }} domain={config.feishu.domain}
+          notificationMode={config.feishuCopilot.notificationMode} />
         <div className="desk-side">
+          {nextStep && !guideOpen && <button className="step" aria-current="step" onClick={() => onNavigate(nextStep[2])}>
+            <b>下一步</b>{nextStep[0]}<ChevronRight className="ml-auto" />
+          </button>}
           <section className="surface">
             <div className="line-title"><Activity />运行状态
               <button className="icon-button ml-auto" onClick={() => onNavigate("/settings#general")} title="设置" aria-label="打开设置"><Settings2 /></button>
@@ -224,16 +198,33 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
             <button className="last-scan" onClick={() => onNavigate("/copilot#channels")}><Clock3 />
               {work.scan.last ? "上次巡检　" + when(work.scan.last) : "尚无巡检记录"}</button>
           </section>
-          <section className="surface timeline">
+          <section className="surface">
             <div className="line-title"><Zap />最近动态</div>
-            {!updates.length && <p className="muted px-5 pb-5">消息、任务和记忆的最新进展会显示在这里。</p>}
-            {updates.map((u,i) => <button key={i} onClick={() => onNavigate(u.path)}>
-              <b>{u.title}</b><time className="muted">{when(u.time)}</time>
-              <span className="muted truncate">{u.detail}</span>
-            </button>)}
+            <div className="daily-activity" role="group" aria-label="今日活动">
+              <button onClick={() => onNavigate("/copilot#today-drafts")}>今日草稿 <strong>{work.today.drafts}</strong></button>
+              <button onClick={() => onNavigate("/memory#today")}>新增记忆 <strong>{work.today.memories}</strong></button>
+              {dev && <button onClick={() => onNavigate("/ai-commands#today-completed")}>AI 完成 <strong>{work.today.completed}</strong></button>}
+            </div>
+            <div className="timeline">
+              {!updates.length && <p className="muted px-5 pb-5">消息、任务和记忆的最新进展会显示在这里。</p>}
+              {updates.map((u,i) => <button key={i} onClick={() => onNavigate(u.path)}>
+                <b>{u.title}</b><time className="muted">{when(u.time)}</time>
+                <span className="muted truncate">{u.detail}</span>
+              </button>)}
+            </div>
           </section>
         </div>
       </div>
+      <section className="surface event-strip" aria-label="微信通知与模拟演练统计">
+        <h2>微信通知<small>含模拟演练</small></h2>
+        {events.map(([name, value, period, count, key, Icon]) =>
+          <button key={key} type="button" data-kind={key} data-alert={key === "failed" && value > 0}
+            title={"查看微信通知与模拟演练 · " + name} onClick={() => onNavigate("/history#" + (key === "all" ? "all" : "today/" + key))}>
+            <Icon aria-hidden="true" />
+            <span>{name}<small>{period} {count.toLocaleString("zh-CN")} 条</small></span>
+            <strong>{value.toLocaleString("zh-CN")}</strong>
+          </button>)}
+      </section>
       <section className="surface" id="simulate">
         <button className="line-title" aria-expanded={showTools} onClick={() => setShowTools(!showTools)}>
           <FlaskConical />微信通知模拟器 <span className="muted">默认仅演练</span><ChevronDown className={"ml-auto " + (showTools ? "rotate-180" : "")} />
@@ -241,6 +232,159 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
         {showTools && <Simulator {...{onToast, onRefresh, recentEvents, config, onNavigate}} />}
       </section>
     </div>
+  );
+}
+
+type WorkQueueProps = Pick<Parameters<typeof OverviewPage>[0], "onRefresh" | "onToast" | "onNavigate"> & {
+  notificationMode: SafeAppConfig["feishuCopilot"]["notificationMode"];
+  work: Workbench;
+  tabs: QueueKind[];
+  total: number;
+  domain: SafeAppConfig["feishu"]["domain"];
+  nextStep?: [string, boolean, string];
+};
+
+function queueRows(work: Workbench, tabs: QueueKind[], filter: QueueKind | "all") {
+  const rows = work.queue.filter(t => filter === "all" ? tabs.includes(t.kind) : t.kind === filter);
+  const remaining = new Map(rows.map(item => [item.kind + item.id, item]));
+  const focus = new Map<WorkItem, string>();
+  // Keep the same order and reasons as the morning card. A focused item is still
+  // a normal queue entry, with one set of controls and one contribution to totals.
+  for (const entry of work.briefing?.focus.slice(0, 3) ?? []) {
+    const key = entry.kind + entry.id;
+    const item = remaining.get(key);
+    if (item) {
+      focus.set(item, entry.reason);
+      remaining.delete(key);
+    }
+  }
+  return { focus, tasks: [...focus.keys(), ...remaining.values()] };
+}
+
+type QueueAction = "complete" | "postpone";
+
+function WorkQueue({ work, tabs, total, domain, nextStep, onRefresh, onToast, onNavigate, notificationMode }: WorkQueueProps) {
+  const [selected, setSelected] = useState<QueueKind | "all">("all");
+  const [limit, setLimit] = useState(6);
+  const [preview, setPreview] = useState<number | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [undo, setUndo] = useState<{ item: WorkItem; action: QueueAction } | null>(null);
+  const undoButton = useRef<HTMLButtonElement>(null);
+  const filter = selected !== "all" && tabs.includes(selected) ? selected : "all";
+  const { focus, tasks } = queueRows(work, tabs, filter);
+
+  async function mark(item: WorkItem, action: QueueAction, restore = false) {
+    if (busy || (item.kind !== "reply" && item.kind !== "task")) return;
+    setBusy(true);
+    try {
+      // Keep status and date changes separate. Do not overwrite edits made on another device.
+      const updated = item.kind === "reply"
+        ? await api.resolveCopilotDraft(item.id, !restore, item.time)
+        : (await api.updateMemory(item.id, action === "postpone"
+          ? { dueText: restore ? item.dueText : "明天", expectedUpdatedAt: item.time }
+          : { status: restore ? "open" : "done", expectedUpdatedAt: item.time })).item;
+      if (item.kind === "reply" && preview === item.id) setPreview(null);
+      setUndo(restore ? null : { item: { ...item, time: updated.updatedAt }, action });
+      if (restore) onToast(action === "postpone" ? "已恢复原到期日" : "已恢复到待处理", "ok");
+      if (!await onRefresh()) onToast("操作已保存，工作台尚未完全刷新，请刷新确认。", "err");
+      if (!restore) requestAnimationFrame(() => {
+        if (document.activeElement === document.body) undoButton.current?.focus();
+      });
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : "无法更新，请刷新工作台后重试。", "err");
+      void onRefresh();
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <section className="surface queue" aria-label="待处理" aria-busy={busy}>
+      <div className="line-title">
+        <Inbox /><h2>待处理</h2><span className="tiny-count">{total}</span>
+        <button className="queue-action ml-auto" onClick={() => onNavigate("/copilot#strategy/notificationMode")}
+          title="调整即时提醒范围">
+          {notificationMode === "priority" ? "仅高优和 @我" : notificationMode === "focused" ? "减少群聊提醒" : "标准提醒"}
+          <Settings2 />
+        </button>
+      </div>
+      <div className="filter-row" role="group" aria-label="按类型筛选">
+        {(["all", ...tabs] as const).map(key => <button key={key} aria-pressed={filter === key}
+          onClick={() => { setSelected(key); setLimit(6); setPreview(null); }}>
+          {key === "all" ? "全部" : <>
+            <span className="max-[380px]:sr-only">{kinds[key].name}</span>
+            <span aria-hidden="true" className="min-[380px]:hidden">{kinds[key].short}</span>
+            {" "}<span className="filter-count">{work.counts[key]}</span>
+          </>}
+        </button>)}
+      </div>
+      {undo && <div className="queue-receipt">
+        <CheckCircle2 />
+        <span role="status" className="truncate">{undo.action === "postpone" ? "已顺延到明天" :
+          undo.item.kind === "reply" ? "已处理，未发送" : "已完成待办"}　{undo.item.title}</span>
+        <button className="queue-action" ref={undoButton} disabled={busy} onClick={() => void mark(undo.item, undo.action, true)}><Undo2 />撤销</button>
+        <button className="icon-button" disabled={busy} onClick={() => setUndo(null)} aria-label="关闭操作提示"><X /></button>
+      </div>}
+      {tasks.slice(0, limit).map((item, index) => {
+        const {icon: Icon, name} = kinds[item.kind];
+        const isReply = item.kind === "reply";
+        const expanded = isReply && preview === item.id;
+        const action = isReply ? "我已处理" : "完成待办";
+        const open = () => onNavigate(itemTarget(item));
+        const bucket = item.dueBucket;
+        const canPostpone = item.kind === "task" && (bucket === "overdue" || bucket === "today") && item.dueText;
+        const reason = focus.get(item);
+        const secondary = item.state === "failed" || canPostpone ? name : reason || name;
+        return <div className="queue-record" key={item.kind + item.id}>
+          {index === 0 && focus.size > 0 && <h3 className="queue-group first"><Star />今日优先</h3>}
+          {index === focus.size && focus.size > 0 && <h3 className="queue-group">其他待处理</h3>}
+          <div className="queue-item">
+            <button className="queue-open" onClick={open} title={"查看详情 · " + item.title}>
+              <span className={"source-icon " + item.kind}><Icon /></span>
+              <span className="min-w-0 flex-1">
+                <span className="flex items-center gap-2">
+                  <strong className="truncate">{item.title}</strong>
+                  {item.state === "failed" ? <em>发送失败</em>
+                    : item.priority === "high" && secondary === name && <em>高优</em>}
+                </span>
+                <span className="muted mt-1 flex gap-3">
+                  <span className="truncate">{item.digest === "queued" ? "待汇总" : secondary}　<span data-due={bucket}>{item.detail}</span></span>
+                  {item.kind !== "task" && <time className="shrink-0" dateTime={item.time}>{when(item.time)}</time>}
+                </span>
+              </span>
+              <ChevronRight className="row-arrow" />
+            </button>
+            {(isReply || item.kind === "task") && <div className="queue-actions">
+              {isReply && <button className="queue-action" aria-label={(expanded ? "收起预览" : "预览") + " · " + item.title}
+                aria-expanded={expanded} aria-controls={expanded ? "preview-" + item.id : undefined}
+                onClick={() => setPreview(expanded ? null : item.id)}>
+                {expanded ? "收起" : "预览"}<ChevronDown className={expanded ? "rotate-180" : ""} />
+              </button>}
+              {canPostpone && <button disabled={busy} className="queue-action"
+                aria-label={"顺延到明天 · " + item.title} onClick={() => void mark(item, "postpone")}>
+                <CalendarClock />顺延到明天
+              </button>}
+              <button disabled={busy} className="queue-action queue-finish" onClick={() => void mark(item, "complete")}
+                aria-label={action + " · " + item.title} title={isReply ? "移出待处理，不发送消息" : action}>
+                <Check />{action}
+              </button>
+            </div>}
+          </div>
+          {expanded && <ReplyPreview key={item.time} id={item.id} domain={domain} onOpen={open} onToast={onToast} />}
+        </div>;
+      })}
+      {!tasks.length && <div className="quiet">
+        <CheckCircle2 /><h3>{filter === "all" ? "暂时没有待处理事项" : "暂无待处理的" + kinds[filter].name}</h3>
+        <p>{filter === "all" && nextStep ? "继续设置副驾，让需要回复的消息出现在这里。" :
+          filter === "all" ? "可以记下接下来要做的事。" : "查看全部记录，或切换到其他类型。"}</p>
+        <button onClick={() => onNavigate(filter !== "all" ? kinds[filter].path : nextStep?.[2] ?? "/memory#add")}>
+          {filter !== "all" ? "打开" + kinds[filter].name : nextStep?.[0] ?? "新建待办"} <ArrowRight /></button>
+      </div>}
+      {tasks.length > limit && <button className="more" onClick={() => setLimit(n => n + 6)}>显示更多 <ChevronDown /></button>}
+      {limit >= tasks.length && (filter === "all" ? tabs : [filter]).map(key =>
+        work.counts[key] > work.queue.filter(t => t.kind === key).length &&
+        <button className="more" key={key} onClick={() => onNavigate(kinds[key].path)}>查看全部{kinds[key].name} <ArrowRight /></button>)}
+    </section>
   );
 }
 

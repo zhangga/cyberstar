@@ -41,6 +41,8 @@ export class CyberStarRuntime {
   readonly copilot: FeishuCopilotPlugin;
   readonly meegoAgent: MeegoAgentPlugin;
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
+  private briefingTimer: ReturnType<typeof setInterval> | null = null;
+  private briefingRun?: Promise<void>;
 
   constructor(opts: { dataDir?: string; loadEnv?: boolean; secretCipher?: SecretCipher } = {}) {
     const shouldLoadEnv = opts.loadEnv ?? !process.env.VITEST;
@@ -179,6 +181,7 @@ export class CyberStarRuntime {
     this.storage.pruneOldImageCache();
     this.storage.pruneOldLinkCache();
     this.storage.pruneOldMeegoProposals();
+    this.storage.activity.prune();
     this.storage.checkpointWal();
 
     if (logRotated || deletedDrafts > 0 || deletedEvents > 0 || deletedAiCommands > 0) {
@@ -207,9 +210,32 @@ export class CyberStarRuntime {
       this.maintenanceTimer.unref?.();
     }
     await this.plugins.startAll();
+    // Local commitments are useful even without a successful unread-message scan.
+    if (!this.briefingTimer) {
+      const tick = () => {
+        const cfg = this.configManager.config.memory;
+        if (this.briefingRun || !cfg.enabled || !(cfg.morningBriefingEnabled || cfg.dailyRecapEnabled) ||
+            this.copilot.getFocusState().active) return;
+        this.briefingRun = Promise.allSettled([
+          this.memory.maybeRunScheduledMorningBriefing({
+            loadTodayEvents: () => this.copilot.loadUpcomingCalendarEventsSafe(1),
+            shouldDefer: () => !this.briefingTimer || this.copilot.getFocusState().active,
+          }),
+          this.memory.maybeRunScheduledDailyRecap(),
+        ]).then(results => {
+          if (results.some(result => result.status === "rejected")) console.warn("[CyberStar] 晨报或复盘推送失败，将在推送时段内重试");
+        }).finally(() => { this.briefingRun = undefined; });
+      };
+      this.briefingTimer = setInterval(tick, 60_000);
+      this.briefingTimer.unref?.();
+      tick();
+    }
   }
 
   async stop(): Promise<void> {
+    if (this.briefingTimer) clearInterval(this.briefingTimer);
+    this.briefingTimer = null;
+    await this.briefingRun;
     if (this.maintenanceTimer) {
       clearInterval(this.maintenanceTimer);
       this.maintenanceTimer = null;

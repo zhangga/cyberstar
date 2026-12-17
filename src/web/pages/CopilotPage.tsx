@@ -89,7 +89,7 @@ function focusField(name: string) {
   if (target) focusSetting(target.id);
 }
 
-const FILTERS = ["pending", "failed", "sent", "dismissed", "all"] as const;
+const FILTERS = ["pending", "failed", "resolved", "sent", "dismissed", "all"] as const;
 
 // Only explicitly edited text is cached. Never save private replies in localStorage.
 type ReplyEdit = { messageId: string; text: string };
@@ -128,6 +128,7 @@ const DRAFT_STATUS_LABELS: Record<string, string> = {
   pending: "待确认",
   sending: "网页发送中...",
   sent: "已发送",
+  resolved: "已处理",
   dismissed: "已忽略",
   failed: "发送失败",
 };
@@ -665,7 +666,7 @@ export function CopilotPage({
       selectTab(`draft-${res.draft.id}`);
       onToast(
         res.draft.digestState === "queued"
-          ? `模拟草稿 #${res.draft.id} 已进入低优定时汇总队列（可点「立即推送汇总卡」预览）`
+          ? `模拟草稿 #${res.draft.id} 已进入定时汇总队列`
           : res.draft.cardMessageId
             ? `模拟草稿 #${res.draft.id} 已生成并推送交互卡片到飞书！`
             : `模拟草稿 #${res.draft.id} 已生成`,
@@ -892,13 +893,29 @@ export function CopilotPage({
     }
   }
 
-  async function dismissDraft(id: number, filled = false) {
+  async function changeResolution(d: CopilotDraftRecord) {
+    const resolve = d.status !== "resolved";
+    setBusy(`resolve-${d.id}`);
+    try {
+      const updated = await api.resolveCopilotDraft(d.id, resolve, d.updatedAt);
+      // Preserve any local reply edit across a reversible change of status.
+      applyDraftResult(updated);
+      onToast(resolve ? "已移至「已处理」，未发送消息" : "已恢复到待处理列表", "ok");
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : String(err), "err");
+    } finally {
+      await refreshAll();
+      setBusy(null);
+    }
+  }
+
+  async function dismissDraft(id: number) {
     setBusy(`dismiss-${id}`);
     try {
       const submitted = replyEdits.get(id);
       const { draft } = await api.dismissCopilotDraft(id);
       applyDraftResult(draft, submitted);
-      onToast(filled ? "已移至已忽略，不再提醒" : `草稿 #${id} 已忽略`, "ok");
+      onToast(`草稿 #${id} 已忽略`, "ok");
       await loadCopilotRef.current();
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -1543,7 +1560,7 @@ export function CopilotPage({
               <div className="mt-3 rounded-lg bg-zinc-50 px-3 py-2 text-xs text-zinc-600 dark:bg-zinc-950 dark:text-zinc-400">
                 <div>最近巡检：{status?.lastScanSummary || "尚未执行"}</div>
                 <div className="mt-0.5 text-xs text-zinc-500">
-                  低优待汇总队列：
+                  等待汇总
                   <span className="font-semibold text-indigo-600">
                     {status?.counts.digestQueued ?? 0}
                   </span>{" "}
@@ -1784,7 +1801,7 @@ export function CopilotPage({
                         checked={simSendCard && simRespectDigest}
                         onChange={(e) => setSimRespectDigest(e.target.checked)}
                       />
-                      低优群消息走「定时汇总队列」（验证防打扰汇总卡）
+                      按当前提醒范围和免打扰时段决定是否定时汇总
                     </label>
                   </div>
                   <button
@@ -1867,12 +1884,12 @@ export function CopilotPage({
         <>
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div
-              className="flex flex-wrap items-center gap-0.5 sm:gap-1"
+              className="grid w-full grid-cols-3 items-center gap-1 sm:flex sm:w-auto sm:flex-wrap"
               role="group"
               aria-label="筛选草稿"
             >
               {(statusFilter === "outstanding" || statusFilter === "today_drafts") && (
-                <span className="rounded-lg bg-blue-50 px-2 py-2 text-xs font-medium text-blue-700 sm:text-sm dark:bg-blue-500/20 dark:text-blue-300">
+                <span className="col-span-3 rounded-lg bg-blue-50 px-2 py-2 text-xs font-medium text-blue-700 sm:text-sm dark:bg-blue-500/20 dark:text-blue-300">
                   {DRAFT_STATUS_LABELS[statusFilter]}
                 </span>
               )}
@@ -1883,7 +1900,7 @@ export function CopilotPage({
                     key={key}
                     aria-pressed={statusFilter === key}
                     onClick={() => selectTab(key === "pending" ? "inbox" : key)}
-                    className={`inline-flex items-center gap-1 rounded-lg px-1.5 py-2 text-xs font-medium sm:gap-1.5 sm:px-2 sm:text-sm xl:px-3 ${
+                    className={`inline-flex items-center justify-center gap-1 rounded-lg px-1 py-2 text-xs font-medium sm:gap-1.5 sm:px-2 sm:text-sm xl:px-3 ${
                       statusFilter === key
                         ? "bg-blue-50 text-blue-700 dark:bg-blue-500/20 dark:text-blue-300"
                         : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-400 dark:hover:bg-zinc-800"
@@ -2104,7 +2121,7 @@ export function CopilotPage({
                           )
                         )}
                         {isSim && <Badge tone="dry_run">模拟演练</Badge>}
-                        {d.digestState === "queued" && <Badge tone="standby">待汇总</Badge>}
+                        {d.digestState === "queued" && d.status === "pending" && <Badge tone="standby">待汇总</Badge>}
                         {d.reactionSent && (
                           <Badge tone="live">
                             已回复 {getFeishuReactionPreset(d.reactionSent)?.label || d.reactionSent}
@@ -2150,7 +2167,7 @@ export function CopilotPage({
                           <p className="mt-1 whitespace-pre-wrap leading-relaxed">{d.aiReason}</p>
                         </details>
                       )}
-                      {d.errorMessage && (
+                      {d.errorMessage && d.status !== "resolved" && (
                         <p role="alert" className="text-rose-600 dark:text-rose-400">
                           {d.errorMessage}
                         </p>
@@ -2198,13 +2215,21 @@ export function CopilotPage({
                     ) : (
                       currentText && (
                         <p className="mt-3 whitespace-pre-wrap rounded-xl bg-zinc-50 p-3 text-sm dark:bg-zinc-950">
+                          {d.status === "resolved" && <span className="mb-1 block text-xs text-zinc-500 dark:text-zinc-400">原草稿</span>}
                           {currentText}
                         </p>
                       )
                     )}
                     {filled && (
                       <p role="status" className="mt-3 text-sm text-amber-700 dark:text-amber-300">
-                        已填入飞书网页版，请前往会话确认发送。完成后可将此条移至已忽略。
+                        已填入飞书网页版，请前往会话确认发送。发送后可点「我已处理」。
+                      </p>
+                    )}
+                    {d.status === "resolved" && (
+                      <p className="mt-3 text-sm text-emerald-700 dark:text-emerald-300">
+                        {d.resolution === "reply" ? "检测到你已在原会话回复，副驾不会重复发送。"
+                          : d.resolution === "task" ? "AI 任务结果已同步到原会话。"
+                          : "你已手动标记处理，副驾未发送这份草稿。"}
                       </p>
                     )}
                     {editable && draftShortcuts(d)}
@@ -2243,13 +2268,14 @@ export function CopilotPage({
                             </button>
                           </>
                         )}
-                        {filled && (
+                        {(editable || filled || d.status === "resolved") && (
                           <button
                             className={secondaryButton}
                             disabled={busy !== null}
-                            onClick={() => void dismissDraft(d.id, true)}
+                            onClick={() => void changeResolution(d)}
                           >
-                            移至已忽略
+                            {d.status === "resolved" ? <><Undo2 className="size-4" />恢复待处理</>
+                              : <><CheckCheck className="size-4" />我已处理</>}
                           </button>
                         )}
                       </div>

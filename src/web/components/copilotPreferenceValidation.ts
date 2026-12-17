@@ -24,7 +24,7 @@ export const numbers = {
   maxChatsPerScan: ["单次会话上限", 1, 50],
   maxNewDraftsPerScan: ["单次新草稿上限", 1, 20],
   digestIntervalMinutes: ["汇总间隔（分钟）", 5, 720],
-  draftRetentionHours: ["已发送和已忽略（小时）", 0, 720],
+  draftRetentionHours: ["已发送、已处理和已忽略（小时）", 0, 720],
   pendingDraftRetentionHours: ["待确认和发送失败（小时）", 1, 720],
 } as const;
 

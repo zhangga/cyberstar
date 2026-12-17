@@ -1277,6 +1277,7 @@ export class AiCommandRunner {
   private readonly repoLocks = new Map<string, Promise<void>>();
   private executionChain: Promise<void> = Promise.resolve();
   private externalChatSender: ExternalChatSenderFn | null = null;
+  private onChatDelivered?: (command: AiCommandRecord) => Promise<void>;
   private replyFillOnly: () => boolean = () => false;
   private userIdentityProvider: UserIdentityProviderFn | null = null;
 
@@ -1379,9 +1380,13 @@ export class AiCommandRunner {
     }
   }
 
-  setExternalChatSender(fn: ExternalChatSenderFn, replyFillOnly?: () => boolean): void {
+  setExternalChatSender(
+    fn: ExternalChatSenderFn, replyFillOnly?: () => boolean,
+    onDelivered?: (command: AiCommandRecord) => Promise<void>,
+  ): void {
     this.externalChatSender = fn;
     this.replyFillOnly = replyFillOnly ?? (() => false);
+    this.onChatDelivered = onDelivered;
   }
 
   setUserIdentityProvider(fn: UserIdentityProviderFn): void {
@@ -4640,6 +4645,12 @@ export class AiCommandRunner {
         errorMessage: "",
       });
       if (!updated) throw new Error("同步过程中任务已移除，请在原会话核对发送状态");
+      if (updated.replySent && updated.linkedDraftId) {
+        // Delivery has already succeeded. Draft reconciliation must never trigger a retry.
+        await this.onChatDelivered?.(updated).catch(() => {});
+      } else if (updated.replySent) {
+        this.storage.activity.standaloneAi(updated);
+      }
       if (!opts.skipPatchCard) await this.syncCard(updated);
       this.emitUpdated("updated", updated);
       return updated;

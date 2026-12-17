@@ -86,7 +86,13 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+type Habits = import("../../shared/replyHabits.js").ReplyHabitsSnapshot;
 export const api = {
+  getHabits: (signal?: AbortSignal) => request<Habits>("/api/memory/habits", { signal }),
+  resetHabits: () => request<Habits>("/api/memory/habits", { method: "DELETE" }),
+  exemptHabitGroup: (chatId: string, exempt: boolean) => request<Habits>("/api/memory/habits/group", {
+    method: "PATCH", body: JSON.stringify({ chatId, exempt }),
+  }),
   getWorkbench: () => request<import("../../shared/workbench.js").Workbench>("/api/workbench"),
   getOverview: () => request<OverviewResponse>("/api/overview"),
   getConfig: () => request<SafeAppConfig>("/api/config"),
@@ -284,6 +290,11 @@ export const api = {
       `/api/copilot/drafts?${q.toString()}`,
     );
   },
+  resolveCopilotDraft: async (id: number, resolved: boolean, expectedUpdatedAt?: string) =>
+    (await request<{ draft: CopilotDraftRecord }>(`/api/copilot/drafts/${id}/resolution`, {
+      method: "POST",
+      body: JSON.stringify({ resolved, expectedUpdatedAt }),
+    })).draft,
   clearCopilotDrafts: () =>
     request<{ deleted: number }>("/api/copilot/drafts", { method: "DELETE" }),
   pruneCopilotDrafts: () =>
@@ -398,6 +409,7 @@ export const api = {
 
   listMemories: (
     params: {
+      dueBucket?: import("../../shared/workbench.js").DueBucket;
       focusId?: number;
       todayOnly?: boolean;
       category?: string;
@@ -411,12 +423,13 @@ export const api = {
     const q = new URLSearchParams();
     if (params.todayOnly) q.set("todayOnly", "1");
     if (params.category && params.category !== "all") q.set("category", params.category);
+    if (params.dueBucket) q.set("dueBucket", params.dueBucket);
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
     if (params.contactName?.trim()) q.set("contactName", params.contactName.trim());
     if (params.focusId) q.set("focusId", String(params.focusId));
     if (params.limit) q.set("limit", String(params.limit));
-    return request<{ items: MemoryRecord[]; stats: MemoryStats }>(
+    return request<{ items: MemoryRecord[]; stats: MemoryStats; helpedIds: number[] }>(
       `/api/memory/items?${q.toString()}`,
       { signal: opts?.signal },
     );
@@ -438,6 +451,7 @@ export const api = {
   updateMemory: (
     id: number,
     patch: Partial<{
+      expectedUpdatedAt: string;
       category: MemoryCategory;
       title: string;
       content: string;
@@ -570,15 +584,21 @@ export const api = {
       "/api/memory/bootstrap",
       { method: "POST" },
     ),
-  sendDailyMemoryRecap: (dryRun = false) =>
+  markReminderHelpful: (id: number, expectedUpdatedAt: string) =>
+    request<{ ok: true }>(`/api/memory/items/${id}/helped`, {
+      method: "POST", body: JSON.stringify({ expectedUpdatedAt }),
+    }),
+  sendDailyMemoryRecap: (dryRun: boolean, target?: SafeAppConfig["feishu"]) =>
     request<{ ok: boolean; recap: MemoryRecapPayload; cardMessageId: string; message: string }>(
       "/api/memory/recap/send",
       {
         method: "POST",
-        body: JSON.stringify({ dryRun }),
+        body: JSON.stringify({ dryRun, expectedTarget: target && {
+          appId: target.appId, domain: target.domain, receiveId: target.receiveId, receiveIdType: target.receiveIdType,
+        } }),
       },
     ),
-  sendMorningBriefing: (dryRun = false) =>
+  sendMorningBriefing: (dryRun: boolean, target?: SafeAppConfig["feishu"]) =>
     request<{
       ok: boolean;
       briefing: MorningBriefingPayload;
@@ -586,7 +606,9 @@ export const api = {
       message: string;
     }>("/api/memory/morning-briefing", {
       method: "POST",
-      body: JSON.stringify({ dryRun }),
+      body: JSON.stringify({ dryRun, expectedTarget: target && {
+        appId: target.appId, domain: target.domain, receiveId: target.receiveId, receiveIdType: target.receiveIdType,
+      } }),
     }),
   previewMemoryRecall: (payload: {
     chatName?: string;

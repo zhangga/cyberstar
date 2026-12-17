@@ -84,6 +84,8 @@ export function CopilotPreferences({
   const dirty = unsaved.size > 0;
   const times = c.digestTimes ?? ["12:00", "18:00"];
   const fixed = c.digestSchedule === "fixed";
+  const priorityOnly = c.notificationMode === "priority";
+  const usesDigest = c.lowUrgencyDigestEnabled || c.notificationMode !== "standard" || c.quietHoursEnabled;
   const { payload, issues } = preparePreferences(unsaved);
   const firstIssue = showValidation ? issues[0] : undefined;
   const changedSections = [...unsaved.keys()].map((id) => preferenceSections[id]).join("、");
@@ -283,15 +285,44 @@ export function CopilotPreferences({
                   提醒和免打扰
                 </h2>
                 <div className="space-y-4">
-                  {toggle(
-                    "lowUrgencyDigestEnabled",
-                    "低优消息合并汇总",
-                    "普通低优消息不逐条推送，按以下时间合并提醒。",
+                  <div>
+                    <Field title="即时提醒范围">
+                      <select
+                        {...attrs("notificationMode")}
+                        aria-describedby="copilot-notificationMode-hint"
+                        className={field}
+                        value={c.notificationMode}
+                        onChange={(e) =>
+                          change({ notificationMode: e.target.value as FeishuCopilotConfig["notificationMode"] })
+                        }
+                      >
+                        <option value="standard">标准</option>
+                        <option value="focused">减少群聊提醒</option>
+                        <option value="priority">仅高优和 @我</option>
+                      </select>
+                    </Field>
+                    <p id="copilot-notificationMode-hint" className={`mt-1.5 ${secondary}`} aria-live="polite">
+                      {priorityOnly
+                        ? "除高优消息和 @我 外，单聊和群聊都按下方时间汇总。"
+                        : c.notificationMode === "focused"
+                          ? "群聊里只即时提醒高优消息和直接找你的消息，其他群消息定时汇总。单聊照常提醒。"
+                          : "副驾判断需要回复时就推送草稿。可在下方单独合并低优消息。"}
+                    </p>
+                  </div>
+                  {priorityOnly ? (
+                    <p {...attrs("lowUrgencyDigestEnabled")} className={`flex items-start gap-2 ${secondary}`}>
+                      <Check aria-hidden="true" className="mt-0.5 h-4 w-4 shrink-0 text-blue-600" />
+                      低优消息已自动合并汇总。切换到其他范围后，可单独设置。
+                    </p>
+                  ) : (
+                    toggle(
+                      "lowUrgencyDigestEnabled",
+                      "低优消息合并汇总",
+                      "将提醒范围内的低优消息也留到汇总时再提醒。",
+                    )
                   )}
-                  <details open={c.lowUrgencyDigestEnabled}>
-                    <summary className="cursor-pointer text-sm font-medium">
-                      汇总时间{!c.lowUrgencyDigestEnabled && "（开启低优汇总后生效）"}
-                    </summary>
+                  <details open={usesDigest || invalid("digestTimes") || invalid("digestIntervalMinutes")}>
+                    <summary className="cursor-pointer text-sm font-medium">汇总时间</summary>
                     <div className={`mt-3 ${group}`}>
                       <Field title="推送方式">
                         <select
@@ -404,7 +435,13 @@ export function CopilotPreferences({
                 </div>
               </section>
               <section className={panel}>
-                <h2 className="mb-1 font-semibold">草稿保留时间</h2>
+                <h2 className="mb-4 font-semibold">草稿处理与保留</h2>
+                {toggle(
+                  "autoResolveReplies",
+                  "自动标记我已回复的消息",
+                  "巡检时识别引用原消息的回复，以及单聊中 1 小时内紧接对方消息的文字回复。明确关联的 AI 任务同步结果后也会移入「已处理」。可随时恢复保留期内的草稿。",
+                )}
+                <h3 className="mb-1 mt-4 text-sm font-medium">草稿保留时间</h3>
                 <p className={`mb-4 ${secondary}`}>
                   按最近更新的时间计算。已处理保留时间设为 0 时，所有草稿均不自动清理。
                 </p>

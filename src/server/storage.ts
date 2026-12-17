@@ -1,4 +1,7 @@
-import type { QueueKind, WorkItem, Workbench } from "../shared/workbench.js";
+import type { QueueKind, WorkItem, Workbench, DueBucket, DailyPriorities } from "../shared/workbench.js";
+import { getCommitmentTiming, compareCommitments } from "../shared/commitments.js";
+import { prioritizeDay } from "./core/dailyPriorities.js";
+import { AssistantActivity } from "./core/assistantActivity.js";
 import { AI_COMMAND_FILTERS } from "../shared/aiCommandFilters.js";
 import fs from "node:fs";
 import path from "node:path";
@@ -50,6 +53,14 @@ import {
   nextLexPrefix,
   parseSearchQuery,
 } from "./core/textSearch.js";
+
+const INBOX_PRIORITY = `CASE WHEN status = 'failed' THEN 2 WHEN urgency = 'high' THEN 1
+  WHEN digest_state = 'queued' OR urgency = 'low' THEN -1 ELSE 0 END DESC`;
+
+// The workbench uses updatedAt as a revision, including for a quick undo.
+function nextRevision(previous: string): string {
+  return new Date(Math.max(Date.now(), (Date.parse(previous) || 0) + 1)).toISOString();
+}
 
 function startOfLocalDay(): string {
   const start = new Date();
@@ -152,6 +163,7 @@ const MEMORY_SEARCH_INDEX_VERSION = "v1";
 
 export class Storage {
   readonly dbPath: string;
+  readonly activity: AssistantActivity;
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
@@ -166,6 +178,8 @@ export class Storage {
       }
     }
     this.initSchema();
+    this.activity = new AssistantActivity(this.db);
+    this.activity.syncDeadlines(this.openCommitments(new Date(), true));
   }
 
   private transaction<T>(fn: () => T): T {
@@ -239,6 +253,9 @@ export class Storage {
         reaction_sent TEXT DEFAULT '',
         status TEXT NOT NULL DEFAULT 'pending',
         digest_state TEXT NOT NULL DEFAULT 'none',
+        resolution TEXT NOT NULL DEFAULT '',
+        auto_resolve_after INTEGER NOT NULL DEFAULT 0,
+        addressed INTEGER,
         error_message TEXT DEFAULT '',
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
@@ -492,6 +509,15 @@ export class Storage {
     const cols = this.db.prepare("PRAGMA table_info(copilot_drafts)").all() as Array<{
       name?: string;
     }>;
+    if (!cols.some((c) => c.name === "resolution")) {
+      this.db.exec("ALTER TABLE copilot_drafts ADD COLUMN resolution TEXT NOT NULL DEFAULT ''");
+    }
+    if (!cols.some((c) => c.name === "auto_resolve_after")) {
+      this.db.exec("ALTER TABLE copilot_drafts ADD COLUMN auto_resolve_after INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!cols.some((c) => c.name === "addressed")) {
+      this.db.exec("ALTER TABLE copilot_drafts ADD COLUMN addressed INTEGER");
+    }
     if (!cols.some((c) => c.name === "digest_state")) {
       this.db.exec(
         "ALTER TABLE copilot_drafts ADD COLUMN digest_state TEXT NOT NULL DEFAULT 'none';",
@@ -702,7 +728,7 @@ export class Storage {
 
   /** Only select the fields shown on the dashboard. Keep diffs, message bodies
    * and credentials out of the overview response, regardless of queue size. */
-  getWorkbench(developer: boolean): Pick<Workbench, "counts" | "today" | "queue" | "recent"> {
+  getWorkbench(developer: boolean, now = new Date()): Pick<Workbench, "counts" | "today" | "queue" | "recent"> & { briefing: DailyPriorities } {
     const since = startOfLocalDay();
     const count = (sql: string, ...params: string[]) =>
       Number(this.db.prepare(sql).get(...params)?.n ?? 0);
@@ -718,12 +744,15 @@ export class Storage {
     function collect(db: DatabaseSync, kind: QueueKind, table: string, where: string,
       title: string, detail: string, priority = "''") {
       counts[kind] = count(`SELECT COUNT(*) n FROM ${table} WHERE ${where}`);
+      const digest = kind === "reply" ? ", digest_state AS digest" : "";
       const select = `SELECT '${kind}' AS kind, id, status AS state, updated_at AS time,
-        substr(${title},1,140) AS title, substr(${detail},1,80) AS detail, ${priority} AS priority FROM ${table}`;
+        substr(${title},1,140) AS title, substr(${detail},1,80) AS detail, ${priority} AS priority${digest} FROM ${table}`;
       // Rank before limiting so older urgent work survives a burst of new messages.
-      const order = `CASE WHEN status = 'failed' THEN 2 WHEN ${priority} = 'high' THEN 1 ELSE 0 END DESC`;
-      queue.push(...db.prepare(`${select} WHERE ${where} ORDER BY ${order}, updated_at DESC, id DESC LIMIT 12`).all() as unknown as WorkItem[]);
-      recent.push(...db.prepare(`${select} ORDER BY updated_at DESC, id DESC LIMIT 5`).all() as unknown as WorkItem[]);
+      const order = kind === "reply" ? INBOX_PRIORITY :
+        `CASE WHEN ${priority} = 'high' THEN 1 WHEN ${priority} = 'low' THEN -1 ELSE 0 END DESC`;
+      if (kind !== "task") queue.push(...db.prepare(`${select} WHERE ${where} ORDER BY ${order}, updated_at DESC, id DESC LIMIT 12`).all() as unknown as WorkItem[]);
+      const visible = kind === "reply" ? "WHERE status <> 'dismissed' OR suggested_reply <> '' OR card_message_id <> ''" : "";
+      recent.push(...db.prepare(`${select} ${visible} ORDER BY updated_at DESC, id DESC LIMIT 5`).all() as unknown as WorkItem[]);
     }
     collect(this.db, "reply", "copilot_drafts", "status IN ('pending','failed')",
       "coalesce(nullif(ai_summary,''),'等待查看的飞书消息')",
@@ -733,10 +762,9 @@ export class Storage {
     if (developer) collect(this.db, "command", "ai_commands", "status='awaiting_confirm'",
       "instruction", "coalesce(nullif(project_name,''),'AI 任务')");
     collect(this.db, "proposal", "meego_proposals", "status='pending'", "work_item_name", "project_name");
-    const rank = (item: WorkItem) => item.state === "failed" ? 2 : item.priority === "high" ? 1 : 0;
-    queue.sort((a,b) => rank(b) - rank(a) || b.time.localeCompare(a.time));
+    const briefing = prioritizeDay(queue, this.openCommitments(now, true), now);
     recent.sort((a,b) => b.time.localeCompare(a.time));
-    return { counts, today, queue, recent: recent.slice(0,5) };
+    return { counts, today, briefing, queue, recent: recent.slice(0,5) };
   }
 
   listEvents(opts: { limit?: number; status?: string; search?: string; todayOnly?: boolean; id?: number } = {}): EventRecord[] {
@@ -880,6 +908,9 @@ export class Storage {
       replyMessageId: String(r.reply_message_id ?? ""),
       reactionSent: String(r.reaction_sent ?? ""),
       status: String(r.status ?? "pending") as CopilotDraftStatus,
+      resolution: String(r.resolution ?? "") as CopilotDraftRecord["resolution"],
+      autoResolveAfter: Number(r.auto_resolve_after ?? 0),
+      addressed: r.addressed == null ? undefined : Boolean(r.addressed),
       digestState: (String(r.digest_state ?? "none") as CopilotDigestState),
       errorMessage: String(r.error_message ?? ""),
       createdAt: String(r.created_at ?? ""),
@@ -936,8 +967,8 @@ export class Storage {
           feishu_message_id, chat_id, chat_name, chat_type, sender_id, sender_name,
           original_text, message_created_at, urgency, ai_summary, ai_reason,
           suggested_reply, suggested_reaction, edited_reply, card_message_id, reply_message_id, reaction_sent,
-          status, digest_state, error_message, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          status, digest_state, error_message, created_at, updated_at, resolution, auto_resolve_after, addressed
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       )
       .run(
@@ -963,10 +994,15 @@ export class Storage {
         draft.errorMessage,
         draft.createdAt,
         draft.updatedAt,
+        draft.resolution ?? "",
+        draft.autoResolveAfter ?? 0,
+        draft.addressed == null ? null : Number(draft.addressed),
       );
     return {
       ...draft,
       digestState,
+      resolution: draft.resolution ?? "",
+      autoResolveAfter: draft.autoResolveAfter ?? 0,
       suggestedReaction,
       reactionSent,
       id: Number(res.lastInsertRowid ?? 0),
@@ -983,9 +1019,23 @@ export class Storage {
   getCopilotDraftByCardMessageId(cardMessageId: string): CopilotDraftRecord | null {
     if (!cardMessageId) return null;
     const row = this.db
-      .prepare("SELECT * FROM copilot_drafts WHERE card_message_id = ? LIMIT 1")
+      .prepare("SELECT * FROM copilot_drafts WHERE card_message_id = ? AND digest_state <> 'sent' LIMIT 1")
       .get(cardMessageId) as Record<string, unknown> | undefined;
     return row ? this.mapCopilotDraftRow(row) : null;
+  }
+
+  isCopilotDigestCard(cardMessageId: string): boolean {
+    return !!cardMessageId && Boolean(this.db.prepare(
+      "SELECT 1 FROM copilot_drafts WHERE card_message_id = ? AND digest_state = 'sent' LIMIT 1",
+    ).get(cardMessageId));
+  }
+
+  // Delivery metadata can arrive after the user has acted in the workbench.
+  // Binding it must not invalidate the revision used by Undo.
+  bindDraftCard(id: number, cardId: string): CopilotDraftRecord | null {
+    this.db.prepare("UPDATE copilot_drafts SET card_message_id = ? WHERE id = ? AND card_message_id = ''")
+      .run(cardId, id);
+    return this.getCopilotDraft(id);
   }
 
   getCopilotDraftByMessageId(feishuMessageId: string): CopilotDraftRecord | null {
@@ -1033,6 +1083,8 @@ export class Storage {
         | "reactionSent"
         | "status"
         | "digestState"
+        | "resolution"
+        | "autoResolveAfter"
         | "errorMessage"
       >
     >,
@@ -1040,7 +1092,7 @@ export class Storage {
     const existing = this.getCopilotDraft(id);
     if (!existing) return null;
 
-    const updatedAt = new Date().toISOString();
+    const updatedAt = nextRevision(existing.updatedAt);
     const next: CopilotDraftRecord = {
       ...existing,
       ...patch,
@@ -1063,6 +1115,8 @@ export class Storage {
           reaction_sent = ?,
           status = ?,
           digest_state = ?,
+          resolution = ?,
+          auto_resolve_after = ?,
           error_message = ?,
           updated_at = ?
         WHERE id = ?
@@ -1081,6 +1135,8 @@ export class Storage {
         next.reactionSent,
         next.status,
         next.digestState,
+        next.resolution ?? "",
+        next.autoResolveAfter ?? 0,
         next.errorMessage,
         next.updatedAt,
         id,
@@ -1095,7 +1151,7 @@ export class Storage {
         `
         SELECT * FROM copilot_drafts
         WHERE status = 'pending' AND digest_state = 'queued'
-        ORDER BY id ASC
+        ORDER BY CASE urgency WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END, id ASC
         LIMIT ?
         `,
       )
@@ -1138,8 +1194,9 @@ export class Storage {
     if (focus) params.push(opts.focusId!);
     params.push(limit);
 
+    const order = opts.status === "inbox" || opts.status === "outstanding" ? INBOX_PRIORITY + ", " : "";
     const rows = this.db
-      .prepare(`SELECT * FROM copilot_drafts ${where} ORDER BY ${focus}id DESC LIMIT ?`)
+      .prepare(`SELECT * FROM copilot_drafts ${where} ORDER BY ${focus}${order}id DESC LIMIT ?`)
       .all(...params) as Array<Record<string, unknown>>;
 
     return rows.map((r) => this.mapCopilotDraftRow(r));
@@ -1153,6 +1210,7 @@ export class Storage {
     const pending = (map.pending ?? 0) + (map.sending ?? 0);
     const sent = map.sent ?? 0;
     const dismissed = map.dismissed ?? 0;
+    const resolved = map.resolved ?? 0;
     const failed = map.failed ?? 0;
     const digestRow = this.db
       .prepare(
@@ -1160,7 +1218,8 @@ export class Storage {
       )
       .get() as { cnt?: number };
     return {
-      total: pending + sent + dismissed + failed,
+      total: pending + sent + dismissed + failed + resolved,
+      resolved,
       pending,
       sent,
       dismissed,
@@ -1197,7 +1256,7 @@ export class Storage {
     const effectiveSeenHours = Math.max(retentionHours, pendingRetentionHours, seenRetentionHours);
     const seenCutoffIso = new Date(nowMs - effectiveSeenHours * 3600_000).toISOString();
     // Never expire a message while its browser/API delivery is in flight.
-    const expired = `(status IN ('sent', 'dismissed') AND updated_at < ?)
+    const expired = `(status IN ('sent', 'dismissed', 'resolved') AND updated_at < ?)
                   OR (status IN ('pending', 'failed') AND updated_at < ?)`;
 
     return this.transaction(() => {
@@ -1610,6 +1669,7 @@ export class Storage {
         id: Number(res.lastInsertRowid ?? 0),
       };
       this.syncMemorySearchTokens(record);
+      this.activity.commitment(record);
       return record;
     });
   }
@@ -1618,6 +1678,12 @@ export class Storage {
     const row = this.db
       .prepare("SELECT * FROM memories WHERE id = ? LIMIT 1")
       .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapMemoryRow(row) : null;
+  }
+
+  getMemoryBySourceRef(sourceRef: string): MemoryRecord | null {
+    if (!sourceRef) return null;
+    const row = this.db.prepare("SELECT * FROM memories WHERE source_ref = ? LIMIT 1").get(sourceRef);
     return row ? this.mapMemoryRow(row) : null;
   }
 
@@ -1631,6 +1697,8 @@ export class Storage {
         | "content"
         | "contactName"
         | "chatName"
+        | "sourceType"
+        | "sourceRef"
         | "dueText"
         | "status"
         | "importance"
@@ -1640,7 +1708,7 @@ export class Storage {
   ): MemoryRecord | null {
     const existing = this.getMemory(id);
     if (!existing) return null;
-    const updatedAt = new Date().toISOString();
+    const updatedAt = nextRevision(existing.updatedAt);
     const next: MemoryRecord = {
       ...existing,
       ...patch,
@@ -1659,6 +1727,8 @@ export class Storage {
             content = ?,
             contact_name = ?,
             chat_name = ?,
+            source_type = ?,
+            source_ref = ?,
             due_text = ?,
             status = ?,
             importance = ?,
@@ -1673,6 +1743,8 @@ export class Storage {
           next.content,
           next.contactName,
           next.chatName,
+          next.sourceType,
+          next.sourceRef,
           next.dueText,
           next.status,
           next.importance,
@@ -1681,13 +1753,26 @@ export class Storage {
           id,
         );
       this.syncMemorySearchTokens(next);
+      this.activity.commitment(next, existing);
     });
     return next;
   }
 
   deleteMemory(id: number): boolean {
     const res = this.db.prepare("DELETE FROM memories WHERE id = ?").run(id);
+    if (res.changes) this.activity.removeCommitment(id);
     return Number(res.changes ?? 0) > 0;
+  }
+
+  openCommitments(now = new Date(), summaryOnly = false): MemoryRecord[] {
+    // Rank all open deadlines before applying any presentation limits.
+    const fields = summaryOnly
+      ? "id,category,status,substr(title,1,140) AS title,importance,due_text,created_at,updated_at,contact_name,source_ref"
+      : "*";
+    const rows = this.db.prepare(`SELECT ${fields} FROM memories WHERE category='commitment' AND status='open'`)
+      .all().map(row => this.mapMemoryRow(row));
+    // The workbench uses its own cross-queue ranking, parsing each date once.
+    return summaryOnly ? rows : rows.sort((a,b) => compareCommitments(a,b,now));
   }
 
   listMemories(
@@ -1701,6 +1786,7 @@ export class Storage {
       search?: string;
       limit?: number;
       orderByImportance?: boolean;
+      dueBucket?: DueBucket;
     } = {},
   ): MemoryRecord[] {
     const clauses: string[] = [];
@@ -1730,6 +1816,20 @@ export class Storage {
     const parsedQuery = parseSearchQuery(opts.search ?? "");
     const terms = parsedQuery.rawTerms;
     const limit = Math.max(1, Math.min(opts.limit ?? 80, 300));
+    if (opts.category === "commitment" && opts.status === "open" &&
+        !opts.todayOnly && !opts.contactName && !opts.chatId && !opts.orderByImportance &&
+        (!terms.length || opts.dueBucket)) {
+      const now = new Date();
+      const tasks = this.openCommitments(now).filter(task => {
+        if (opts.dueBucket && getCommitmentTiming(task, now).bucket !== opts.dueBucket) return false;
+        if (!terms.length) return true;
+        const text = [task.title, task.content, task.contactName, task.chatName, task.dueText, ...task.tags].join(" ").toLowerCase();
+        return terms.every(term => text.includes(term.toLowerCase()));
+      });
+      const index = tasks.findIndex(task => task.id === opts.focusId);
+      if (index > 0) tasks.unshift(...tasks.splice(index, 1));
+      return tasks.slice(0, limit);
+    }
     const orderSql = opts.orderByImportance
       ? "CASE importance WHEN 'high' THEN 0 WHEN 'normal' THEN 1 ELSE 2 END ASC, id DESC"
       : "id DESC";
@@ -3875,7 +3975,10 @@ export class Storage {
 
       // Replacing data, rebuilding the derived index and applying the config
       // must commit together. No partially restored state on write failure.
-      if (mode === "replace" || importedMemories > 0) this.rebuildMemoryIndexInTransaction();
+      if (mode === "replace" || importedMemories > 0) {
+        this.rebuildMemoryIndexInTransaction();
+        this.activity.syncDeadlines(this.openCommitments(new Date(), true));
+      }
       persistConfig?.();
       return { importedMemories, importedContacts, importedSamples };
     });

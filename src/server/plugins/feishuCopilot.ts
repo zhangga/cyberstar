@@ -6,6 +6,7 @@ import {
   applyAiGeneratedTag,
   getFeishuReactionPreset,
   normalizeFeishuEmojiType,
+  stripAiGeneratedTag,
   type CopilotChatType,
   type CopilotDraftRecord,
   type CopilotFocusState,
@@ -74,6 +75,9 @@ import {
   isUncertainOrFillerReply,
 } from "../core/replyPolicy.js";
 import type { Storage } from "../storage.js";
+import { shouldQueueNotification } from "../core/notificationPolicy.js";
+import { forgetReplyHabit, getReplyHabits, recordReplyHabit, shouldDigestByHabit } from "../core/replyHabits.js";
+import { replyHabitLearningEnabled } from "../../shared/schemas.js";
 
 const AI_COMMAND_BASELINE_KV = "ai_command_baseline_ms";
 const REACTION_RECALL_BASELINE_KV = "copilot_reaction_recall_baseline_ms";
@@ -166,6 +170,7 @@ export interface CopilotScanResult {
   unreadFound: number;
   draftsCreated: number;
   skippedByAi: number;
+  resolvedByReply?: number;
   aiCommandsTriggered?: number;
   reactionRecalled?: number;
   drafts: CopilotDraftRecord[];
@@ -289,6 +294,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     this.externalCardActionHandlers.set(prefix, handler);
   }
   private readonly inFlightDraftOps = new Set<number>();
+  private readonly draftCardPatches = new Map<string, Promise<void>>();
   private readonly activeLinkJobs = new Set<number>();
   private readonly activeRefineJobs = new Set<number>();
   private profileDistiller?: ProfileDistiller;
@@ -338,7 +344,20 @@ export class FeishuCopilotPlugin extends BasePlugin {
           return `${res.filledOnly ? "web_fill" : "web"}_${res.strategy}_${Date.now()}`;
         }
         return this.feishuUser.sendChatMessageAsUser(opts.chatId, opts.text, crypto.randomUUID());
-      }, () => this.resolveDeliveryChannel() === "web_browser" && this.configManager.config.feishuCopilot.webAutoFillOnly);
+      }, () => this.resolveDeliveryChannel() === "web_browser" && this.configManager.config.feishuCopilot.webAutoFillOnly,
+      async (command) => {
+        const draft = this.storage.getCopilotDraft(command.linkedDraftId);
+        if (!draft || draft.chatId !== command.linkedChatId || draft.feishuMessageId.startsWith("sim_")) return;
+        // The runner may guess a recent draft as context. Only count and close explicit links.
+        const explicit = command.sourceChannel === "draft_card" ||
+          (draft.cardMessageId && draft.digestState !== "sent" && command.parentMessageId === draft.cardMessageId) ||
+          parseAiCommandText(command.rawText, this.configManager.config.aiCommand.prefix).explicitDraftId === draft.id;
+        if (!explicit) return;
+        this.storage.activity.outcome(draft.id, "ai");
+        if (!this.configManager.config.feishuCopilot.autoResolveReplies || draft.status !== "pending" ||
+            this.inFlightDraftOps.has(draft.id) || (draft.autoResolveAfter ?? 0) > Date.parse(command.createdAt)) return;
+        await this.setDraftResolution(draft.id, "task");
+      });
     }
   }
 
@@ -1363,6 +1382,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (!parsed.matched) {
       // 1) Direct quote-reply to a Copilot draft card in Bot DM -> multi-turn draft refinement!
       if (isBotDm && parentMessageId) {
+        if (this.storage.isCopilotDigestCard(parentMessageId)) return;
         const linkedDraft = this.storage.getCopilotDraftByCardMessageId(parentMessageId);
         if (linkedDraft) {
           await this.handleBotDmDraftFollowup({
@@ -1552,8 +1572,20 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
     }
 
-    // Handle interactive Memory commitment closure / snooze actions on Morning Briefing & Recap cards
-    if (actionKind === "memory_mark_done" || actionKind === "memory_snooze_tomorrow") {
+    // Switching range refreshes the existing card, never sends a new reminder.
+    const trendDays = String(actionValue.days) === "30" ? 30 : String(actionValue.days) === "7" ? 7 : 1;
+    if (actionKind === "value_trend") {
+      if (!this.memory || !["1", "7", "30"].includes(String(actionValue.days))) {
+        return { toast: { type: "warning", content: "无法读取这个统计周期" } };
+      }
+      const { host, port } = this.configManager.config.server;
+      const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
+      return { card: { type: "raw", data: FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), {
+        consoleUrl: `http://${safeHost}:${port}`, trendDays,
+      }) } };
+    }
+
+    if (actionKind === "memory_mark_done" || actionKind === "memory_snooze_tomorrow" || actionKind === "memory_helped") {
       if (!this.memory) {
         return { toast: { type: "error", content: "数字记忆模块未启用" } };
       }
@@ -1562,8 +1594,15 @@ export class FeishuCopilotPlugin extends BasePlugin {
         return { toast: { type: "error", content: "无效的待办 ID" } };
       }
       const cardKind = String(actionValue.cardKind ?? "recap") === "morning" ? "morning" : "recap";
-      const updated =
-        actionKind === "memory_mark_done"
+      const previous = this.storage.getMemory(memoryId);
+      if (!previous || previous.status !== "open" || previous.category !== "commitment" ||
+          (actionValue.expectedUpdatedAt && actionValue.expectedUpdatedAt !== previous.updatedAt)) {
+        return { toast: { type: "warning", content: "这项待办已变更，请查看最新状态" } };
+      }
+      const feedback = actionKind === "memory_helped";
+      const updated = feedback
+        ? this.memory.markHelped(memoryId, String(actionValue.expectedUpdatedAt ?? "")) ? previous : null
+        : actionKind === "memory_mark_done"
           ? this.memory.markCommitmentDone(memoryId)
           : this.memory.snoozeCommitmentToTomorrow(memoryId);
       if (!updated) {
@@ -1583,15 +1622,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
                   return { todayEvents: cal.events, calendarConnected: cal.connected };
                 })()),
               }),
-              { consoleUrl },
+              { consoleUrl, privateTarget: this.configManager.config.feishu.receiveIdType !== "chat_id" },
             )
-          : FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), { consoleUrl });
+          : FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), { consoleUrl, trendDays });
 
       return {
         toast: {
           type: actionKind === "memory_mark_done" ? "success" : "info",
-          content:
-            actionKind === "memory_mark_done"
+          content: feedback
+            ? "已记录「差点忘了」，待办仍保留。"
+            : actionKind === "memory_mark_done"
               ? `✅ 已闭环待办：${updated.title.slice(0, 32)}`
               : `⏰ 已顺延至明天提醒：${updated.title.slice(0, 32)}`,
         },
@@ -1825,9 +1865,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
         .map((s) => Number.parseInt(s.trim(), 10))
         .filter((n) => Number.isFinite(n) && n > 0);
       const updatedList: CopilotDraftRecord[] = [];
-      for (const id of rawIds) {
+      let dismissed = 0;
+      for (const id of new Set(rawIds)) {
         const d = this.storage.getCopilotDraft(id);
-        if (!d) continue;
+        if (!d || (cardMessageId && d.cardMessageId !== cardMessageId) ||
+            (d.digestState !== "sent" && d.digestState !== "queued")) continue;
         const u =
           d.status === "pending" && !d.replyMessageId.startsWith("web_fill_") && !this.inFlightDraftOps.has(id)
             ? this.storage.updateCopilotDraft(id, {
@@ -1836,13 +1878,17 @@ export class FeishuCopilotPlugin extends BasePlugin {
                 errorMessage: "",
               })!
             : d;
+        if (u !== d) {
+          dismissed++;
+          if (!d.feishuMessageId.startsWith("sim_")) this.storage.activity.outcome(d.id, "dismissed");
+        }
         updatedList.push(u);
       }
       this.bus.emit({ type: "copilot", data: { event: "digest_dismissed", draftIds: rawIds } });
       const { host, port } = this.configManager.config.server;
       const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
       return {
-        toast: { type: "info", content: `已忽略汇总中的 ${updatedList.length} 条低优消息` },
+        toast: { type: "info", content: `已忽略汇总中的 ${dismissed} 条待处理消息` },
         card: {
           type: "raw",
           data: FeishuClient.buildCopilotDigestCard(updatedList, {
@@ -1875,6 +1921,29 @@ export class FeishuCopilotPlugin extends BasePlugin {
       };
     }
 
+    if (draft.digestState === "sent") {
+      return { toast: { type: "info", content: "请在工作台处理汇总中的单条消息" } };
+    }
+    if (actionKind === "resolve" || actionKind === "reopen") {
+      if (!cardMessageId || cardMessageId !== draft.cardMessageId) {
+        return { toast: { type: "warning", content: "卡片已失效，请从工作台操作" } };
+      }
+      try {
+        const updated = await this.setDraftResolution(draft.id, actionKind === "resolve" ? "manual" : "", true);
+        return {
+          toast: { type: "success", content: actionKind === "resolve" ? "已处理，未发送消息" : "已恢复到待处理" },
+          card: { type: "raw", data: this.buildDraftCard(updated) },
+        };
+      } catch (err) {
+        return { toast: { type: "warning", content: err instanceof Error ? err.message : String(err) } };
+      }
+    }
+    if (draft.status === "resolved") {
+      return {
+        toast: { type: "info", content: "这条消息已处理，请先恢复再操作" },
+        card: { type: "raw", data: this.buildDraftCard(draft) },
+      };
+    }
     if (
       actionKind !== "dismiss" && actionKind !== "send_reply" &&
       (this.inFlightDraftOps.has(draft.id) || !this.isEditable(draft))
@@ -2218,6 +2287,86 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
   }
 
+  // A digest's message ID belongs to the whole batch. Never replace it with a single draft.
+  private async patchDraftCard(draft: CopilotDraftRecord): Promise<void> {
+    const key = draft.cardMessageId;
+    if (!key || draft.digestState === "sent" || !this.feishu.isConfigured()) return;
+    // Serialize edits to each card, and drop superseded revisions while waiting on Feishu.
+    const previous = this.draftCardPatches.get(key);
+    const patch = (async () => {
+      if (previous) await previous;
+      const current = this.storage.getCopilotDraft(draft.id);
+      if (current?.cardMessageId !== key || current.updatedAt !== draft.updatedAt || current.digestState === "sent") return;
+      await this.feishu.patchCard(key, this.buildDraftCard(current));
+    })().catch(() => {
+      // A remote refresh must never roll back a local change or trigger a resend.
+    });
+    this.draftCardPatches.set(key, patch);
+    try {
+      await patch;
+    } finally {
+      if (this.draftCardPatches.get(key) === patch) this.draftCardPatches.delete(key);
+    }
+  }
+
+  private async sendDraftCard(draft: CopilotDraftRecord): Promise<CopilotDraftRecord> {
+    let id: string;
+    try {
+      id = await this.feishu.sendCard(this.buildDraftCard(draft));
+    } catch (err) {
+      // A delayed push error belongs to the old revision. Keep any newer action undoable.
+      const current = this.storage.getCopilotDraft(draft.id);
+      if (current && current.updatedAt !== draft.updatedAt) return current;
+      throw err;
+    }
+    if (id && !draft.feishuMessageId.startsWith("sim_")) this.storage.activity.pushed(draft.id);
+    const current = this.storage.bindDraftCard(draft.id, id);
+    if (current && current.updatedAt !== draft.updatedAt) void this.patchDraftCard(current);
+    return current ?? draft;
+  }
+
+  private recordHabit(draft: CopilotDraftRecord, action: "send" | "reaction" | "dismiss" | "reply", text?: string, at?: number) {
+    if (!replyHabitLearningEnabled(this.configManager.config.memory)) return;
+    try {
+      recordReplyHabit(this.storage, draft, action, {
+        text, at, suggested: draft.suggestedReply, addressed: draft.addressed,
+        aiTag: this.configManager.config.feishuCopilot.aiGeneratedTagText,
+      });
+    } catch {
+      // Failure to store optional personalization must not turn a delivered reply into a failed send.
+      console.warn("[CyberStar] 未能更新个人习惯");
+    }
+  }
+
+  async setDraftResolution(
+    id: number, resolution: NonNullable<CopilotDraftRecord["resolution"]>, skipPatchCard = false,
+  ): Promise<CopilotDraftRecord> {
+    const draft = this.storage.getCopilotDraft(id);
+    if (!draft || this.inFlightDraftOps.has(id) || (resolution
+      ? draft.status !== "pending" && draft.status !== "failed"
+      : draft.status !== "resolved")) {
+      throw new Error("草稿状态已变化，请刷新后重试");
+    }
+    const detachDigest = !resolution && draft.digestState === "sent";
+    const updated = this.storage.updateCopilotDraft(id, {
+      status: resolution ? "resolved" : draft.errorMessage ? "failed" : "pending",
+      resolution,
+      autoResolveAfter: resolution ? draft.autoResolveAfter : Date.now(),
+      // Reopening is local. An old queued reminder must not fire again.
+      digestState: draft.digestState === "queued" || detachDigest ? "none" : draft.digestState,
+      ...(detachDigest ? { cardMessageId: "" } : {}),
+      // Retain delivery failure details for undo, but not a stale push warning.
+      errorMessage: resolution && draft.status === "pending" ? "" : draft.errorMessage,
+    })!;
+    if (resolution !== "task" && !draft.feishuMessageId.startsWith("sim_")) {
+      this.storage.activity.outcome(id, resolution || "undo");
+    }
+    this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
+    if (!resolution && draft.resolution === "reply") forgetReplyHabit(this.storage, id);
+    if (!skipPatchCard || this.draftCardPatches.has(updated.cardMessageId)) void this.patchDraftCard(updated);
+    return updated;
+  }
+
   private isEditable(draft: CopilotDraftRecord): boolean {
     return (draft.status === "pending" || draft.status === "failed") &&
       !draft.replyMessageId.startsWith("web_fill_");
@@ -2248,7 +2397,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       if (opts.expectedDelivery) throw new Error("该草稿已在其他地方处理，本次未重复发送。");
       return draft;
     }
-    if (draft.status === "dismissed") throw new Error("该草稿已处理");
+    if (draft.status === "dismissed" || draft.status === "resolved") throw new Error("该草稿已处理");
     if (draft.replyMessageId.startsWith("web_fill_")) {
       throw new Error("已填入网页版，请核对后手动发送");
     }
@@ -2326,19 +2475,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
         ...(draft.digestState === "queued" ? { digestState: "none" as const } : {}),
         errorMessage: "",
       })!;
-
-      if (!opts.skipPatchCard && updated.cardMessageId && this.feishu.isConfigured()) {
-        try {
-          await this.feishu.patchCard(
-            updated.cardMessageId,
-            this.buildDraftCard(updated),
-          );
-        } catch {
-          // Non-fatal: reply already sent cleanly
-        }
+      if (!isSimulated && !filledOnly) {
+        const tag = copilotCfg.aiGeneratedTagText;
+        const edited = stripAiGeneratedTag(replyText, tag) !== stripAiGeneratedTag(draft.suggestedReply, tag);
+        this.storage.activity.outcome(draft.id, edited ? "edited" : "adopted");
       }
 
+      if (!opts.skipPatchCard) await this.patchDraftCard(updated);
+
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
+      if (!filledOnly) this.recordHabit(updated, "send", replyText);
       if (this.memory && !filledOnly) {
         void this.memory.onReplySent(updated).catch(() => {});
       }
@@ -2350,16 +2496,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         status: "failed",
         errorMessage,
       })!;
-      if (!opts.skipPatchCard && failed.cardMessageId && this.feishu.isConfigured()) {
-        try {
-          await this.feishu.patchCard(
-            failed.cardMessageId,
-            this.buildDraftCard(failed),
-          );
-        } catch {
-          // Ignore patch error
-        }
-      }
+      if (!opts.skipPatchCard) await this.patchDraftCard(failed);
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: failed } });
       throw err;
     } finally {
@@ -2409,17 +2546,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
         ...(draft.digestState === "queued" ? { digestState: "none" as const } : {}),
         errorMessage: "",
       })!;
+      if (!isSimulated) this.storage.activity.outcome(draft.id, "reactions");
+      this.recordHabit(updated, "reaction");
 
-      if (!opts.skipPatchCard && updated.cardMessageId && this.feishu.isConfigured()) {
-        try {
-          await this.feishu.patchCard(
-            updated.cardMessageId,
-            this.buildDraftCard(updated),
-          );
-        } catch {
-          // Non-fatal: reaction already added cleanly
-        }
-      }
+      if (!opts.skipPatchCard) await this.patchDraftCard(updated);
 
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
       return updated;
@@ -2439,22 +2569,17 @@ export class FeishuCopilotPlugin extends BasePlugin {
     if (draft.status === "sent" || draft.status === "sending" || this.inFlightDraftOps.has(draftId)) {
       throw new Error("草稿已发送或正在发送，无法忽略");
     }
-    if (draft.status === "dismissed") return draft;
+    if (draft.status === "dismissed" || draft.status === "resolved") return draft;
     const updated = this.storage.updateCopilotDraft(draft.id, {
       status: "dismissed",
       errorMessage: "",
     })!;
-
-    if (!opts.skipPatchCard && updated.cardMessageId && this.feishu.isConfigured()) {
-      try {
-        await this.feishu.patchCard(
-          updated.cardMessageId,
-          FeishuClient.buildCopilotDraftCard(updated, this.configManager.config.feishu.domain),
-        );
-      } catch {
-        // Ignore patch error
-      }
+    if (!draft.feishuMessageId.startsWith("sim_")) {
+      this.storage.activity.outcome(draft.id, draft.replyMessageId.startsWith("web_fill_") ? "manual" : "dismissed");
     }
+    this.recordHabit(updated, "dismiss");
+
+    if (!opts.skipPatchCard) await this.patchDraftCard(updated);
 
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
@@ -2516,18 +2641,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       errorMessage: "",
     })!;
 
-    if (
-      !opts.skipPatchCard &&
-      updated.cardMessageId &&
-      updated.status === "pending" &&
-      this.feishu.isConfigured()
-    ) {
-      try {
-        await this.feishu.patchCard(updated.cardMessageId, this.buildDraftCard(updated));
-      } catch {
-        // Ignore patch error
-      }
-    }
+    if (!opts.skipPatchCard) await this.patchDraftCard(updated);
 
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
@@ -2577,13 +2691,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     });
     if (!updated) return null;
 
-    if (updated.cardMessageId && updated.status === "pending" && this.feishu.isConfigured()) {
-      try {
-        await this.feishu.patchCard(updated.cardMessageId, this.buildDraftCard(updated));
-      } catch {
-        // Ignore patch error
-      }
-    }
+    await this.patchDraftCard(updated);
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
   }
@@ -2675,18 +2783,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       editedReply: "",
     })!;
 
-    if (
-      !opts.skipPatchCard &&
-      updated.cardMessageId &&
-      (updated.status === "pending" || updated.status === "failed") &&
-      this.feishu.isConfigured()
-    ) {
-      try {
-        await this.feishu.patchCard(updated.cardMessageId, this.buildDraftCard(updated));
-      } catch {
-        // Ignore patch error
-      }
-    }
+    if (!opts.skipPatchCard) await this.patchDraftCard(updated);
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return { draft: updated, probe };
   }
@@ -2795,21 +2892,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             this.storage.updateCopilotDraft(draft.id, {
               aiReason: `${baseReason ? `${baseReason} · ` : ""}⚠️ 链接暂未解析（${failReason.slice(0, 64)}）`,
             }) ?? draft;
-          if (
-            !opts.skipPatchCard &&
-            failedDraft.cardMessageId &&
-            (failedDraft.status === "pending" || failedDraft.status === "failed") &&
-            this.feishu.isConfigured()
-          ) {
-            try {
-              await this.feishu.patchCard(
-                failedDraft.cardMessageId,
-                this.buildDraftCard(failedDraft),
-              );
-            } catch {
-              // Ignore patch error
-            }
-          }
+          if (!opts.skipPatchCard) await this.patchDraftCard(failedDraft);
           this.bus.emit({
             type: "copilot",
             data: { event: "draft_updated", draft: failedDraft },
@@ -2939,18 +3022,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         ...(keepUserEdit ? {} : { editedReply: "" }),
       })!;
 
-      if (
-        !opts.skipPatchCard &&
-        updated.cardMessageId &&
-        (updated.status === "pending" || updated.status === "failed") &&
-        this.feishu.isConfigured()
-      ) {
-        try {
-          await this.feishu.patchCard(updated.cardMessageId, this.buildDraftCard(updated));
-        } catch {
-          // Ignore card patch error
-        }
-      }
+      if (!opts.skipPatchCard) await this.patchDraftCard(updated);
       this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
       return {
         draft: updated,
@@ -3019,21 +3091,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       });
 
       const patchAndEmit = async (nextDraft: CopilotDraftRecord): Promise<CopilotDraftRecord> => {
-        if (
-          !input.skipPatchCard &&
-          nextDraft.cardMessageId &&
-          (nextDraft.status === "pending" || nextDraft.status === "failed") &&
-          this.feishu.isConfigured()
-        ) {
-          try {
-            await this.feishu.patchCard(
-              nextDraft.cardMessageId,
-              this.buildDraftCard(nextDraft, { refineExpanded: false }),
-            );
-          } catch {
-            // Non-fatal card patch failure
-          }
-        }
+        if (!input.skipPatchCard) await this.patchDraftCard(nextDraft);
         this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: nextDraft } });
         return nextDraft;
       };
@@ -3319,17 +3377,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
   async maybeRunScheduledDigest(now = new Date()): Promise<void> {
     const cfg = this.configManager.config.feishuCopilot;
     const nowMs = now.getTime();
-    if (!cfg.lowUrgencyDigestEnabled) {
-      this.lastDigestCheckMs = nowMs;
-      return;
-    }
+    // Other reminder modes and Focus can queue drafts even when low urgency batching is off.
     if (!this.lastDigestCheckMs) this.lastDigestCheckMs = Math.floor(nowMs / 60_000) * 60_000 - 1;
     if (this.getFocusState(now).active) return;
     if (cfg.digestSchedule === "interval") {
       this.lastDigestCheckMs = nowMs;
       if (!this.lastDigestMs) this.lastDigestMs = nowMs;
       if (nowMs - this.lastDigestMs >= cfg.digestIntervalMinutes * 60_000) {
-        await this.flushLowUrgencyDigest();
+        const result = await this.flushLowUrgencyDigest();
+        // Consume empty intervals too, or the next non-urgent message is sent immediately.
+        if (result.ok) this.lastDigestMs = nowMs;
       }
       return;
     }
@@ -3354,7 +3411,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
     this.lastDigestCheckMs = nowMs;
   }
 
-  /** Flush queued low-urgency drafts into a single batched Feishu Digest card. */
+  /** Flush queued drafts into a single batched Feishu digest card. */
   async flushLowUrgencyDigest(opts: { dryRun?: boolean } = {}): Promise<{
     ok: boolean;
     count: number;
@@ -3377,13 +3434,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
     cardMessageId: string;
     message: string;
   }> {
-    const queued = this.storage.listQueuedDigestDrafts(30);
+    const queued = this.storage.listQueuedDigestDrafts(15);
     if (queued.length === 0) {
       return {
         ok: true,
         count: 0,
         cardMessageId: "",
-        message: "当前没有待汇总的低优未读消息",
+        message: "当前没有待汇总的消息",
       };
     }
 
@@ -3402,8 +3459,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
       consoleUrl: `http://${safeHost}:${port}`,
     });
     const cardMessageId = await this.feishu.sendCard(card);
+    const shown = queued.filter((d) => !d.feishuMessageId.startsWith("sim_")).map((d) => d.id);
+    if (cardMessageId && shown.length) this.storage.activity.digest(shown);
 
     for (const d of queued) {
+      const current = this.storage.getCopilotDraft(d.id);
+      if (current?.status !== "pending" || current.digestState !== "queued") continue;
       this.storage.updateCopilotDraft(d.id, {
         digestState: "sent",
         ...(cardMessageId && !d.cardMessageId ? { cardMessageId } : {}),
@@ -3421,7 +3482,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       ok: true,
       count: queued.length,
       cardMessageId,
-      message: `已将 ${queued.length} 条低优未读合并推送为 1 张汇总摘要卡`,
+      message: `已将 ${queued.length} 条消息合并推送为 1 张汇总卡`,
     };
   }
 
@@ -3462,6 +3523,55 @@ export class FeishuCopilotPlugin extends BasePlugin {
       this.cachedBotOpenId = info.botOpenId;
     }
     return this.cachedBotOpenId;
+  }
+
+  // Use only the current scan. Reading a chat, participating in a thread or sending
+  // a command is not sufficient evidence that the specific question was answered.
+  private async reconcileReplies(
+    chat: { chatType: CopilotChatType; chatId: string; name: string }, messages: FeishuUserMessageItem[], selfId: string,
+  ): Promise<number> {
+    let count = 0;
+    const prefix = this.configManager.config.aiCommand.prefix;
+    for (const [index, reply] of messages.entries()) {
+      if (reply.chatId !== chat.chatId || reply.deleted || reply.senderId !== selfId ||
+          (reply.senderType && reply.senderType !== "user") ||
+          !["text", "post"].includes(reply.msgType) || !reply.text.trim() ||
+          parseAiCommandText(reply.text, prefix).matched || parseAiCommandText(reply.text).matched) continue;
+
+      let targetId = reply.parentId;
+      if (!targetId) {
+        // Only an adjacent turn in a recent one-to-one conversation. Never infer
+        // group replies from an @mention, a shared thread root, or a timestamp.
+        const previous = messages[index - 1];
+        if (chat.chatType !== "p2p" || reply.threadId || reply.rootId || !previous ||
+            previous.chatId !== chat.chatId || previous.senderId === selfId ||
+            previous.deleted || previous.threadId || previous.rootId ||
+            reply.createdAtMs - previous.createdAtMs > 60 * 60_000) continue;
+        targetId = previous.messageId;
+      }
+      const draft = this.storage.getCopilotDraftByMessageId(targetId);
+      if (!draft) {
+        const original = reply.parentId ? messages.find(m => m.messageId === targetId) : messages[index - 1];
+        if (original && !original.deleted && original.chatId === chat.chatId && original.senderId !== selfId &&
+            original.senderType === "user" && original.createdAtMs < reply.createdAtMs && original.text.trim()) {
+          this.memory?.captureEarlyReply({
+            chatId: chat.chatId, chatName: chat.name, contact: original.senderName || chat.name,
+            original: original.text, originalId: targetId, replyId: reply.messageId,
+            reply: reply.text, at: new Date(reply.createdAtMs),
+          });
+        }
+        continue;
+      }
+      if (draft.chatId !== chat.chatId || draft.chatType !== chat.chatType ||
+          draft.status !== "pending" || draft.feishuMessageId.startsWith("sim_") ||
+          this.inFlightDraftOps.has(draft.id) ||
+          !(reply.createdAtMs > Math.max(Date.parse(draft.messageCreatedAt), draft.autoResolveAfter ?? 0))) continue;
+      const handled = await this.setDraftResolution(draft.id, "reply");
+      this.recordHabit(handled, "reply", reply.text, reply.createdAtMs);
+      await this.memory?.onObservedReply(handled, reply.text, new Date(reply.createdAtMs)).catch(() => {});
+      count++;
+    }
+    return count;
   }
 
   async scanUnreadMessages(opts: { dryRun?: boolean; signal?: AbortSignal } = {}): Promise<CopilotScanResult> {
@@ -3575,9 +3685,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
         const isPrefixed = parseAiCommandText(m.text, aiCmdCfg.prefix).matched;
         let isBareBotDmMatch = false;
         if (!isPrefixed) {
-          const parentIsDraftCard = Boolean(
-            m.parentId && this.storage.getCopilotDraftByCardMessageId(m.parentId),
-          );
+          const parentIsDraftCard = Boolean(m.parentId && (
+            this.storage.getCopilotDraftByCardMessageId(m.parentId) || this.storage.isCopilotDigestCard(m.parentId)
+          ));
           const parentIsActionCard = Boolean(
             m.parentId && this.storage.getAiCommandByCardMessageId(m.parentId),
           );
@@ -3740,7 +3850,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
       throw fatalScopeErr;
     }
 
+    let resolvedByReply = 0;
     for (const { chat, asc } of fetchedChats) {
+      if (auth.openId && cfg.autoResolveReplies && !opts.dryRun) {
+        resolvedByReply += await this.reconcileReplies(chat, asc, auth.openId);
+      }
       await detectSelfAiCommands(chat, asc, false);
 
       if (reactionRecallEnabled) {
@@ -3859,6 +3973,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
           const reactions = reactionsMap.get(msg.messageId);
           if (!reactions || reactions.length === 0) continue;
 
+          const prevDraft = this.storage.getCopilotDraftByMessageId(msg.messageId);
+          if (prevDraft && (prevDraft.status === "sending" || this.inFlightDraftOps.has(prevDraft.id))) continue;
           const myReaction = reactions.find((r) => {
             if (r.operatorId !== auth.openId) return false;
             if (r.operatorType && r.operatorType !== "user") return false;
@@ -3866,13 +3982,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             if (this.storage.hasRecalledReaction(r.reactionId)) return false;
             const effectiveTimeMs = r.actionTimeMs > 0 ? r.actionTimeMs : msg.createdAtMs;
             if (effectiveTimeMs < recallBaselineMs) return false;
-            // Don't re-recall a draft that was already recalled and handled AFTER this reaction timestamp
-            const prevDraft = this.storage.getCopilotDraftByMessageId(msg.messageId);
-            if (
-              prevDraft &&
-              prevDraft.status === "sent" &&
-              prevDraft.aiReason.includes("表情捞回]")
-            ) {
+            if (prevDraft && (prevDraft.status === "resolved" || prevDraft.status === "sent")) {
               const prevHandledMs = Date.parse(prevDraft.updatedAt);
               if (Number.isFinite(prevHandledMs) && effectiveTimeMs <= prevHandledMs) {
                 return false;
@@ -4081,6 +4191,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
           const nowIso = new Date().toISOString();
 
           const existing = this.storage.getCopilotDraftByMessageId(msg.messageId);
+          if (prevDraft?.updatedAt !== existing?.updatedAt || (existing && this.inFlightDraftOps.has(existing.id))) {
+            // A newer decision while the model was working takes precedence.
+            this.storage.markReactionRecalled(myReaction.reactionId, msg.messageId, prevDraft?.id ?? 0);
+            continue;
+          }
           let draft: CopilotDraftRecord;
           if (existing) {
             draft = this.storage.updateCopilotDraft(existing.id, {
@@ -4093,6 +4208,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
               editedReply: "",
               reactionSent: "",
               status: "pending",
+              resolution: "",
+              autoResolveAfter: Date.now(),
+              cardMessageId: "",
+              replyMessageId: "",
               digestState: "none",
               errorMessage: "",
             })!;
@@ -4116,6 +4235,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
               replyMessageId: "",
               reactionSent: "",
               status: "pending",
+              autoResolveAfter: Date.now(),
               digestState: "none",
               errorMessage: "",
               createdAt: nowIso,
@@ -4125,12 +4245,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
           this.storage.markCopilotMessagesSeen([msg.messageId], draft.id);
           this.storage.markReactionRecalled(myReaction.reactionId, msg.messageId, draft.id);
+          if (!opts.dryRun && !draft.feishuMessageId.startsWith("sim_")) {
+            this.storage.activity.decided(draft, "recall");
+          }
 
           if (!opts.dryRun && this.feishu.canSend()) {
             try {
-              const card = this.buildDraftCard(draft);
-              const cardMessageId = await this.feishu.sendCard(card);
-              draft = this.storage.updateCopilotDraft(draft.id, { cardMessageId }) ?? draft;
+              draft = await this.sendDraftCard(draft);
             } catch (err) {
               const errMsg = err instanceof Error ? err.message : String(err);
               draft =
@@ -4441,16 +4562,21 @@ export class FeishuCopilotPlugin extends BasePlugin {
           skippedByAi += 1;
         }
         const focusState = this.getFocusState();
-        const deferredByFocus =
-          focusState.active &&
-          shouldNotify &&
-          !(cfg.quietAllowUrgentMentions && (isForceMention || finalUrgency === "high"));
-        const deferToDigest =
-          deferredByFocus ||
-          (!isForceMention &&
-            shouldNotify &&
-            finalUrgency === "low" &&
-            cfg.lowUrgencyDigestEnabled);
+        const deferredByPolicy = shouldNotify && shouldQueueNotification({
+          mode: cfg.notificationMode, chatType: entry.chat.chatType,
+          addressed: addressing.explicitlyAddressedToMe, forceMention: isForceMention,
+          urgency: finalUrgency, focusActive: focusState.active,
+          quietAllowUrgentMentions: cfg.quietAllowUrgentMentions,
+          lowUrgencyDigestEnabled: cfg.lowUrgencyDigestEnabled,
+        });
+        const learned = shouldNotify && !deferredByPolicy && entry.chat.chatType === "group" &&
+          replyHabitLearningEnabled(this.configManager.config.memory) &&
+          shouldDigestByHabit(getReplyHabits(this.storage, true), {
+            chatId: entry.chat.chatId, chatType: entry.chat.chatType, urgency: finalUrgency,
+            addressed: addressing.explicitlyAddressedToMe, forceMention: isForceMention,
+          });
+        const deferToDigest = deferredByPolicy || learned;
+        const deferredByFocus = deferToDigest && focusState.active;
 
         const mentionPrefix = hasDirectMention
           ? `[@我${entry.chat.isMuted ? "·免打扰群" : ""}] `
@@ -4469,6 +4595,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
         let draft = this.storage.insertCopilotDraft({
           feishuMessageId: anchor.messageId,
+          addressed: addressing.explicitlyAddressedToMe || isForceMention,
           chatId: entry.chat.chatId,
           chatName: entry.chat.name,
           chatType: entry.chat.chatType,
@@ -4482,7 +4609,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             ? deferredByFocus
               ? `${mentionPrefix}${aiRes.reason}（专注/免打扰模式已暂存汇总队列）${projectSuffix}${unreadAgentsSuffix}${calSuffix}${histSuffix}${imgSuffix}${unreadLinkSuffix}`
               : deferToDigest
-                ? `${mentionPrefix}${aiRes.reason}（低优已收入定时汇总队列）${projectSuffix}${unreadAgentsSuffix}${calSuffix}${histSuffix}${imgSuffix}${unreadLinkSuffix}`
+                ? `${mentionPrefix}${aiRes.reason}（${learned ? "根据你近期在此群的忽略习惯汇总，可在个人习惯中关闭" : "按提醒范围定时汇总"}）${projectSuffix}${unreadAgentsSuffix}${calSuffix}${histSuffix}${imgSuffix}${unreadLinkSuffix}`
                 : `${mentionPrefix}${aiRes.reason}${projectSuffix}${unreadAgentsSuffix}${calSuffix}${histSuffix}${imgSuffix}${unreadLinkSuffix}`
             : `AI 判定无需回复：${aiRes.reason}${unreadAgentsSuffix}${histSuffix}${imgSuffix}`,
           suggestedReply: finalSuggestedReply,
@@ -4498,6 +4625,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
           updatedAt: nowIso,
         });
 
+        if (!opts.dryRun && !draft.feishuMessageId.startsWith("sim_")) {
+          const reason = !shouldNotify ? "filtered"
+            : deferredByFocus ? "focus"
+            : deferredByPolicy ? (finalUrgency === "low" && cfg.lowUrgencyDigestEnabled ? "low" : "policy")
+            : learned ? "habit" : "immediate";
+          this.storage.activity.decided(draft, reason);
+        }
+
         // Mark ALL grouped unread message IDs as seen so earlier messages in the same batch
         // will never trigger duplicate drafts on the next poll cycle.
         this.storage.markCopilotMessagesSeen(
@@ -4505,15 +4640,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
           draft.id,
         );
 
-        if (this.memory && draft.urgency === "high" && shouldNotify) {
+        if (!opts.dryRun && this.memory && draft.urgency === "high" && shouldNotify) {
           void this.memory.onIncomingImportantDraft(draft).catch(() => {});
         }
 
         if (shouldNotify && !deferToDigest && !opts.dryRun && this.feishu.canSend()) {
           try {
-            const card = this.buildDraftCard(draft);
-            const cardMessageId = await this.feishu.sendCard(card);
-            draft = this.storage.updateCopilotDraft(draft.id, { cardMessageId }) ?? draft;
+            draft = await this.sendDraftCard(draft);
           } catch (err) {
             const msg = err instanceof Error ? err.message : String(err);
             draft =
@@ -4540,7 +4673,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
     this.lastScanAt = new Date().toISOString();
     const recallSuffix = reactionRecalled > 0 ? `，表情捞回 ${reactionRecalled} 条` : "";
     const cmdSuffix = aiCommandsTriggered > 0 ? `，触发 ${aiCommandsTriggered} 条 /ai 指令` : "";
-    this.lastScanSummary = `已扫描 ${eligibleChats.length} 个会话，发现 ${unreadFound} 条未读，新增 ${draftsCreated} 份草稿${recallSuffix}${cmdSuffix}`;
+    const resolvedSuffix = resolvedByReply ? `，识别到已回复 ${resolvedByReply} 条` : "";
+    this.lastScanSummary = `已扫描 ${eligibleChats.length} 个会话，发现 ${unreadFound} 条未读，新增 ${draftsCreated} 份草稿${recallSuffix}${cmdSuffix}${resolvedSuffix}`;
     this.stats = {
       scannedChats: eligibleChats.length,
       unreadFound,
@@ -4556,6 +4690,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       unreadFound,
       draftsCreated,
       skippedByAi,
+      resolvedByReply,
       reactionRecalled,
       aiCommandsTriggered,
       drafts: createdDrafts,
@@ -4707,7 +4842,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const shouldNotify = aiRes.shouldNotify !== false;
     const deferToDigest = Boolean(
       shouldNotify && input.sendCard === true && input.respectDigest &&
-        aiRes.urgency === "low" && cfg.lowUrgencyDigestEnabled,
+        shouldQueueNotification({
+          mode: cfg.notificationMode, chatType, addressed: simAddressing.explicitlyAddressedToMe,
+          forceMention: false, urgency: aiRes.urgency, focusActive: this.getFocusState().active,
+          quietAllowUrgentMentions: cfg.quietAllowUrgentMentions,
+          lowUrgencyDigestEnabled: cfg.lowUrgencyDigestEnabled,
+        }),
     );
 
     const simProjectSuffix = !autoInvUsed && simCtx.projectHint ? ` · ${simCtx.projectHint}` : "";
@@ -4728,7 +4868,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       aiReason: !shouldNotify
         ? `AI 判定无需回复：${aiRes.reason}${simAgentsSuffix}`
         : deferToDigest
-          ? `${aiRes.reason}（低优已收入定时汇总队列）${simProjectSuffix}${simAgentsSuffix}${simCalSuffix}`
+          ? `${aiRes.reason}（按提醒范围定时汇总）${simProjectSuffix}${simAgentsSuffix}${simCalSuffix}`
           : `${aiRes.reason}${simProjectSuffix}${simAgentsSuffix}${simCalSuffix}`,
       suggestedReply: shouldNotify ? aiRes.suggestedReply : "",
       suggestedReaction: shouldNotify && cfg.enableEmojiReactions ? (aiRes.suggestedReaction ?? "") : "",
@@ -4749,9 +4889,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       if (this.configManager.config.feishuCopilot.wsCallbacksEnabled) {
         this.ensureWsConnected();
       }
-      const card = this.buildDraftCard(draft);
-      const cardMessageId = await this.feishu.sendCard(card);
-      draft = this.storage.updateCopilotDraft(draft.id, { cardMessageId }) ?? draft;
+      draft = await this.sendDraftCard(draft);
     }
 
     this.bus.emit({ type: "copilot", data: { event: "draft_created", draft } });
@@ -4805,15 +4943,6 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
           if (!signal.aborted) await this.maybeRunScheduledDigest().catch(() => {});
 
-          // Run scheduled Morning Briefing, evening Daily Starlight Recap, & periodic Profile Distillation
-          if (this.memory) {
-            await this.memory
-              .maybeRunScheduledMorningBriefing({
-                loadTodayEvents: () => this.loadUpcomingCalendarEventsSafe(1),
-              })
-              .catch(() => {});
-            await this.memory.maybeRunScheduledDailyRecap().catch(() => {});
-          }
           if (this.profileDistiller) {
             await this.profileDistiller.maybeRunScheduledDistillation().catch(() => {});
           }

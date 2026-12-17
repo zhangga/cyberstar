@@ -15,10 +15,9 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Send,
   Sparkles,
   Square,
-  Sun,
+  Fingerprint,
   Trash2,
   Users,
   Wand2,
@@ -48,8 +47,17 @@ import { api } from "../lib/api";
 import { focusSetting } from "../lib/settingsSearch";
 import { Badge, Switch } from "../components/Badge";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { ReplyHabits } from "../components/ReplyHabits";
+import { CommitmentDate } from "../components/CommitmentDate";
+import { MorningPreview } from "../components/MorningPreview";
+import { RecapPreview } from "../components/RecapPreview";
+import type { DueBucket } from "../../shared/workbench.js";
 
-type SubTab = "memories" | "projects" | "contacts" | "samples";
+type SubTab = "memories" | "projects" | "contacts" | "samples" | "habits";
+const dueTabs = [
+  ["all", "全部日期"], ["overdue", "逾期"], ["today", "今天到期"], ["tomorrow", "明天"],
+  ["later", "以后"], ["unscheduled", "未定日期"],
+] as const;
 
 // Keep the original values even when a search hides the record being edited.
 function useEditor<T extends object>(empty: T) {
@@ -96,11 +104,12 @@ export function MemoryPage({
       lastJump.current = "";
       setAnchor(location.hash);
       const [section, field] = hash.split("/");
-      setSubTab(section === "contacts" || section === "samples" || section === "projects" ? section : "memories");
+      setSubTab(section === "contacts" || section === "samples" || section === "projects" || section === "habits" ? section : "memories");
       setPendingField(section === "samples" && field ? "memory-" + field : "");
       // Only an explicit workbench shortcut should override the user's filters.
       const commitment = hash.startsWith("task-") || hash === "commitments";
       if (commitment || hash.startsWith("item-") || hash === "today") {
+        setDueBucket("all");
         setSearch("");
         setDebouncedSearch("");
         setCategoryFilter(commitment ? "commitment" : "all");
@@ -115,6 +124,7 @@ export function MemoryPage({
   }, []);
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
+  const [helpedIds, setHelpedIds] = useState<number[]>([]);
   const [projects, setProjects] = useState<LocalProjectRecord[]>([]);
   const [contacts, setContacts] = useState<ContactProfileRecord[]>([]);
   const [samples, setSamples] = useState<ReplySampleRecord[]>([]);
@@ -159,6 +169,8 @@ export function MemoryPage({
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("open");
+  const [dueBucket, setDueBucket] = useState<DueBucket | "all">("all");
+  const tracking = categoryFilter === "commitment" && statusFilter === "open" && !todayOnly;
 
   // New memory form
   const [showAddMemory, setShowAddMemory] = useState(false);
@@ -293,6 +305,7 @@ export function MemoryPage({
             api.listMemories(
               {
                 category: categoryFilter,
+                dueBucket: tracking && dueBucket !== "all" ? dueBucket : undefined,
                 status: statusFilter,
                 focusId: focusedMemory ? Number(focusedMemory) : undefined,
                 todayOnly,
@@ -305,6 +318,7 @@ export function MemoryPage({
           ]);
           if (signal?.aborted) return;
           setMemories(memRes.items);
+          setHelpedIds(memRes.helpedIds ?? []);
           setStats(memRes.stats);
           setProjects(projRes.items);
         } else if (subTab === "projects") {
@@ -331,7 +345,7 @@ export function MemoryPage({
           setContacts(contactRes.items);
           setStats(memStatsRes.stats);
           if (jobStatusRes?.job) setDistillJob(jobStatusRes.job);
-        } else {
+        } else if (subTab === "samples") {
           const [sampleRes, memStatsRes] = await Promise.all([
             api.listMemorySamples(debouncedSearch, { signal }),
             api.listMemories({ limit: 1 }, { signal }),
@@ -339,13 +353,16 @@ export function MemoryPage({
           if (signal?.aborted) return;
           setSamples(sampleRes.items);
           setStats(memStatsRes.stats);
+        } else {
+          const result = await api.listMemories({ limit: 1 }, { signal });
+          if (!signal?.aborted) setStats(result.stats);
         }
       } catch (err) {
         if (signal?.aborted || (err instanceof DOMException && err.name === "AbortError")) return;
         onToast(err instanceof Error ? err.message : String(err), "err");
       }
     },
-    [focusedMemory, todayOnly, categoryFilter, statusFilter, contactFilter, debouncedSearch, subTab, onToast],
+    [focusedMemory, todayOnly, categoryFilter, statusFilter, dueBucket, tracking, contactFilter, debouncedSearch, subTab, onToast],
   );
 
   // Poll active distillation job smoothly while running
@@ -413,7 +430,7 @@ export function MemoryPage({
   async function handleUpdateMemoryStatus(id: number, status: "open" | "done" | "archived") {
     setBusy(`mem-${id}`);
     try {
-      await api.updateMemory(id, { status });
+      await api.updateMemory(id, { status, expectedUpdatedAt: memories.find(item => item.id === id)?.updatedAt });
       onToast(
         status === "done" ? "已标记为闭环完成" : status === "archived" ? "已归档" : "已重新打开",
         "ok",
@@ -511,27 +528,31 @@ export function MemoryPage({
     }
   }
 
-  async function handleSendRecap(dryRun: boolean) {
-    setBusy(dryRun ? "recap-dry" : "recap-send");
+  async function markHelpful(item: MemoryRecord) {
+    setBusy("helped-" + item.id);
     try {
-      const res = await api.sendDailyMemoryRecap(dryRun);
-      onToast(res.message, "ok");
-      await loadData();
+      await api.markReminderHelpful(item.id, item.updatedAt);
+      setHelpedIds(ids => [...ids, item.id]);
+      onToast("已记录「差点忘了」，这项待办仍保留。", "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadData();
     } finally {
       setBusy(null);
     }
   }
 
-  async function handleSendMorningBriefing(dryRun: boolean) {
-    setBusy(dryRun ? "briefing-dry" : "briefing-send");
+  async function updateDeadline(item: MemoryRecord, dueText: string) {
+    setBusy("due-" + item.id);
     try {
-      const res = await api.sendMorningBriefing(dryRun);
-      onToast(res.message, "ok");
+      await api.updateMemory(item.id, { dueText, expectedUpdatedAt: item.updatedAt });
+      onToast(dueText ? "已更新到期日" : "已移除到期日", "ok");
       await loadData();
+      return true;
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
+      await loadData();
+      return false;
     } finally {
       setBusy(null);
     }
@@ -1007,26 +1028,8 @@ export function MemoryPage({
             <Plus className="h-4 w-4" />
             新建记忆或待办
           </button>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handleSendMorningBriefing(false)}
-            className="secondary-action"
-            title="推送今日待办晨报"
-          >
-            <Sun className="h-3.5 w-3.5" />
-            {busy === "briefing-send" ? "推送中…" : "推送待办晨报"}
-          </button>
-          <button
-            type="button"
-            disabled={busy !== null}
-            onClick={() => void handleSendRecap(false)}
-            className="secondary-action"
-            title="推送今日星图复盘卡"
-          >
-            <Send className="h-3.5 w-3.5" />
-            {busy === "recap-send" ? "推送中…" : "推送星图复盘卡"}
-          </button>
+          <MorningPreview onToast={onToast} config={config} />
+          <RecapPreview onToast={onToast} config={config} />
           <button
             type="button"
             disabled={busy !== null}
@@ -1176,6 +1179,7 @@ export function MemoryPage({
                 ? [{ id: "projects" as const, label: "本地工程", icon: FolderGit2 }]
                 : []),
               { id: "contacts", label: "联系人画像", icon: Users },
+              { id: "habits", label: "个人习惯", icon: Fingerprint },
               { id: "samples", label: "回复样本与策略", icon: MessageSquareQuote },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
@@ -1198,7 +1202,7 @@ export function MemoryPage({
           ))}
         </nav>
 
-        <div className="relative min-w-[min(240px,100%)] flex-1 sm:max-w-xs">
+        {subTab !== "habits" && <div className="relative min-w-[min(240px,100%)] flex-1 sm:max-w-xs">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-zinc-400" />
           <input
             value={search}
@@ -1208,8 +1212,11 @@ export function MemoryPage({
             aria-label="搜索记忆、联系人或标签"
             className="w-full rounded-lg border border-zinc-200 bg-white py-2 pr-3 pl-8 text-sm outline-none focus:border-indigo-500 dark:border-zinc-700 dark:bg-zinc-900"
           />
-        </div>
+        </div>}
       </div>
+
+      {subTab === "habits" && <ReplyHabits config={config} refreshSignal={refreshSignal}
+        onConfigSaved={onConfigSaved} onToast={onToast} />}
 
       {/* SubTab 1: Memories & Commitments */}
       {subTab === "memories" && (
@@ -1221,7 +1228,7 @@ export function MemoryPage({
                 <button
                   key={cat}
                   type="button"
-                  onClick={() => setCategoryFilter(cat)}
+                  onClick={() => { setCategoryFilter(cat); setDueBucket("all"); }}
                   aria-label={cat === "all" ? "全部分类" : CATEGORY_META[cat].label}
                   aria-pressed={categoryFilter === cat}
                   className={`rounded-full px-3 py-1 text-xs font-medium ${
@@ -1248,7 +1255,7 @@ export function MemoryPage({
                 <button
                   key={st.id}
                   type="button"
-                  onClick={() => setStatusFilter(st.id)}
+                  onClick={() => { setStatusFilter(st.id); setDueBucket("all"); }}
                   aria-pressed={statusFilter === st.id}
                   className={`rounded-full px-2.5 py-1 text-xs font-medium ${
                     statusFilter === st.id
@@ -1262,6 +1269,13 @@ export function MemoryPage({
             </div>
           </div>
 
+          {tracking && <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="承诺追踪">
+            <span className="mr-2 text-sm font-medium">承诺追踪</span>
+            {dueTabs.map(([key, name]) => <button key={key} aria-pressed={dueBucket === key} onClick={() => setDueBucket(key)}
+              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${dueBucket === key
+                ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
+                : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>{name}</button>)}
+          </div>}
           {todayOnly && <div className="flex items-center gap-3 text-sm">
             仅看今日新增
             <button className="text-blue-600 underline" onClick={() => {
@@ -1271,7 +1285,7 @@ export function MemoryPage({
           </div>}
           {memories.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
-              当前筛选下暂无记忆条目。发送飞书回复或收到高优消息时会自动沉淀承诺，也可以点右上角「新建记忆或待办」手动记录个人沟通偏好。
+              {tracking ? "这个日期范围内没有待跟进的承诺。" : "当前筛选下暂无记忆条目。可以点「新建记忆或待办」记录个人偏好或待办。"}
             </div>
           ) : (
             <div className="surface divide-y divide-zinc-200 overflow-hidden dark:divide-zinc-700">
@@ -1289,7 +1303,7 @@ export function MemoryPage({
                         </Badge>
                         {m.importance === "high" && <Badge tone="high">高优</Badge>}
                         {m.contactName && <Badge tone="neutral">{m.contactName}</Badge>}
-                        {m.dueText && (
+                        {m.dueText && (m.category !== "commitment" || m.status !== "open") && (
                           <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-700 dark:bg-amber-500/15 dark:text-amber-300">
                             <Clock className="h-3 w-3" />
                             {m.dueText}
@@ -1329,6 +1343,11 @@ export function MemoryPage({
                           </span>
                         ))}
                       </div>
+                      {m.category === "commitment" && m.status === "open" && (
+                        <CommitmentDate key={m.updatedAt} item={m} domain={config?.feishu.domain}
+                          helped={helpedIds.includes(m.id)} onHelped={() => void markHelpful(m)}
+                          disabled={busy !== null} onChange={value => updateDeadline(m, value)} />
+                      )}
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
@@ -2923,7 +2942,7 @@ export function MemoryPage({
                     checked={autoExtractCommitments}
                     onChange={(e) => editSetting("autoExtractCommitments", e.target.checked)}
                   />
-                  从高优来信与我的回复中，自动提取承诺和待办事项
+                  从高优来信与我的回复中提取承诺。开启自动识别回复后，也会在本次巡检范围内跟进原会话中明确答应的事项。
                 </label>
                 <div className="flex flex-wrap items-center gap-3 pt-1">
                   <label className="inline-flex items-center gap-2">
@@ -2933,7 +2952,7 @@ export function MemoryPage({
                       checked={morningBriefingEnabled}
                       onChange={(e) => editSetting("morningBriefingEnabled", e.target.checked)}
                     />
-                    每日定时向飞书推送「今日待办晨报」（含当日飞书日程 + 卡片内一键闭环待办）
+                    每日向飞书推送早间简报，含今日优先、承诺到期提醒和已授权的飞书日程
                   </label>
                   <input
                     type="time"
@@ -2943,6 +2962,10 @@ export function MemoryPage({
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                   />
                 </div>
+                <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  需要开启数字记忆并保持应用运行。专注和免打扰期间延后推送，错过设定时间 3 小时后当天不再补发。
+                  {config?.feishu.receiveIdType === "chat_id" && " 当前接收目标为群聊，群成员可以看到日程和承诺。"}
+                </p>
                 <div className="flex flex-wrap items-center gap-3 pt-1">
                   <label className="inline-flex items-center gap-2">
                     <input
@@ -2951,7 +2974,7 @@ export function MemoryPage({
                       checked={dailyRecapEnabled}
                       onChange={(e) => editSetting("dailyRecapEnabled", e.target.checked)}
                     />
-                    每日定时向飞书推送「今日星图复盘卡」（同样支持卡片内一键闭环 / 明天再提醒）
+                    每日推送星图复盘卡，显示今日价值、近 7 天和 30 天趋势及未完成的承诺
                   </label>
                   <input
                     type="time"
@@ -2961,6 +2984,10 @@ export function MemoryPage({
                     className="rounded-md border border-zinc-200 bg-zinc-50 px-2 py-1 text-xs dark:border-zinc-700 dark:bg-zinc-950"
                   />
                 </div>
+                <p className="text-xs leading-relaxed text-zinc-500 dark:text-zinc-400">
+                  需要开启数字记忆并保持应用运行。专注和免打扰时段会推迟到当天稍后发送。
+                  {config?.feishu.receiveIdType === "chat_id" && " 当前接收目标为群聊，成员可以查看统计、承诺和近期联系人。"}
+                </p>
                 <div className="space-y-2 rounded-lg border border-zinc-200/80 bg-zinc-50/70 p-3 dark:border-zinc-800 dark:bg-zinc-950/60">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <label className="inline-flex items-center gap-2 font-medium">

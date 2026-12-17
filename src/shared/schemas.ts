@@ -7,7 +7,7 @@ export const UrgencySchema = z.enum(["high", "normal", "low"]);
 export const EventStatusSchema = z.enum(["forwarded", "filtered", "failed", "dry_run"]);
 export const PluginStateSchema = z.enum(["running", "stopped", "standby", "error", "planned"]);
 export const PluginMaturitySchema = z.enum(["active", "planned"]);
-export const CopilotDraftStatusSchema = z.enum(["pending", "sending", "sent", "dismissed", "failed"]);
+export const CopilotDraftStatusSchema = z.enum(["pending", "sending", "sent", "resolved", "dismissed", "failed"]);
 export const CopilotDigestStateSchema = z.enum(["none", "queued", "sent"]);
 export const CopilotRewriteStyleSchema = z.enum(["concise", "polite", "defer"]);
 export const CopilotChatTypeSchema = z.enum(["p2p", "group"]);
@@ -209,6 +209,8 @@ export const FeishuCopilotConfigSchema = z.object({
   reactionRecallEnabled: z.boolean().default(true),
   reactionRecallEmoji: z.string().default("Typing"),
   lowUrgencyDigestEnabled: z.boolean().default(true),
+  notificationMode: z.enum(["standard", "focused", "priority"]).default("standard"),
+  autoResolveReplies: z.boolean().default(true),
   digestIntervalMinutes: z.number().int().min(5).max(720).default(60),
   digestSchedule: z.enum(["interval", "fixed"]).default("interval"),
   digestTimes: z.array(z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "请使用 HH:mm 格式"))
@@ -238,6 +240,7 @@ export const PreferredEditorSchema = z.enum(["vscode", "cursor", "explorer"]);
 export const MemoryConfigSchema = z.object({
   enabled: z.boolean().default(true),
   learnFromReplies: z.boolean().default(true),
+  learnReplyHabits: z.boolean().default(true),
   autoExtractCommitments: z.boolean().default(true),
   injectIntoDrafts: z.boolean().default(true),
   injectProjectsIntoDrafts: z.boolean().default(true),
@@ -371,6 +374,9 @@ export type FilterConfig = z.infer<typeof FilterConfigSchema>;
 export type MacWeChatConfig = z.infer<typeof MacWeChatConfigSchema>;
 export type FeishuCopilotConfig = z.infer<typeof FeishuCopilotConfigSchema>;
 export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
+export function replyHabitLearningEnabled(config: MemoryConfig): boolean {
+  return config.enabled && config.learnFromReplies && config.learnReplyHabits;
+}
 export type AiCommandConfig = z.infer<typeof AiCommandConfigSchema>;
 export type MeegoAgentConfig = z.infer<typeof MeegoAgentConfigSchema>;
 export type AppConfig = z.infer<typeof AppConfigSchema>;
@@ -514,6 +520,10 @@ export interface CopilotDraftRecord {
   replyMessageId: string;
   reactionSent: string;
   status: CopilotDraftStatus;
+  resolution?: "manual" | "reply" | "task" | "";
+  /** A manual reopen or reaction recall overrides earlier replies on subsequent scans. */
+  autoResolveAfter?: number;
+  addressed?: boolean;
   digestState: CopilotDigestState;
   errorMessage: string;
   createdAt: string;
@@ -521,6 +531,7 @@ export interface CopilotDraftRecord {
 }
 
 export interface CopilotDraftCounts {
+  resolved: number;
   total: number;
   pending: number;
   sent: number;
@@ -876,6 +887,8 @@ export interface NetworkProbeResult {
 }
 
 export interface MorningBriefingPayload {
+  helpedIds?: number[];
+  priorities?: import("./workbench.js").DailyPriorities;
   dateLabel: string;
   weekdayLabel: string;
   pendingDrafts: number;
@@ -885,6 +898,9 @@ export interface MorningBriefingPayload {
 }
 
 export interface MemoryRecapPayload {
+  totalOpenCommitments?: number;
+  helpedIds?: number[];
+  valueReport?: import("./valueReport.js").ValueReport;
   dateLabel: string;
   todaySentReplies: number;
   todayDraftsCreated: number;

@@ -11,7 +11,9 @@ import type {
   OverviewResponse,
 } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
-import { FeishuConfigSchema } from "../../shared/schemas.js";
+import { FeishuConfigSchema, replyHabitLearningEnabled } from "../../shared/schemas.js";
+import { normalizeCommitmentDueText } from "../../shared/commitments.js";
+import { getReplyHabits, resetReplyHabits, setHabitGroupExempt } from "../core/replyHabits.js";
 import { FeishuClient } from "../core/feishu.js";
 import { escapeHtml } from "../core/security.js";
 import {
@@ -161,6 +163,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     const channel = rt.copilot.resolveDeliveryChannel();
     return c.json({
       ...rt.storage.getWorkbench(rt.configManager.config.ui.mode === "developer"),
+      valueReport: rt.storage.activity.report(),
       account: { name: auth.userName, valid: auth.authorized && auth.tokenValid, missing: auth.missingScopes.length },
       scan: { last: lastScanAt, muted: Boolean(focus?.active), connection: wsState },
       sender: { channel, ready: channel === "web_browser" ? webSender.loggedIn : auth.tokenValid && auth.canSendViaOpenApi },
@@ -820,6 +823,25 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     }
   });
 
+  app.post("/api/copilot/drafts/:id/resolution", async (c) => {
+    const id = Number(c.req.param("id"));
+    const body = await c.req.json<{ resolved?: unknown; expectedUpdatedAt?: unknown }>().catch(() => null);
+    if (!Number.isSafeInteger(id) || id < 1 || typeof body?.resolved !== "boolean") {
+      return c.json({ error: "请选择有效草稿和处理状态" }, 400);
+    }
+    const current = rt.storage.getCopilotDraft(id);
+    if (!current) return c.json({ error: "草稿已被清理" }, 404);
+    if (body.expectedUpdatedAt !== undefined && current.updatedAt !== body.expectedUpdatedAt) {
+      return c.json({ error: "草稿已更新，请刷新后重试" }, 409);
+    }
+    try {
+      const draft = await rt.copilot.setDraftResolution(id, body.resolved ? "manual" : "");
+      return c.json({ ok: true, draft });
+    } catch (err) {
+      return c.json({ error: err instanceof Error ? err.message : String(err) }, 409);
+    }
+  });
+
   app.post("/api/copilot/drafts/:id/dismiss", async (c) => {
     const id = Number.parseInt(c.req.param("id"), 10);
     if (!Number.isFinite(id) || id <= 0) {
@@ -1224,9 +1246,42 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
   // ---- Digital Memory Core APIs ----
 
+  app.get("/api/memory/value-report", c => c.json(rt.storage.activity.report()));
+  app.post("/api/memory/items/:id/helped", async c => {
+    const id = Number(c.req.param("id"));
+    const body = await c.req.json<{ expectedUpdatedAt?: unknown }>().catch(() => null);
+    if (!Number.isSafeInteger(id) || id <= 0 || typeof body?.expectedUpdatedAt !== "string") {
+      return c.json({ error: "请指定有效的待办和版本" }, 400);
+    }
+    if (!rt.memory.markHelped(id, body.expectedUpdatedAt)) {
+      return c.json({ error: "待办已变更，请刷新后重试" }, 409);
+    }
+    return c.json({ ok: true });
+  });
+
+  const habits = () => getReplyHabits(rt.storage, replyHabitLearningEnabled(rt.configManager.config.memory));
+  app.get("/api/memory/habits", c => c.json(habits()));
+  app.patch("/api/memory/habits/group", async c => {
+    const body = await c.req.json<{ chatId?: unknown; exempt?: unknown }>().catch(() => null);
+    if (typeof body?.chatId !== "string" || typeof body.exempt !== "boolean" ||
+        !habits().groups.some(group => group.chatId === body.chatId)) {
+      return c.json({ error: "未找到该群的习惯记录，请刷新后重试" }, 400);
+    }
+    setHabitGroupExempt(rt.storage, body.chatId, body.exempt);
+    rt.bus.emit({ type: "memory", data: { event: "habits_updated" } });
+    return c.json(habits());
+  });
+  app.delete("/api/memory/habits", c => {
+    resetReplyHabits(rt.storage);
+    rt.bus.emit({ type: "memory", data: { event: "habits_reset" } });
+    return c.json(habits());
+  });
+
   app.get("/api/memory/items", (c) => {
     const limit = Number.parseInt(c.req.query("limit") ?? "80", 10);
+    const due = c.req.query("dueBucket");
     const items = rt.storage.listMemories({
+      dueBucket: due === "overdue" || due === "today" || due === "tomorrow" || due === "later" || due === "unscheduled" ? due : undefined,
       todayOnly: c.req.query("todayOnly") === "1",
       focusId: Number(c.req.query("focusId")),
       category: c.req.query("category"),
@@ -1238,6 +1293,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     });
     return c.json({
       items,
+      helpedIds: rt.storage.activity.helpedIds(items.filter(m => m.category === "commitment").map(m => m.id)),
       stats: rt.storage.getMemoryStats(),
     });
   });
@@ -1280,7 +1336,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         chatName: body.chatName ?? "",
         sourceType: "manual",
         sourceRef: "",
-        dueText: body.dueText ?? "",
+        dueText: category === "commitment" ? normalizeCommitmentDueText(body.dueText ?? "") : body.dueText ?? "",
         status: "open",
         importance,
         tags: Array.isArray(body.tags) ? body.tags : [],
@@ -1302,6 +1358,10 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     }
     try {
       const body = (await c.req.json()) as Record<string, unknown>;
+      const existing = rt.storage.getMemory(id);
+      if (body.expectedUpdatedAt !== undefined && existing?.updatedAt !== body.expectedUpdatedAt) {
+        return c.json({ error: "待办已更新，请刷新后重试" }, 409);
+      }
       const patch: Parameters<typeof rt.storage.updateMemory>[1] = {};
       if (
         body.category === "commitment" ||
@@ -1315,7 +1375,10 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       if (typeof body.content === "string") patch.content = body.content;
       if (typeof body.contactName === "string") patch.contactName = body.contactName;
       if (typeof body.chatName === "string") patch.chatName = body.chatName;
-      if (typeof body.dueText === "string") patch.dueText = body.dueText;
+      if (typeof body.dueText === "string") {
+        patch.dueText = (patch.category ?? existing?.category) === "commitment"
+          ? normalizeCommitmentDueText(body.dueText) : body.dueText;
+      }
       if (body.status === "open" || body.status === "done" || body.status === "archived") {
         patch.status = body.status;
       }
@@ -1594,8 +1657,14 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
   app.post("/api/memory/recap/send", async (c) => {
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
-      const res = await rt.memory.sendDailyRecap({ dryRun: Boolean(body.dryRun) });
+      const body = await c.req.json<{ dryRun?: boolean; expectedTarget?: Record<string, unknown> }>().catch(() => null);
+      if (typeof body?.dryRun !== "boolean") return c.json({ error: "请选择预览或确认推送" }, 400);
+      const target = rt.configManager.config.feishu;
+      const expected = body.expectedTarget;
+      if (!body.dryRun && expected && (["appId", "domain", "receiveId", "receiveIdType"] as const).some(key => expected[key] !== target[key])) {
+        return c.json({ error: "飞书接收目标已变化，请刷新页面后重新核对。" }, 409);
+      }
+      const res = await rt.memory.sendDailyRecap({ dryRun: body.dryRun });
       return c.json(res);
     } catch (err) {
       return c.json(
@@ -1607,10 +1676,16 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
   app.post("/api/memory/morning-briefing", async (c) => {
     try {
-      const body = (await c.req.json().catch(() => ({}))) as { dryRun?: boolean };
+      const body = await c.req.json<{ dryRun?: boolean; expectedTarget?: Record<string, unknown> }>().catch(() => null);
+      if (typeof body?.dryRun !== "boolean") return c.json({ error: "请选择预览或确认推送" }, 400);
       const cal = await rt.copilot.loadUpcomingCalendarEventsSafe(1);
+      const target = rt.configManager.config.feishu;
+      const expected = body.expectedTarget;
+      if (!body.dryRun && expected && (["appId", "domain", "receiveId", "receiveIdType"] as const).some(key => expected[key] !== target[key])) {
+        return c.json({ error: "飞书接收目标已变化，请刷新页面后重新核对。" }, 409);
+      }
       const res = await rt.memory.sendMorningBriefing({
-        dryRun: Boolean(body.dryRun),
+        dryRun: body.dryRun,
         todayEvents: cal.events,
         calendarConnected: cal.connected,
       });

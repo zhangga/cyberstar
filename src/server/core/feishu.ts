@@ -8,12 +8,13 @@ import {
   type FeishuDomain,
   type MeegoProposalRecord,
   type MemoryRecapPayload,
-  type MemoryRecord,
   type MorningBriefingPayload,
   type NotificationEvent,
   type Urgency,
 } from "../../shared/schemas.js";
 import { formatBriefingEventLines } from "./calendarHelper.js";
+import { getCommitmentTiming } from "../../shared/commitments.js";
+import { recapTrendRows, type ValueReport } from "../../shared/valueReport.js";
 import { extractLinksFromText } from "./feishuUser.js";
 import { selectManualResolvableLinks } from "./linkResolver.js";
 import { detectNetworkProbeSuggestion } from "./netProbe.js";
@@ -44,6 +45,82 @@ function formatLocalTime(iso: string): string {
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString("zh-CN", { hour12: false });
+}
+
+type DailyCard = MemoryRecapPayload | MorningBriefingPayload;
+type TrendDays = 1 | 7 | 30;
+const commitmentLimits = {
+  morning: { interactive: 4, visible: 8 },
+  recap: { interactive: 6, visible: 10 },
+};
+
+/** Include named items in the morning focus list, never rows hidden behind a count. */
+export function getCardCommitmentIds(payload: DailyCard): number[] {
+  const morning = "weekdayLabel" in payload;
+  const { visible } = commitmentLimits[morning ? "morning" : "recap"];
+  const ids = new Set(payload.openCommitments.slice(0, visible).map(m => m.id));
+  if (morning) {
+    for (const item of payload.priorities?.focus ?? []) {
+      if (item.kind === "task") ids.add(item.id);
+    }
+  }
+  return [...ids];
+}
+
+type DailyButton = { label: string; primary?: boolean } & ({ value: Record<string, string> } | { url: string });
+
+function dailyButtons(buttons: DailyButton[]) {
+  return {
+    tag: "column_set",
+    flex_mode: buttons.length === 3 ? "trisect" : "bisect",
+    horizontal_spacing: "8px",
+    columns: buttons.map(button => ({
+      tag: "column", width: "weighted", weight: 1,
+      elements: [{
+        tag: "button", type: button.primary ? "primary" : "default", size: "small", width: "fill",
+        text: { tag: "plain_text", content: button.label },
+        behaviors: ["value" in button
+          ? { type: "callback", value: button.value }
+          : { type: "open_url", default_url: button.url, pc_url: button.url, ios_url: "", android_url: "" }],
+      }],
+    })),
+  };
+}
+
+function valueElements(report: ValueReport, days: TrendDays): Array<Record<string, unknown>> {
+  const period = days === 1 ? null : days === 7 ? report.week : report.month;
+  const metrics = period?.total ?? report.today;
+  const tracked = (period?.days ?? [report.today]).filter(day => day.tracked);
+  const title = period ? `近 ${days} 天趋势 · 已记录 ${tracked.length} 天` : "今日价值统计";
+  const rate = (n: number | null) => n == null ? "—" : Number(n.toFixed(1)) + "%";
+  const lines = [`**${title}**`];
+  if (tracked.length) {
+    lines.push(
+      `估算省下 **${Number(metrics.saved.toFixed(1))}** 次操作 · 少打扰 **${metrics.avoided}** 次`,
+      `提醒后 24 小时内完成 **${metrics.afterReminder}** 项 · 差点忘了 **${metrics.helped}** 项`,
+      `<font color='grey'>草稿采纳率 ${rate(metrics.adoptionRate)} · 提醒压缩率 ${rate(metrics.compressionRate)} · 按时完成率 ${rate(metrics.onTimeRate)}</font>`,
+    );
+    if (tracked[0].date === report.startedOn) {
+      lines.push(`<font color='grey'>${report.startedOn} 开始记录，首日数据可能不完整。</font>`);
+    }
+  } else {
+    lines.push("这段时间尚未开始记录。");
+  }
+  if (period && tracked.length) {
+    const step = days === 7 ? 1 : 5;
+    lines.push(
+      `**${step === 1 ? "按天" : "每 5 天汇总"}**　省下操作 / 少打扰 / 提醒后完成`,
+      ...recapTrendRows(period.days, step).map(row =>
+        `${row.range}　${row.saved} 次 / ${row.avoided} 次 / ${row.afterReminder} 项`),
+    );
+  }
+  return [
+    { tag: "markdown", content: lines.join("\n") },
+    dailyButtons([1, 7, 30].filter(n => n !== days).map(n => ({
+      label: n === 1 ? "回到今天" : `近 ${n} 天趋势`,
+      value: { action: "value_trend", days: String(n) },
+    }))),
+  ];
 }
 
 function normalizeSdkError(err: unknown): FeishuAPIError {
@@ -286,7 +363,11 @@ export class FeishuClient {
     let headerTitle = `${prefix}🤖 飞书副驾 · ${draft.senderName || "新消息"}`;
     let statusTag = { text: "待确认", color: "blue" };
 
-    if (webFilled && draft.status !== "dismissed") {
+    if (draft.status === "resolved") {
+      headerTemplate = "grey";
+      headerTitle = `${prefix}已处理 · ${draft.senderName || "消息"}`;
+      statusTag = { text: "已处理", color: "neutral" };
+    } else if (webFilled && draft.status !== "dismissed") {
       headerTemplate = "orange";
       headerTitle = `已填入网页版，待手动发送 · ${draft.senderName || "消息"}`;
       statusTag = { text: "待手动发送", color: "orange" };
@@ -345,16 +426,68 @@ export class FeishuClient {
       content: summaryLines.join("\n"),
     });
 
-    if (webFilled && draft.status !== "dismissed") {
-      bodyElements.push({
-        tag: "markdown",
-        content: `**已填入网页版输入框**\n> ${draft.editedReply.replace(/\n/g, "\n> ")}\n请在飞书网页版核对后手动发送，再标记为已处理。此操作不会代为发送。`,
-      }, {
+    // Keep these callbacks outside the reply form. None of them submits text.
+    const appendDraftActions = (...actions: Array<"resolve" | "reopen" | "dismiss">) => {
+      const labels = { resolve: "我已处理", reopen: "恢复待处理", dismiss: "忽略此条" };
+      const buttons: Array<Record<string, unknown>> = actions.map((action) => ({
         tag: "button",
         type: "default",
-        text: { tag: "plain_text", content: "标记为已处理" },
-        behaviors: [{ type: "callback", value: { action: "dismiss", draftId: String(draft.id) } }],
+        width: "fill",
+        text: { tag: "plain_text", content: labels[action] },
+        behaviors: [{ type: "callback", value: { action, draftId: String(draft.id) } }],
+      }));
+      if (draft.chatId.startsWith("oc_")) {
+        buttons.push({
+          tag: "button",
+          type: "default",
+          width: "fill",
+          text: { tag: "plain_text", content: "打开原对话" },
+          behaviors: [{
+            type: "open_url",
+            default_url: `https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(draft.chatId)}`,
+            pc_url: "",
+            ios_url: "",
+            android_url: "",
+          }],
+        });
+      }
+      if (buttons.length === 1) {
+        bodyElements.push(buttons[0]);
+      } else if (buttons.length > 1) {
+        bodyElements.push({
+          tag: "column_set",
+          flex_mode: buttons.length === 3 ? "trisect" : "bisect",
+          horizontal_spacing: "8px",
+          columns: buttons.map((button) => ({
+            tag: "column", width: "weighted", weight: 1, elements: [button],
+          })),
+        });
+      }
+    };
+
+    if (draft.status === "resolved") {
+      const note = draft.resolution === "reply"
+        ? "检测到你已在飞书原会话回复，已移出待处理。"
+        : draft.resolution === "task"
+          ? "AI 任务结果已同步至原会话，已移出待处理。"
+          : "你已将此条标记为已处理，副驾未代发消息。";
+      bodyElements.push({
+        tag: "markdown",
+        content: `${note}\n<font color='grey'>恢复后可继续处理草稿，不会自动发送。</font>`,
       });
+      appendDraftActions("reopen");
+    } else if (webFilled && draft.status !== "dismissed") {
+      // Legacy fill-only records may already have a terminal status.
+      const canResolve = draft.status === "pending" || draft.status === "failed";
+      const nextStep = canResolve
+        ? "请在飞书网页版核对并手动发送，再点「我已处理」。副驾不会代为发送。"
+        : "请在飞书原会话核对发送状态。";
+      bodyElements.push({
+        tag: "markdown",
+        content: `**已填入网页版输入框**\n> ${draft.editedReply.replace(/\n/g, "\n> ")}\n${nextStep}`,
+      });
+      if (canResolve) appendDraftActions("resolve");
+      else appendDraftActions();
     } else if (draft.status === "pending" || draft.status === "failed") {
       if (draft.status === "failed" && draft.errorMessage) {
         bodyElements.push({
@@ -696,60 +829,7 @@ export class FeishuClient {
         ],
       });
 
-      // Row 2: Dismiss + Open original conversation
-      const secondaryColumns: Array<Record<string, unknown>> = [
-        {
-          tag: "column",
-          width: "weighted",
-          weight: 1,
-          elements: [
-            {
-              tag: "button",
-              type: "default",
-              width: "fill",
-              text: { tag: "plain_text", content: "🙈 忽略此条" },
-              behaviors: [
-                {
-                  type: "callback",
-                  value: { action: "dismiss", draftId: String(draft.id) },
-                },
-              ],
-            },
-          ],
-        },
-      ];
-
-      if (draft.chatId.startsWith("oc_")) {
-        secondaryColumns.push({
-          tag: "column",
-          width: "weighted",
-          weight: 1,
-          elements: [
-            {
-              tag: "button",
-              type: "default",
-              width: "fill",
-              text: { tag: "plain_text", content: "打开原对话" },
-              behaviors: [
-                {
-                  type: "open_url",
-                  default_url: `https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(draft.chatId)}`,
-                  pc_url: "",
-                  ios_url: "",
-                  android_url: "",
-                },
-              ],
-            },
-          ],
-        });
-      }
-
-      bodyElements.push({
-        tag: "column_set",
-        flex_mode: secondaryColumns.length >= 2 ? "bisect" : "none",
-        horizontal_spacing: "8px",
-        columns: secondaryColumns,
-      });
+      appendDraftActions("resolve", "dismiss");
 
       // Expandable top-level Card 2.0 form for multi-turn refinement & switching project
       // (Kept at top level instead of inside collapsible_panel per Feishu Card 2.0 spec)
@@ -857,22 +937,7 @@ export class FeishuClient {
                 : `<font color='grey'>回复消息 ID：${draft.replyMessageId || "-"}</font>`),
         });
       }
-      if (draft.chatId.startsWith("oc_")) {
-        bodyElements.push({
-          tag: "button",
-          type: "default",
-          text: { tag: "plain_text", content: "打开原对话" },
-          behaviors: [
-            {
-              type: "open_url",
-              default_url: `https://${applinkHost}/client/chat/open?openChatId=${encodeURIComponent(draft.chatId)}`,
-              pc_url: "",
-              ios_url: "",
-              android_url: "",
-            },
-          ],
-        });
-      }
+      appendDraftActions();
     } else if (draft.status === "dismissed") {
       bodyElements.push({
         tag: "markdown",
@@ -915,36 +980,40 @@ export class FeishuClient {
   }
 
   /**
-   * Build Feishu Card JSON 2.0 batched digest card for low-urgency unread messages.
+   * Build a digest of messages deferred by notification or quiet-hours preferences.
    */
   static buildCopilotDigestCard(
     drafts: CopilotDraftRecord[],
     opts: { consoleUrl?: string; dismissed?: boolean } = {},
   ): Record<string, unknown> {
     const dismissed = Boolean(opts.dismissed);
-    const consoleUrl = opts.consoleUrl || "http://127.0.0.1:8787";
-    const shownDrafts = drafts.slice(0, 15);
+    const consoleUrl = (opts.consoleUrl || "http://127.0.0.1:8787").replace(/\/$/, "") + "/copilot#outstanding";
+    // Quiet hours may defer even urgent messages. Never hide those behind ordinary updates.
+    const rank = { high: 2, normal: 1, low: 0 };
+    const shownDrafts = [...drafts].sort((a, b) => rank[b.urgency] - rank[a.urgency]).slice(0, 15);
+    const urgentCount = drafts.filter((d) => d.urgency === "high").length;
     const lines = shownDrafts.map((d, idx) => {
       const scope = d.chatType === "p2p" ? "单聊" : d.chatName || "群聊";
       const summary = (d.aiSummary || d.originalText).replace(/\s+/g, " ").trim().slice(0, 68);
-      return `**${idx + 1}. [${scope}] ${d.senderName || "未知"}**\n${summary}`;
+      const flag = d.urgency === "high" ? "高优 · " : "";
+      return `**${idx + 1}. ${flag}[${scope}] ${d.senderName || "未知"}**\n${summary}`;
     });
 
-    if (drafts.length > 15) {
-      lines.push(`<font color='grey'>…… 另有 ${drafts.length - 15} 条，可在管理后台查看全部</font>`);
+    if (drafts.length > shownDrafts.length) {
+      lines.push(`<font color='grey'>另有 ${drafts.length - shownDrafts.length} 条请在副驾查看，本卡片仅操作上方条目。</font>`);
     }
 
     const bodyElements: Array<Record<string, unknown>> = [
       {
         tag: "markdown",
-        content: lines.join("\n\n") || "<font color='grey'>当前无待汇总低优消息。</font>",
+        content: lines.join("\n\n") || "<font color='grey'>当前没有待汇总的消息。</font>",
       },
     ];
 
     if (dismissed) {
       bodyElements.push({
         tag: "markdown",
-        content: "<font color='grey'>✅ 本批低优未读汇总已全部标记为已阅忽略。</font>",
+        content: "<font color='grey'>已处理本次汇总，最新状态请在副驾查看。</font>",
       });
     } else if (drafts.length > 0) {
       bodyElements.push({
@@ -959,9 +1028,9 @@ export class FeishuClient {
             elements: [
               {
                 tag: "button",
-                type: "primary_filled",
+                type: "default",
                 width: "fill",
-                text: { tag: "plain_text", content: "✅ 全部标记已阅忽略" },
+                text: { tag: "plain_text", content: `忽略上方 ${shownDrafts.length} 条` },
                 behaviors: [
                   {
                     type: "callback",
@@ -981,9 +1050,9 @@ export class FeishuClient {
             elements: [
               {
                 tag: "button",
-                type: "default",
+                type: "primary_filled",
                 width: "fill",
-                text: { tag: "plain_text", content: "打开后台逐条回复" },
+                text: { tag: "plain_text", content: "打开副驾逐条处理" },
                 behaviors: [
                   {
                     type: "open_url",
@@ -1002,7 +1071,7 @@ export class FeishuClient {
 
     bodyElements.push({
       tag: "markdown",
-      content: `<font color='grey'>CyberStar 飞书低优防打扰汇总 · ${formatLocalTime(new Date().toISOString())}</font>`,
+      content: `<font color='grey'>CyberStar 飞书副驾 · ${formatLocalTime(new Date().toISOString())}</font>`,
     });
 
     return {
@@ -1016,12 +1085,14 @@ export class FeishuClient {
         title: {
           tag: "plain_text",
           content: dismissed
-            ? `✅ 飞书低优未读汇总已处理（${drafts.length} 条）`
-            : `📬 飞书低优未读汇总（共 ${drafts.length} 条）`,
+            ? `✅ 飞书消息汇总已处理（${drafts.length} 条）`
+            : `📬 飞书消息汇总（共 ${drafts.length} 条）`,
         },
         subtitle: {
           tag: "plain_text",
-          content: "自动折叠低优群聊/普通通知，不打断专注工作",
+          content: dismissed ? "不会代发回复" : urgentCount
+            ? `含 ${urgentCount} 条高优消息，请优先查看`
+            : "根据你的提醒设置合并推送",
         },
         text_tag_list: [
           {
@@ -1100,103 +1171,55 @@ export class FeishuClient {
   }
 
   private static buildInteractiveCommitmentElements(
-    openCommitments: MemoryRecord[],
-    cardKind: "recap" | "morning",
-    maxInteractive = 6,
+    payload: DailyCard,
+    asOf: Date,
+    trendDays: TrendDays = 1,
   ): Array<Record<string, unknown>> {
+    const { openCommitments, helpedIds = [] } = payload;
+    const cardKind = "weekdayLabel" in payload ? "morning" : "recap";
+    const total = ("weekdayLabel" in payload ? payload.priorities?.open : payload.totalOpenCommitments) ?? openCommitments.length;
+    const { interactive, visible } = commitmentLimits[cardKind];
     const els: Array<Record<string, unknown>> = [];
-    if (openCommitments.length === 0) {
-      els.push({
-        tag: "markdown",
-        content:
-          cardKind === "morning"
-            ? "✅ **未闭环承诺与待办：** 当前全部清零，今天可以轻装推进重点工作！"
-            : "✅ **未闭环承诺与待办：** 当前全部清零，今天收尾很干净！",
-      });
-      return els;
+    if (!total) {
+      return [{ tag: "markdown", content: "✅ 目前没有待跟进的承诺或待办。" }];
     }
 
+    const actionable = openCommitments.slice(0, interactive);
+    const canGiveFeedback = actionable.some(m => !helpedIds.includes(m.id));
     els.push({
       tag: "markdown",
-      content:
-        `**未闭环承诺与待办（共 ${openCommitments.length} 项）：**\n` +
-        "<font color='grey'>点击下方按钮即可在飞书内直接闭环或顺延至明天提醒</font>",
+      content: `**跟进承诺与待办（共 ${total} 项）**` +
+        (canGiveFeedback ? "\n<font color='grey'>点「差点忘了」只记录这次提醒有用，待办仍会保留。</font>" : ""),
     });
 
-    const interactive = openCommitments.slice(0, maxInteractive);
-    interactive.forEach((m, idx) => {
+    actionable.forEach((m, idx) => {
       const icon = m.importance === "high" ? "🔴" : "📌";
       const who = m.contactName ? `（${m.contactName}）` : "";
-      const due = m.dueText ? ` · ⏰ ${m.dueText}` : "";
+      const due = m.dueText ? ` · ⏰ ${getCommitmentTiming(m, asOf).label}` : "";
+      const helped = helpedIds.includes(m.id);
       els.push({
         tag: "markdown",
-        content: `${idx + 1}. ${icon} **${m.title}**${who}${due}`,
+        content: `${idx + 1}. ${icon} **${m.title}**${who}${due}` +
+          (helped ? "\n<font color='green'>「差点忘了」已记录</font>" : ""),
       });
-      els.push({
-        tag: "column_set",
-        flex_mode: "bisect",
-        horizontal_spacing: "8px",
-        columns: [
-          {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [
-              {
-                tag: "button",
-                type: "primary",
-                size: "small",
-                width: "fill",
-                text: { tag: "plain_text", content: "✅ 标记已完成" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: {
-                      action: "memory_mark_done",
-                      memoryId: String(m.id),
-                      cardKind,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-          {
-            tag: "column",
-            width: "weighted",
-            weight: 1,
-            elements: [
-              {
-                tag: "button",
-                type: "default",
-                size: "small",
-                width: "fill",
-                text: { tag: "plain_text", content: "⏰ 明天再提醒" },
-                behaviors: [
-                  {
-                    type: "callback",
-                    value: {
-                      action: "memory_snooze_tomorrow",
-                      memoryId: String(m.id),
-                      cardKind,
-                    },
-                  },
-                ],
-              },
-            ],
-          },
-        ],
-      });
+      const target: Record<string, string> = { memoryId: String(m.id), expectedUpdatedAt: m.updatedAt, cardKind };
+      if (trendDays !== 1) target.days = String(trendDays);
+      const buttons: DailyButton[] = [
+        { label: "已完成", primary: true, value: { action: "memory_mark_done", ...target } },
+        { label: "改到明天", value: { action: "memory_snooze_tomorrow", ...target } },
+      ];
+      if (!helped) buttons.push({ label: "差点忘了", value: { action: "memory_helped", ...target } });
+      els.push(dailyButtons(buttons));
     });
 
-    if (openCommitments.length > maxInteractive) {
-      const rest = openCommitments.slice(maxInteractive, maxInteractive + 4);
-      const restLines = rest.map((m, idx) => {
+    if (total > actionable.length) {
+      const restLines = openCommitments.slice(interactive, visible).map((m, idx) => {
         const who = m.contactName ? `（${m.contactName}）` : "";
-        return `${maxInteractive + idx + 1}. ${m.title}${who}`;
+        return `${interactive + idx + 1}. ${m.title}${who}`;
       });
-      if (openCommitments.length > maxInteractive + 4) {
-        restLines.push(`…… 另有 ${openCommitments.length - maxInteractive - 4} 项，请在后台查看`);
+      const hidden = total - actionable.length - restLines.length;
+      if (hidden > 0) {
+        restLines.push(`另有 ${hidden} 项，请在工作台查看`);
       }
       els.push({
         tag: "markdown",
@@ -1209,9 +1232,14 @@ export class FeishuClient {
 
   static buildMemoryRecapCard(
     recap: MemoryRecapPayload,
-    opts: { consoleUrl?: string } = {},
+    opts: { consoleUrl?: string; trendDays?: TrendDays } = {},
   ): Record<string, unknown> {
     const elements: Array<Record<string, unknown>> = [];
+    const days = recap.valueReport ? opts.trendDays ?? 1 : 1;
+    const open = recap.totalOpenCommitments ?? recap.openCommitments.length;
+    if (recap.valueReport) {
+      elements.push(...valueElements(recap.valueReport, days));
+    }
 
     elements.push({
       tag: "markdown",
@@ -1221,7 +1249,8 @@ export class FeishuClient {
     });
 
     elements.push({ tag: "hr" });
-    elements.push(...FeishuClient.buildInteractiveCommitmentElements(recap.openCommitments, "recap"));
+    const asOf = new Date(recap.dateLabel + "T12:00:00");
+    elements.push(...FeishuClient.buildInteractiveCommitmentElements(recap, Number.isNaN(asOf.getTime()) ? new Date() : asOf, days));
 
     if (recap.recentContacts.length > 0) {
       const contactLine = recap.recentContacts
@@ -1234,7 +1263,13 @@ export class FeishuClient {
       });
     }
 
-    if (opts.consoleUrl) {
+    if (opts.consoleUrl && recap.valueReport) {
+      const base = opts.consoleUrl.replace(/\/+$/, "");
+      elements.push(dailyButtons([7, 30].map(n => ({
+        label: `工作台看 ${n} 天`,
+        url: `${base}/#value-${n}`,
+      }))));
+    } else if (opts.consoleUrl) {
       elements.push({
         tag: "button",
         text: { tag: "plain_text", content: "打开 CyberStar 数字记忆库" },
@@ -1264,7 +1299,7 @@ export class FeishuClient {
         width_mode: "default",
       },
       header: {
-        template: recap.openCommitments.length > 0 ? "indigo" : "green",
+        template: open > 0 ? "indigo" : "green",
         title: {
           tag: "plain_text",
           content: `✨ CyberStar 今日星图复盘 · ${recap.dateLabel}`,
@@ -1274,12 +1309,9 @@ export class FeishuClient {
             tag: "text_tag",
             text: {
               tag: "plain_text",
-              content:
-                recap.openCommitments.length > 0
-                  ? `${recap.openCommitments.length} 项待闭环`
-                  : "全部已清零",
+              content: open > 0 ? `${open} 项待闭环` : "全部已清零",
             },
-            color: recap.openCommitments.length > 0 ? "orange" : "green",
+            color: open > 0 ? "orange" : "green",
           },
         ],
       },
@@ -1298,7 +1330,7 @@ export class FeishuClient {
    */
   static buildMorningBriefingCard(
     briefing: MorningBriefingPayload,
-    opts: { consoleUrl?: string } = {},
+    opts: { consoleUrl?: string; privateTarget?: boolean } = {},
   ): Record<string, unknown> {
     const elements: Array<Record<string, unknown>> = [];
     const dm = briefing.dateLabel.match(/^(\d{4})-(\d{2})-(\d{2})$/);
@@ -1309,17 +1341,29 @@ export class FeishuClient {
       ? formatBriefingEventLines(briefing.todayEvents, briefingDate)
       : [];
 
+    const plan = briefing.priorities;
+    const open = plan?.open ?? briefing.openCommitments.length;
     const summaryParts = [
-      `待确认草稿 **${briefing.pendingDrafts}** 条`,
-      `未闭环待办 **${briefing.openCommitments.length}** 项`,
+      `待处理草稿 **${briefing.pendingDrafts}** 条`,
+      ...(plan ? [`逾期 **${plan.overdue}** 项`, `今天到期 **${plan.today}** 项`] : [`待办 **${open}** 项`]),
     ];
     if (briefing.calendarConnected) {
       summaryParts.push(`今日日程 **${eventLines.length}** 场`);
     }
     elements.push({
       tag: "markdown",
-      content: `**早安概览：** ${summaryParts.join(" · ")}`,
+      content: summaryParts.join(" · "),
     });
+    if (plan) {
+      const lines = plan.focus.map((item, index) => {
+        // Never put a local AI instruction or a private message summary into a group card.
+        const title = item.kind === "command" ? `AI 任务 #${item.id}` :
+          item.kind === "reply" && !opts.privateTarget ? `飞书回复 #${item.id}` : item.title;
+        return `${index + 1}. ${title.replace(/[<>\[\]*_\r\n]/g, " ").slice(0, 64)} · ${item.reason}`;
+      });
+      elements.push({ tag: "markdown", content: lines.length
+        ? "**今日优先**\n" + lines.join("\n") : "暂时没有需要优先处理的事项。" });
+    }
 
     elements.push({ tag: "hr" });
 
@@ -1344,9 +1388,7 @@ export class FeishuClient {
     }
 
     elements.push({ tag: "hr" });
-    elements.push(
-      ...FeishuClient.buildInteractiveCommitmentElements(briefing.openCommitments, "morning"),
-    );
+    elements.push(...FeishuClient.buildInteractiveCommitmentElements(briefing, briefingDate));
 
     if (opts.consoleUrl) {
       elements.push({
@@ -1389,7 +1431,7 @@ export class FeishuClient {
             tag: "text_tag",
             text: {
               tag: "plain_text",
-              content: hasOpen ? `${briefing.openCommitments.length} 项待办` : "待办已清零",
+              content: hasOpen ? `${open} 项待办` : "待办已清零",
             },
             color: hasOpen ? "orange" : "green",
           },
