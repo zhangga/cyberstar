@@ -11,6 +11,7 @@ import { FeishuClient } from "../src/server/core/feishu.js";
 import type { FeishuUserMessageItem } from "../src/server/core/feishuUser.js";
 import { readProjectAgentsGuide } from "../src/server/core/projectIndex.js";
 import {
+  asksForProjectLookup,
   evaluateMessageAddressing,
   isUncertainOrFillerReply,
   shouldSuppressUnaddressedReply,
@@ -126,6 +127,32 @@ describe("Explicit reaction recalls", () => {
     }
   });
 
+  it("continues a concrete local check before drafting a recall and keeps internal details out of the reply", async () => {
+    const { rt, message, sendCard, respond, fetch } = setupRecall();
+    try {
+      rt.storage.upsertLocalProject({
+        name: "demo-server", rootPath: makeTmpDir(), description: "", aliases: ["活动奖励"],
+        techStack: [], gitBranch: "main", boundChats: [], enabled: true,
+      });
+      respond({ has_clear_answer: false, summary: "已定位配置", next_lookup: "核对奖励配置表的数据行" });
+      const summary = "奖励配置有两期，无法确定现场运行的是哪一期。";
+      respond({ has_clear_answer: false, summary, analysis: "内部排查记录", next_lookup: "" });
+      respond({ should_notify: true, suggested_reply: "把配置表名发我下。" });
+      const reply = "奖励配置有两期，现场跑的是哪一期？";
+      respond({ suggested_reply: reply });
+
+      const scan = await rt.copilot.scanUnreadMessages();
+      expect(fetch).toHaveBeenCalledTimes(4);
+      expect(fetch.mock.calls[1][1]?.body).toContain("核对奖励配置表的数据行");
+      expect(fetch.mock.calls[2][1]?.body).toContain(summary);
+      expect(fetch.mock.calls[2][1]?.body).not.toContain("内部排查记录");
+      expect(scan.drafts[0]).toMatchObject({ originalText: message.text, suggestedReply: reply, aiSummary: summary });
+      expect(sendCard).toHaveBeenCalledTimes(1);
+    } finally {
+      await rt.stop();
+    }
+  });
+
   it.each(["empty", "offline"])("keeps the card editable if the explicit retry fails (%s)", async (mode) => {
     const { rt, fetch, respond, sendCard } = setupRecall();
     try {
@@ -133,6 +160,7 @@ describe("Explicit reaction recalls", () => {
       if (mode === "empty") respond({ suggested_reply: "  " });
       const { drafts } = await rt.copilot.scanUnreadMessages();
       expect(drafts[0].suggestedReply.trim()).not.toBe("");
+      expect(drafts[0].suggestedReply).not.toContain("补充");
       expect(drafts[0].aiReason).toContain("兜底");
       expect(sendCard).toHaveBeenCalledTimes(1);
       expect(fetch).toHaveBeenCalledTimes(2);
@@ -143,6 +171,15 @@ describe("Explicit reaction recalls", () => {
 });
 
 describe("Reply Strategy Optimizations (Silence Policy, Project AGENTS.md, AI Marker Switch)", () => {
+  it("distinguishes lookup requests from verified facts and actual runtime questions", () => {
+    expect(asksForProjectLookup("能提供一下按键对应的协议名吗？")).toBe(true);
+    expect(asksForProjectLookup("代码入口发我下。")).toBe(true);
+    expect(asksForProjectLookup("协议名由服务端提供，客户端沿用旧值。")).toBe(false);
+    expect(asksForProjectLookup("不用再发我代码入口，已经定位到了。")).toBe(false);
+    expect(asksForProjectLookup("旧版协议名没变，现场实际装的哪个版本？")).toBe(false);
+    expect(asksForProjectLookup("你能发下现场日志吗？")).toBe(false);
+  });
+
   it("handles AI-generated tag application and stripping idempotently", () => {
     expect(applyAiGeneratedTag("好的，已完成处理。", { enabled: true })).toBe(
       `好的，已完成处理。\n${DEFAULT_AI_GENERATED_TAG}`,

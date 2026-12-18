@@ -93,13 +93,8 @@ export function extractPreviousInspectedProjectIds(
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean);
   if (parts.length === 0) return [];
-  const ids: number[] = [];
-  for (const p of projects) {
-    if (parts.includes(p.name.trim().toLowerCase())) {
-      ids.push(p.id);
-    }
-  }
-  return ids;
+  const byName = new Map(projects.map((p) => [p.name.trim().toLowerCase(), p.id]));
+  return [...new Set(parts.map((name) => byName.get(name)).filter((id): id is number => id !== undefined))];
 }
 
 /**
@@ -207,8 +202,11 @@ export function planDraftRefineAction(input: {
     };
   }
 
-  // 1. User explicitly chose or mentioned target local project(s) -> investigate those projects
-  if (explicitIds.length > 0) {
+  // A named project can be part of the sentence being edited, or the subject of a question.
+  const rewriteOnly =
+    /(?:不要|不用|无需|别)(?:再|去|再去)?(?:查|看|搜|排查)(?:工程|代码|源码|本地)|只(?:需要|要)?(?:改写|改措辞|改语气|润色)/.test(instruction) ||
+    /(?<!不要|不用|无需|别)(?:(?:帮我|直接)(?:问下|问一下|问问|问对方)|直接(?:改写|回复|回他|告诉他|帮我回))/.test(instruction);
+  if (explicitIds.length > 0 && (input.explicitProjectIds?.length || !rewriteOnly)) {
     return {
       action: "investigate",
       projectIds: explicitIds,
@@ -220,7 +218,7 @@ export function planDraftRefineAction(input: {
   }
 
   // 2. User explicitly says not to search local code repos -> direct AI rewrite
-  if (/(?:不(?:要|用)查(?:工程|代码|本地)|直接(?:改写|回复|回他|告诉他|帮我回)|别去查工程)/i.test(instruction)) {
+  if (rewriteOnly) {
     return {
       action: "rewrite",
       projectIds: [],
@@ -282,19 +280,29 @@ export function planDraftRefineAction(input: {
   }
 
   // 5. Code / repo / wrong-project / VCS investigation intent when projects exist
+  const previousIds = extractPreviousInspectedProjectIds(input.draftAiReason, input.projects);
+  const verifyCode =
+    /(?:根据|基于|结合|对照|通过|从|按|沿着?)\s*(?:现有|当前|本地|实际)?(?:代码|源码|实现|调用链)/.test(instruction) ||
+    /(?:代码|源码|调用链)(?:里|中|上|层面)?\s*(?:确认|核实|核对|验证|查|看一下)|(?:看看?|查|搜)(?:一下|下)?(?:代码|源码)/.test(instruction);
+  // A short "继续" only implies a repo lookup when we have a previous investigation to resume.
+  const resume = previousIds.length > 0 &&
+    /(?:继续|接着|往下|自己|你来|自行)(?:再|往下|深入|去)?(?:查|找|看|确认|核实|验证|排查|推进)|^(?:请)?(?:继续|接着|往下)[吧。！!]*$/.test(instruction);
   const wantsRepoInvestigation =
     input.projects.length > 0 &&
-    (projMatch.excludedIds.length > 0 ||
-      /(?:找错|查错|换个?工程|换别的?工程|换其他工程|再查|重新查|重查|查一下|查下|看下代码|查代码|查源码|查配置|查提交|查\s*(?:git|svn)|blame|谁改的|哪行|哪个文件|定位一下|继续查|往深里查|排查)/i.test(
+    (verifyCode || resume || projMatch.excludedIds.length > 0 ||
+      /(?:找错|查错|换个?工程|换别的?工程|换其他工程|再查|重新查|重查|查一下|查下|查配置|查提交|查\s*(?:git|svn)|blame|谁改的|哪行|哪个文件|定位一下|继续查|往深里查|排查)/i.test(
         instruction,
       ));
 
   if (wantsRepoInvestigation) {
+    const projectIds = verifyCode || resume
+      ? previousIds.filter((id) => !projMatch.excludedIds.includes(id))
+      : [];
     return {
       action: "investigate",
-      projectIds: [],
+      projectIds,
       excludeProjectIds: projMatch.excludedIds,
-      matchedProjectNames: [],
+      matchedProjectNames: input.projects.filter((p) => projectIds.includes(p.id)).map((p) => p.name),
       excludedProjectNames: projMatch.excludedNames,
       reasonTag:
         projMatch.excludedNames.length > 0

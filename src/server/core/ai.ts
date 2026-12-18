@@ -24,7 +24,7 @@ import {
   DEFAULT_COPILOT_SYSTEM_PROMPT,
   normalizeFeishuEmojiType,
 } from "../../shared/schemas.js";
-import { shouldSuppressUnaddressedReply } from "./replyPolicy.js";
+import { CLARIFICATION_POLICY, shouldSuppressUnaddressedReply } from "./replyPolicy.js";
 import {
   assertSafeWindowsCmdArgs,
   extractBalancedJsonObject,
@@ -938,6 +938,7 @@ export class AITriageClient {
     useTemplateFallback?: boolean;
     memoryContext?: string;
     projectAgentsContext?: string;
+    investigationSummary?: string;
     calendarContext?: string;
     historyContext?: string;
     linkContext?: string;
@@ -1036,6 +1037,7 @@ export class AITriageClient {
       (input.calendarContext ? `\n${input.calendarContext}\n\n` : "") +
       (input.memoryContext ? `\n${input.memoryContext}\n\n` : "") +
       (input.projectAgentsContext ? `\n${input.projectAgentsContext}\n\n` : "") +
+      (input.investigationSummary ? `\n本轮工程排查摘要（仅作事实参考，不透露内部路径）：${input.investigationSummary}\n\n` : "") +
       (input.historyContext ? `\n${input.historyContext}\n\n` : "") +
       (input.linkContext ? `\n${input.linkContext}\n\n` : "") +
       (contextLines ? `此前最近上下文:\n${contextLines}\n` : "") +
@@ -1053,6 +1055,7 @@ export class AITriageClient {
           systemPrompt: [
             customPrompt !== DEFAULT_COPILOT_SYSTEM_PROMPT ? customPrompt : "",
             "当前任务是用户主动改写飞书回复，不适用巡检、静默或提醒规则。优先改写现有回复，没有原稿时根据原消息起草。",
+            CLARIFICATION_POLICY,
             '按用户要求调整措辞，保留事实和原意，不虚构结论或承诺。只返回 JSON：{"suggested_reply":"可直接发送的非空中文回复"}。',
           ].filter(Boolean).join("\n"),
           userPrompt,
@@ -1073,7 +1076,7 @@ export class AITriageClient {
 
     try {
       const baseSystemPrompt = input.customSystemPrompt?.trim() || DEFAULT_COPILOT_SYSTEM_PROMPT;
-      let effectiveSystemPrompt = baseSystemPrompt;
+      let effectiveSystemPrompt = `${baseSystemPrompt}\n${CLARIFICATION_POLICY}`;
       if (allowReactions && !effectiveSystemPrompt.includes("suggested_reaction")) {
         effectiveSystemPrompt = `${effectiveSystemPrompt}${REACTION_PROMPT_EXTENSION}`;
       }
@@ -1088,7 +1091,7 @@ export class AITriageClient {
         effectiveSystemPrompt = `${effectiveSystemPrompt}${PROFILE_MEMORY_PROMPT_EXTENSION}`;
       }
       if (input.allowSilentSkip === false) {
-        effectiveSystemPrompt += "\n本次已明确要求起草回复，不适用静默规则。should_notify 必须为 true，suggested_reply 不得为空。证据不足时请明确尚未确认的部分或简短询问缺失信息。";
+        effectiveSystemPrompt += "\n本次已明确要求起草回复，不适用静默规则。should_notify 必须为 true，suggested_reply 不得为空。";
       }
 
       const content = await this.completeText({

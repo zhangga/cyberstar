@@ -69,6 +69,41 @@ describe("Draft multi-turn refinement routing (draftRefineHelper)", () => {
     expect(m2.excludedIds).toEqual([1, 2]);
   });
 
+  const priorCheck = {
+    draftOriginalText: "旧版本整理时会改动道具数据吗？",
+    draftAiReason: "💬 已按指示重查工程 demo-server、Client_Demo（24步） · 定位：Client_Demo/StorageView.ts:251",
+    projects,
+  };
+
+  it.each([
+    "你来根据代码确认下",
+    "结合源码核实一下",
+    "从代码里看一下有没有写入",
+    "别问对方，自己往下推进",
+    "别直接问对方，你自己查一下",
+    "继续沿调用链查",
+    "你自己确认下",
+  ])("continues the previous investigation for %s", (instruction) => {
+    const plan = planDraftRefineAction({ ...priorCheck, instruction });
+    expect(plan.action).toBe("investigate");
+    expect(plan.projectIds).toEqual([2, 3]);
+  });
+
+  it("checks code without a prior search, while keeping rewrites and project changes explicit", () => {
+    const plan = (instruction: string, draftAiReason = priorCheck.draftAiReason) =>
+      planDraftRefineAction({ ...priorCheck, instruction, draftAiReason });
+    expect(plan("根据代码确认下", "")).toMatchObject({ action: "investigate", projectIds: [] });
+    expect(plan("自己往下推进", "单聊")).toMatchObject({ action: "rewrite" });
+    expect(plan("不要再查代码，只改语气")).toMatchObject({ action: "rewrite" });
+    expect(plan("只改措辞，保留客户端这几个字")).toMatchObject({ action: "rewrite" });
+    expect(plan("帮我问下对方客户端的协议名")).toMatchObject({ action: "rewrite" });
+    expect(plan("把代码入口这几个字删掉")).toMatchObject({ action: "rewrite" });
+    expect(plan("去 demo-worker 核实一下")).toMatchObject({ action: "investigate", projectIds: [1] });
+    expect(plan("别查 demo-server，继续往下查").excludeProjectIds).toEqual([2]);
+    expect(planDraftRefineAction({ ...priorCheck, instruction: "你来根据代码确认下", mode: "rewrite" }).action)
+      .toBe("rewrite");
+  });
+
   it("routes follow-up instructions accurately across investigate / resolve_links / net_probe / rewrite", () => {
     // 1. Explicit project -> investigate
     const p1 = planDraftRefineAction({
@@ -352,6 +387,141 @@ describe("Card 2.0 refine form, Bot DM quote-reply, and FeishuCopilotPlugin.refi
     steps: [],
     durationMs: 10,
   };
+
+  it("resumes from the previous location and follows a request across projects instead of asking for its entry point", async () => {
+    const { storage, copilot, ai, draft, recA, recB, patchCardSpy } = setupHarness();
+    const request = "营地按 R 对应的协议名或代码入口发我下。我对一下旧端发包和服务端处理。";
+    storage.updateCopilotDraft(draft.id, {
+      originalText: "旧版本在营地按 R 自动整理，会改动服务端的道具数据吗？",
+      aiSummary: "已找到按键，写入情况待核实",
+      aiReason: "💬 已按指示重查工程 demo-server、Client_Demo（24步） · 定位：Client_Demo/StorageView.ts:1",
+      suggestedReply: request,
+    });
+    fs.writeFileSync(path.join(recB.rootPath, "StorageView.ts"), "onSort = () => send(SortItems);");
+    fs.writeFileSync(path.join(recA.rootPath, "inventory.go"), "func SortItems() { saveItemOrder() }");
+    const reply = "按 R 会发整理请求，服务端收到后会保存道具顺序。";
+    const read = (project: string, file: string) => Response.json({
+      choices: [{ message: { tool_calls: [{
+        id: file, type: "function", function: { name: "read_file", arguments: JSON.stringify({ project, rel_path: file }) },
+      }] } }],
+    });
+    const result = (data: object) => Response.json({ choices: [{ message: { content: JSON.stringify(data) } }] });
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected request"))
+      .mockResolvedValueOnce(read(recB.name, "StorageView.ts"))
+      .mockResolvedValueOnce(result({
+        has_clear_answer: true, suggested_reply: request, summary: "按键发送 SortItems，写入待核实",
+        locations: [{ project: recB.name, rel_path: "StorageView.ts", line: 1 }],
+      }))
+      .mockResolvedValueOnce(read(recA.name, "inventory.go"))
+      .mockResolvedValueOnce(result({
+        has_clear_answer: true, suggested_reply: reply, summary: "服务端会保存道具顺序",
+        locations: [{ project: recA.name, rel_path: "inventory.go", line: 1 }],
+      }));
+    const rewrite = vi.spyOn(ai, "draftFeishuReply");
+    const refined = await copilot.refineDraft(draft.id, { instruction: "你来根据代码确认下", source: "card" });
+
+    expect(refined.action).toBe("investigate");
+    expect(fetch).toHaveBeenCalledTimes(4);
+    const messages = (index: number) => JSON.parse(String(fetch.mock.calls[index][1]?.body)).messages;
+    expect(messages(0)[1].content).toContain("Client_Demo/StorageView.ts:1");
+    expect(messages(0)[1].content).not.toContain(request);
+    expect(messages(1).at(-1).content).toContain("send(SortItems)");
+    expect(messages(2)[1].content).toContain("按键发送 SortItems");
+    expect(messages(3).at(-1).content).toContain("saveItemOrder()");
+    expect(refined.draft.suggestedReply).toBe(reply);
+    expect(refined.draft.aiReason).toContain("2步");
+    expect(refined.draft.aiReason).toContain("demo-server/inventory.go:1");
+    expect(refined.draft.aiReason).toContain("Client_Demo/StorageView.ts:1");
+    expect(rewrite).not.toHaveBeenCalled();
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+  });
+
+  it("limits automatic continuation to one scoped pass and permits a necessary external question", async () => {
+    const { copilot, investigator, draft, recB } = setupHarness();
+    const respond = (body: object) => Response.json({ choices: [{ message: { content: JSON.stringify(body) } }] });
+    const reply = "两版的处理逻辑不同，出问题时实际运行的是哪个版本？";
+    const fetch = vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error("unexpected request"))
+      .mockResolvedValueOnce(respond({
+        has_clear_answer: false, summary: "找到配置表入口", next_lookup: "查 LayoutOptions 的版本分支",
+      }))
+      .mockResolvedValueOnce(respond({
+        has_clear_answer: false, summary: "两版处理不同，现场运行版本未知", next_lookup: "再看一下版本分支",
+      }))
+      .mockResolvedValueOnce(respond({ suggested_reply: reply }));
+    const investigate = vi.spyOn(investigator, "investigate");
+    const result = await copilot.refineDraft(draft.id, { instruction: "结合源码核实一下", projectIds: [recB.id] });
+    expect(investigate).toHaveBeenCalledTimes(2);
+    expect(investigate.mock.calls[1][0].projectIds).toEqual([recB.id]);
+    expect(investigate.mock.calls[1][0].question).toContain("查 LayoutOptions 的版本分支");
+    expect(result.draft.suggestedReply).toBe(reply);
+    expect(fetch).toHaveBeenCalledTimes(3);
+  });
+
+  it("takes over a lookup introduced by the summary rewrite, without publishing the intermediate draft", async () => {
+    const { copilot, investigator, ai, draft, patchCardSpy, recB } = setupHarness();
+    const reply = "读表时会按模式筛选，有两行生效。";
+    const lookup = "麻烦发下配置表名，我再确认下。";
+    const investigate = vi.spyOn(investigator, "investigate")
+      .mockResolvedValueOnce({ ...partialResult, projectsInspected: [recB] })
+      .mockResolvedValueOnce({ ...partialResult, summary: "两行生效", hasClearAnswer: true, suggestedReply: reply });
+    const rewrite = vi.spyOn(ai, "draftFeishuReply").mockResolvedValue({
+      shouldNotify: true, urgency: "normal", summary: "", suggestedReply: lookup, reason: "",
+    });
+
+    const result = await copilot.investigateAndPatchDraft(draft.id);
+    expect(investigate).toHaveBeenCalledTimes(2);
+    expect(investigate.mock.calls[1][0].question).toContain(lookup);
+    expect(rewrite).toHaveBeenCalledTimes(1);
+    expect(result?.suggestedReply).toBe(reply);
+    expect(patchCardSpy).toHaveBeenCalledTimes(1);
+    expect(JSON.stringify(patchCardSpy.mock.calls[0][1])).not.toContain(lookup);
+  });
+
+  it("keeps manual edits when a second pass still asks for the entry point", async () => {
+    const { copilot, storage, investigator, ai, draft, recB } = setupHarness();
+    storage.updateCopilotDraft(draft.id, { editedReply: "保留这一版" });
+    const investigate = vi.spyOn(investigator, "investigate").mockResolvedValue({
+      ...partialResult, projectsInspected: [recB], nextLookup: "继续查读表入口",
+    });
+    vi.spyOn(ai, "draftFeishuReply").mockResolvedValue({
+      shouldNotify: true, urgency: "normal", summary: "", suggestedReply: "请把代码入口发给我", reason: "",
+    });
+    const result = await copilot.refineDraft(draft.id, { instruction: "根据代码核实", source: "web" });
+    expect(investigate).toHaveBeenCalledTimes(2);
+    expect(result.error).toContain("已保留原稿");
+    expect(result.draft.editedReply).toBe("保留这一版");
+  });
+
+  it("does not restore an old handoff if the extra lookup fails and the writer repeats it", async () => {
+    const { copilot, storage, investigator, ai, draft, recB } = setupHarness();
+    const request = "把协议名或代码入口发我下。";
+    storage.updateCopilotDraft(draft.id, { suggestedReply: request });
+    const investigate = vi.spyOn(investigator, "investigate")
+      .mockResolvedValueOnce({ ...partialResult, projectsInspected: [recB], nextLookup: "核对写入逻辑" })
+      .mockResolvedValueOnce({ ...partialResult, ok: false, error: "timeout" });
+    vi.spyOn(ai, "draftFeishuReply").mockResolvedValue({
+      shouldNotify: true, urgency: "normal", summary: "", suggestedReply: request, reason: "",
+    });
+    const result = await copilot.refineDraft(draft.id, { instruction: "你来根据代码确认下", source: "web" });
+    expect(investigate).toHaveBeenCalledTimes(2);
+    expect(result.draft.suggestedReply).toContain("还不能确认");
+    expect(result.draft.aiSummary).toBe(partialResult.summary);
+  });
+
+  it("stops if the owner edits the draft while the additional lookup is running", async () => {
+    const { copilot, storage, investigator, ai, draft, recB, patchCardSpy } = setupHarness();
+    vi.spyOn(investigator, "investigate")
+      .mockResolvedValueOnce({ ...partialResult, projectsInspected: [recB], nextLookup: "查读表入口" })
+      .mockImplementationOnce(async () => {
+        storage.updateCopilotDraft(draft.id, { editedReply: "刚输入的内容" });
+        return partialResult;
+      });
+    const rewrite = vi.spyOn(ai, "draftFeishuReply");
+    await expect(copilot.investigateAndPatchDraft(draft.id)).rejects.toThrow("未覆盖原稿");
+    expect(storage.getCopilotDraft(draft.id)?.editedReply).toBe("刚输入的内容");
+    expect(patchCardSpy).not.toHaveBeenCalled();
+    expect(rewrite).not.toHaveBeenCalled();
+  });
 
   it("refreshes the reply on the card when a follow-up only partially answers the question", async () => {
     const { copilot, storage, patchCardSpy, draft, recB } = setupHarness();

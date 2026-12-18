@@ -1,6 +1,18 @@
 import type { CopilotChatType } from "../../shared/schemas.js";
 import type { FeishuMessageMention } from "./feishuUser.js";
 
+export const CLARIFICATION_POLICY =
+  "先用已有消息、附件、历史和可用工具自行核实。不要让用户或同事提供能自行查到的协议名、代码入口、文件路径、配置或提交记录，也不要沿用旧草稿中的此类请求。直接回答已核实的部分，说明尚未确认的影响，不猜测、不虚称已查。只有缺少确实无法查到、会改变结论的关键信息（如现场实际运行的版本、当事人的选择），才简短问最必要的一点。用户明确要求代为询问时按其指示。";
+
+// Catch a request to hand a repository lookup to a colleague, even without a question mark.
+export function asksForProjectLookup(reply: string): boolean {
+  return reply.split(/[，,。！？!?\n]/).some((clause) =>
+    /协议名|协议号|消息号|接口名|代码入口|函数名|方法名|文件路径|代码路径|配置表名|调用链/.test(clause) &&
+    !/(?:不用|不需要|无需|不必|不要)(?:再)?(?:提供|发|给|告诉|贴)/.test(clause) &&
+    /(?:发|贴)(?:我|给我|一?下)|给(?:我|一?下)|(?:麻烦|方便|请|能否|能不能|帮忙|你帮).{0,8}(?:查|找|确认|提供|贴|发)|提供一?下|告诉我|(?:是|在)哪|是什么|叫什么/.test(clause),
+  );
+}
+
 export interface AddressingEvaluation {
   explicitlyAddressedToMe: boolean;
   mentionsOnlyOthers: boolean;

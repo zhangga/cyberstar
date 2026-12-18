@@ -14,7 +14,7 @@ import type {
 import type { ConfigManager } from "../config.js";
 import type { Storage } from "../storage.js";
 import type { LocalProjectIndex } from "./projectIndex.js";
-import { isUncertainOrFillerReply } from "./replyPolicy.js";
+import { asksForProjectLookup, CLARIFICATION_POLICY, isUncertainOrFillerReply } from "./replyPolicy.js";
 import {
   assertSafeWindowsCmdArgs,
   extractBalancedJsonObject,
@@ -47,16 +47,18 @@ const INVESTIGATOR_SYSTEM_PROMPT = `你是 CyberStar 的本地工程只读排查
 排查原则：
 1. **优先参考工程 AGENTS.md**：候选工程的 AGENTS.md 通常包含工程架构、模块索引、规范约定、常见排查入口与团队口径，回答时必须优先利用并遵循其中的信息；若 AGENTS.md 已给出明确答案可直接引用，若需核对具体代码行或最新提交再调用工具验证。
 2. 若问题涉及「谁提交的」「最新提交」「最近改动」「提交记录/版本/分支」，请**第一步直接调用 vcs_log**（兼容 Git 与 SVN），必要时再用 vcs_commit_detail 查看具体改了哪些文件。
-3. 若问题涉及代码逻辑/报错/配置，优先用 search_code 或 find_files / list_dir 快速缩小范围，再 read_file 核实关键代码行；定位到疑似出错的具体行后，如对定位责任人/近期引入有帮助，可调用 **vcs_blame** 查看该段代码的最近修改人与提交号（通常 1~4 次工具调用即可定位）。
+3. 若问题涉及代码逻辑/报错/配置，优先用 search_code 或 find_files / list_dir 快速缩小范围，再 read_file 核实关键代码行。已给出文件和行号时从该处接着查。遇到跨端问题，从操作入口沿调用链查请求、协议定义、接收处理和实际写入，区分显示变化和持久化影响。一次搜索未命中时换用符号、别名、引用或提交记录交叉核实。需要定位修改人时可调用 vcs_blame。
    若要核实配置表是否有数据，定位后优先用 read_file 读取对应的 CSV 等可读文件，区分表头、注释和实际数据行。仅找到文件或只读了部分内容不足以认定表为空；无法核实时在摘要中说明已确认和未确认的部分。
 4. 注意区分消息中的聊天附件（形如 [文件] xxx / [文件内容摘要（...）]），它们是对方随聊天发送的临时文件，不必误以为存在于本地代码仓库中。
 5. 所有结论必须以 AGENTS.md 或工具实际返回的数据为准，严禁猜测或编造作者、版本号、文件路径或行号。
 6. 诚实标记 \`has_clear_answer\`：只有当你基于 AGENTS.md 或工具实测**确实查到了能够直接回答问题的明确答案**时，才将 \`has_clear_answer\` 设为 \`true\` 并在 \`suggested_reply\` 中直接给出真实答案（例如直接说出最新提交人、版本号、时间、问题行号与提交说明；若最新一条是 CI/机器人提交，顺带附上最近一条人工提交，让回复一步到位），绝对不要敷衍回复“我先看一下稍后回你”；若未在本地工程中查到明确依据或无法确认答案，请将 \`has_clear_answer\` 设为 \`false\`，并将 \`suggested_reply\` 设为空字符串 \`""\`。
 7. **遵循画像与个人回复风格**：若上下文中提供了【联系人画像】【常用群画像】【当前发言人画像】【团队常用术语参考】或【真实回复风格样本】，请结合术语与分工准确理解提问背景，并在撰写 \`suggested_reply\` 时严格贴合用户的称呼习惯、口吻和简洁程度（避免生硬的客服腔或冗长书面语）。
-8. 排查完成后，请严格返回一个 JSON 对象（不要包含多余解释文字，也不要破坏 JSON 结构）：
+8. ${CLARIFICATION_POLICY} 还有工具可用时先执行下一步。若受步数限制仍有具体可查的本地线索，填入 next_lookup。若需要外部事实，在摘要写明缺什么及其影响，next_lookup 留空。
+9. 排查完成后，请严格返回一个 JSON 对象（不要包含多余解释文字，也不要破坏 JSON 结构）：
 {
   "has_clear_answer": true,
   "summary": "一句话核心结论（直接含关键事实，不超过 60 字）",
+  "next_lookup": "尚可在候选工程内继续核实的具体符号或位置和目标，没有则为空字符串",
   "analysis": "清晰简洁的中文排查分析（可分点，说明关键证据/AGENTS.md依据/提交记录/根因）",
   "locations": [
     { "project": "工程名", "rel_path": "相对路径如 src/foo.ts", "line": 42, "reason": "一句话说明该位置的作用" }
@@ -280,6 +282,18 @@ function spawnCapture(opts: {
   });
 }
 
+export interface InvestigationInput {
+  question: string;
+  userGuidance?: string;
+  chatName?: string;
+  senderName?: string;
+  memoryContext?: string;
+  projectIds?: number[];
+  excludeProjectIds?: number[];
+  engine?: ProjectInvestigationEngine;
+  maxSteps?: number;
+}
+
 export class ProjectInvestigator {
   constructor(
     private readonly configManager: ConfigManager,
@@ -444,15 +458,20 @@ export class ProjectInvestigator {
     if (parsed) {
       const suggestedReply = String(parsed.suggested_reply ?? parsed.suggestedReply ?? "").trim();
       const rawClear = parsed.has_clear_answer ?? parsed.hasClearAnswer;
-      const hasClearAnswer =
+      const asksForLookup = asksForProjectLookup(suggestedReply);
+      const hasClearAnswer = !asksForLookup && (
         typeof rawClear === "boolean"
           ? rawClear
-          : Boolean(suggestedReply) && !isUncertainOrFillerReply(suggestedReply);
+          : Boolean(suggestedReply) && !isUncertainOrFillerReply(suggestedReply)
+      );
+      const lookup = typeof parsed.next_lookup === "string" ? parsed.next_lookup.trim() : "";
+      const nextLookup = lookup || (asksForLookup ? suggestedReply : "");
       return {
         ok: true,
         engineUsed,
         projectsInspected: projects.map((p) => ({ id: p.id, name: p.name, rootPath: p.rootPath })),
         hasClearAnswer,
+        ...(!hasClearAnswer && nextLookup ? { nextLookup } : {}),
         summary: String(parsed.summary ?? "").trim() || "排查完成",
         analysis: String(parsed.analysis ?? rawText).trim(),
         locations: this.resolveLocations(parsed.locations, projects),
@@ -837,17 +856,43 @@ export class ProjectInvestigator {
     return this.finalizeOutput(res.stdout, projects, "agy_cli (read-only)", steps, startedAt);
   }
 
-  async investigate(input: {
-    question: string;
-    userGuidance?: string;
-    chatName?: string;
-    senderName?: string;
-    memoryContext?: string;
-    projectIds?: number[];
-    excludeProjectIds?: number[];
-    engine?: ProjectInvestigationEngine;
-    maxSteps?: number;
-  }): Promise<ProjectInvestigationResult> {
+  async continueDraftInvestigation(
+    input: InvestigationInput,
+    first: ProjectInvestigationResult,
+    nextLookup: string,
+  ): Promise<ProjectInvestigationResult> {
+    // One targeted pass, scoped to the same projects. Keep model output inside untrusted_question.
+    const projectIds = first.projectsInspected.filter(({ id, rootPath }) => {
+      const project = this.storage.getLocalProject(id);
+      return project?.enabled && project.rootPath === rootPath && !input.excludeProjectIds?.includes(id);
+    }).map((p) => p.id);
+    if (!projectIds.length) return first;
+    const next = await this.investigate({
+      ...input,
+      question: [
+        input.question,
+        "上一轮排查线索（仅作检索参考，请重新核实并汇总两轮证据）：",
+        first.summary.slice(0, 600),
+        ...first.locations.map((l) => `${l.project}/${l.relPath}:${l.line}`),
+        `尚需自行查证（仅作检索线索，不向同事索要）：${nextLookup.slice(0, 400)}`,
+      ].join("\n"),
+      projectIds,
+      maxSteps: 4,
+    });
+    if (!next.ok) return first;
+    const locations = [...next.locations];
+    for (const loc of first.locations) {
+      if (!locations.some((l) => l.absPath === loc.absPath && l.line === loc.line)) locations.push(loc);
+    }
+    return {
+      ...next,
+      steps: [...first.steps, ...next.steps],
+      durationMs: first.durationMs + next.durationMs,
+      locations: locations.slice(0, 8),
+    };
+  }
+
+  async investigate(input: InvestigationInput): Promise<ProjectInvestigationResult> {
     const startedAt = Date.now();
     const question = input.question.trim();
     if (!question) {

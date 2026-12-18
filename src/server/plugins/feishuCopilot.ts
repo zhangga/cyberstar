@@ -72,9 +72,10 @@ import type { FeishuWebSender } from "../core/feishuWebSender.js";
 import type { MemoryCore } from "../core/memory.js";
 import type { ProfileDistiller } from "../core/profileDistiller.js";
 import type { LocalProjectIndex } from "../core/projectIndex.js";
-import type { ProjectInvestigator } from "../core/projectInvestigator.js";
+import type { InvestigationInput, ProjectInvestigator } from "../core/projectInvestigator.js";
 import { BasePlugin } from "../core/plugin.js";
 import {
+  asksForProjectLookup,
   evaluateMessageAddressing,
   isUncertainOrFillerReply,
 } from "../core/replyPolicy.js";
@@ -102,11 +103,18 @@ function isEligibleBareBotDmInstruction(text: string): boolean {
   return clean.length >= 2;
 }
 const DRAFT_FOLLOWUP_BASELINE_KV = "copilot_draft_followup_baseline_ms";
+const INCONCLUSIVE_PROJECT_REPLY = "从现有代码还不能确认这一点。";
 
 function formatLocalHostPlatform(): string {
   if (process.platform === "win32") return "Windows";
   if (process.platform === "darwin") return "macOS";
   return "Linux";
+}
+
+function formatAutoInvestigation(inv: ProjectInvestigationResult): string {
+  const names = inv.projectsInspected.map((p) => p.name).join("、");
+  const locations = inv.locations.slice(0, 2).map((l) => `${l.project}/${l.relPath}:${l.line}`);
+  return `🔍 已自动查本地工程 ${names}${locations.length ? `（${locations.join("、")}）` : ""}`;
 }
 
 function shouldAutoInvestigateQuestion(text: string, excludeFileNames: string[] = []): boolean {
@@ -124,7 +132,7 @@ function shouldAutoInvestigateQuestion(text: string, excludeFileNames: string[] 
     return false;
   }
   return (
-    /[?？]|谁|哪|什么|怎么|为啥|为什么|报错|异常|失败|崩|卡|提交|commit|svn|git|日志|版本|分支|改动|改了|代码|配置|接口|函数|文件|查一下|查下|看下|帮我看|定位|原因|排查/i.test(
+    /[?？]|谁|哪|什么|怎么|为啥|为什么|报错|异常|失败|崩|卡|提交|commit|svn|git|日志|版本|分支|改动|改了|代码|源码|调用链|协议名|协议号|配置|接口|函数|文件|查一下|查下|看下|帮我看|定位|原因|排查/i.test(
       clean,
     ) ||
     /(?:(?:是不是|是否)\s*(?:没有?|有)|有没(?:有)?)\s*数据/.test(clean) ||
@@ -2686,39 +2694,126 @@ export class FeishuCopilotPlugin extends BasePlugin {
       messageText: draft.originalText,
     });
 
-    const inv = await this.investigator.investigate({
+    const check = {
       question: draft.originalText,
       chatName: draft.chatName,
       senderName: draft.senderName,
       memoryContext: invCtx.memoryPromptBlock,
       maxSteps: 6,
-    });
+    };
+    const inv = await this.investigator.investigate(check);
     if (!inv.ok) {
       return draft;
     }
 
-    const { draft: updated } = await this.applyDraftInvestigation(draft, inv, invCtx.memoryPromptBlock);
+    const { draft: updated } = await this.applyDraftInvestigation(draft, inv, check);
     await this.patchDraftCard(updated);
     this.bus.emit({ type: "copilot", data: { event: "draft_updated", draft: updated } });
     return updated;
   }
 
+  // Either the investigator or the writer can identify a remaining lookup. Give them one
+  // shared retry, then withhold any request to have a colleague do that lookup.
+  private async finishDraftInvestigation<T extends { suggestedReply: string }>(
+    check: InvestigationInput,
+    first: ProjectInvestigationResult,
+    compose: (inv: ProjectInvestigationResult) => Promise<T>,
+    ensureCurrent: () => void,
+  ) {
+    ensureCurrent();
+    let lookup = first.nextLookup;
+    if (!lookup) {
+      const result = await compose(first);
+      if (!asksForProjectLookup(result.suggestedReply)) return { inv: first, result };
+      lookup = result.suggestedReply;
+      ensureCurrent();
+    }
+    const inv = this.investigator && first.projectsInspected.length
+      ? await this.investigator.continueDraftInvestigation(check, first, lookup)
+      : first;
+    ensureCurrent();
+    const result = await compose(inv);
+    if (asksForProjectLookup(result.suggestedReply)) {
+      return { inv, result: { ...result, suggestedReply: "" } };
+    }
+    return { inv, result };
+  }
+
+  private async draftIncomingReply(
+    input: Parameters<AITriageClient["draftFeishuReply"]>[0],
+    context: {
+      question: string;
+      projects: ProjectMatchHit[];
+      excludeFileNames?: string[];
+      extensions?: ExtensionConfig;
+    },
+  ): Promise<{ aiRes: CopilotDraftResult; findings?: string }> {
+    const cfg = this.configManager.config.memory;
+    if (!this.investigator || !cfg.enabled || !cfg.injectProjectsIntoDrafts || !cfg.autoInvestigateOnDraft ||
+        !context.projects.length || !this.ai.isReady() ||
+        !shouldAutoInvestigateQuestion(context.question, context.excludeFileNames)) {
+      return { aiRes: await this.ai.draftFeishuReply(input) };
+    }
+    const check = {
+      question: context.question,
+      chatName: input.chatName,
+      senderName: input.senderName,
+      memoryContext: input.memoryContext,
+      projectIds: context.projects.slice(0, 2).map((p) => p.project.id),
+      maxSteps: 5,
+    };
+    const ensureCurrent = () => assertLinkContextCurrent(context.extensions, this.configManager.config.extensions);
+    const first = await this.investigator.investigate(check);
+    if (!first.ok) {
+      ensureCurrent();
+      return { aiRes: await this.ai.draftFeishuReply(input) };
+    }
+
+    const compose = async (inv: ProjectInvestigationResult): Promise<CopilotDraftResult> => {
+      const summary = inv.summary || input.messageText.slice(0, 50);
+      const reason = formatAutoInvestigation(inv);
+      if (inv.hasClearAnswer !== false && !isUncertainOrFillerReply(inv.suggestedReply)) {
+        const urgent = input.explicitlyAddressedToMe !== undefined &&
+          input.urgentKeywords?.some((kw) => kw.trim() && input.messageText.includes(kw.trim()));
+        return {
+          shouldNotify: true, hasClearAnswer: true, urgency: urgent ? "high" : "normal",
+          summary, suggestedReply: inv.suggestedReply.trim(), reason,
+        };
+      }
+      if (input.explicitlyAddressedToMe === false && input.allowSilentSkip !== false) {
+        return {
+          shouldNotify: false, hasClearAnswer: false, urgency: "low", summary,
+          suggestedReply: "", suggestedReaction: "", reason: "非明确提问，且排查本地工程后暂无明确答案，无需回复",
+        };
+      }
+      const written = await this.ai.draftFeishuReply({ ...input, investigationSummary: summary });
+      return { ...written, summary, reason };
+    };
+    const { inv, result } = await this.finishDraftInvestigation(check, first, compose, ensureCurrent);
+    if (result.shouldNotify && !result.suggestedReply && input.useTemplateFallback !== false) {
+      return {
+        aiRes: { ...result, hasClearAnswer: false, suggestedReply: INCONCLUSIVE_PROJECT_REPLY, suggestedReaction: "" },
+        findings: inv.summary,
+      };
+    }
+    return { aiRes: result, findings: inv.summary };
+  }
+
   private async applyDraftInvestigation(
     draft: CopilotDraftRecord,
-    inv: ProjectInvestigationResult,
-    memoryContext?: string,
+    first: ProjectInvestigationResult,
+    check: InvestigationInput,
     followup?: { instruction: string; shortInst: string },
   ): Promise<DraftRefineResult> {
     const newReply = (text: string) => {
       const reply = text.trim();
       return reply === draft.suggestedReply.trim() || reply === draft.editedReply.trim() ? "" : reply;
     };
-    let suggestedReply = inv.hasClearAnswer === false ? "" : newReply(inv.suggestedReply);
-
     // The investigator intentionally withholds uncertain answers. For an explicit check,
     // rewrite the latest findings, not the stale reply or the investigator's private analysis.
-    if (!suggestedReply && this.ai.isReady()) {
-      this.assertDraftCurrent(draft);
+    const draftReply = async (inv: ProjectInvestigationResult) => {
+      const direct = inv.hasClearAnswer === false ? "" : newReply(inv.suggestedReply);
+      if (direct || !this.ai.isReady()) return { suggestedReply: direct };
       const rewritten = await this.ai.draftFeishuReply({
         chatName: draft.chatName,
         chatType: draft.chatType,
@@ -2726,19 +2821,27 @@ export class FeishuCopilotPlugin extends BasePlugin {
         messageText: draft.originalText,
         selfName: this.feishuUser.getSafeStatus().userName || undefined,
         customSystemPrompt: this.configManager.config.feishuCopilot.systemPrompt,
-        memoryContext,
+        memoryContext: check.memoryContext,
         rewriteSource: inv.summary,
         extraInstruction: [
           followup ? `用户最新追问：${followup.instruction}` : "",
-          `上一版回复（仅供对照，不是事实依据）：${draft.editedReply || draft.suggestedReply}`,
+          !asksForProjectLookup(draft.editedReply || draft.suggestedReply)
+            ? `上一版回复（仅供对照，不是事实依据）：${draft.editedReply || draft.suggestedReply}`
+            : "",
           "将本轮工程排查摘要改写成给同事的简短回复，直接回应原消息和追问，不要重复上一版。",
-          "只陈述本轮已核实的事实，明确说明尚未确认的部分，必要时只追问缺失信息。不得猜测结论、透露内部路径或转述用户指示。",
+          "只陈述本轮已核实的事实，说明还有哪些影响无法确认。不得猜测结论、透露内部路径或转述用户指示。",
         ].filter(Boolean).join("\n"),
         allowSilentSkip: false,
         enableEmojiReactions: false,
       }).catch(() => null);
-      if (rewritten) suggestedReply = newReply(rewritten.suggestedReply);
-    }
+      return { suggestedReply: rewritten?.suggestedReply.trim() ?? "" };
+    };
+
+    const { inv, result } = await this.finishDraftInvestigation(check, first, draftReply, () => this.assertDraftCurrent(draft));
+    // Don't re-offer a rejected lookup from a legacy suggestion if both passes were inconclusive.
+    const staleLookup = !draft.editedReply && asksForProjectLookup(draft.suggestedReply);
+    const suggestedReply = newReply(result.suggestedReply) ||
+      (staleLookup && inv.hasClearAnswer === false ? INCONCLUSIVE_PROJECT_REPLY : "");
 
     const projectsInspected = inv.projectsInspected.map((p) => p.name);
     const names = projectsInspected.join("、");
@@ -3178,8 +3281,6 @@ export class FeishuCopilotPlugin extends BasePlugin {
         }
         const guidanceLines = [
           `用户最新追问/纠偏指示：${effectiveInstruction}`,
-          draft.aiSummary ? `上一版 AI 摘要（用户认为不满意或需继续推进）：${draft.aiSummary}` : "",
-          draft.suggestedReply ? `上一版草稿回复：${draft.suggestedReply}` : "",
           plan.excludedProjectNames.length > 0
             ? `注意：用户反馈上一轮找错了工程，已排除 ${plan.excludedProjectNames.join("、")}，请改在当前候选工程中重新定位！`
             : "",
@@ -3193,8 +3294,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
           senderName: draft.senderName,
           messageText: `${draft.originalText}\n${effectiveInstruction}`,
         });
-        const inv = await this.investigator.investigate({
-          question: draft.originalText,
+        const check = {
+          question: [
+            draft.originalText,
+            draft.aiSummary ? `上一版摘要（仅作线索，需核实）：${draft.aiSummary}` : "",
+            !plan.excludeProjectIds.length && draft.aiReason ? `上一轮排查记录（仅作线索）：${draft.aiReason.slice(0, 500)}` : "",
+          ].filter(Boolean).join("\n"),
           userGuidance: guidanceLines.join("\n"),
           chatName: draft.chatName,
           senderName: draft.senderName,
@@ -3203,7 +3308,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
           excludeProjectIds:
             plan.excludeProjectIds.length > 0 ? plan.excludeProjectIds : undefined,
           maxSteps: 6,
-        });
+        };
+        const inv = await this.investigator.investigate(check);
 
         this.assertDraftCurrent(draft);
         if (!inv.ok) {
@@ -3227,7 +3333,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           throw new Error(failMsg);
         }
 
-        const result = await this.applyDraftInvestigation(draft, inv, refineInvCtx.memoryPromptBlock, {
+        const result = await this.applyDraftInvestigation(draft, inv, check, {
           instruction: effectiveInstruction,
           shortInst,
         });
@@ -4143,99 +4249,58 @@ export class FeishuCopilotPlugin extends BasePlugin {
           const hostPlatform = formatLocalHostPlatform();
           const selfName = auth.userName || undefined;
 
-          const memCfg = this.configManager.config.memory;
-          const canAutoInvestigate = Boolean(
-            this.investigator &&
-              memCfg.enabled &&
-              memCfg.injectProjectsIntoDrafts &&
-              memCfg.autoInvestigateOnDraft &&
-              recallCtx.matchedProjects.length > 0 &&
-              this.ai.isReady() &&
-              shouldAutoInvestigateQuestion(recallQuestion, recallExcludeFiles),
-          );
-
-          let inv: ProjectInvestigationResult | undefined;
-          let autoInvTag = "";
-
-          if (canAutoInvestigate && this.investigator && recallCtx.matchedProjects.length > 0) {
-            inv = await this.investigator.investigate({
-              question: recallQuestion,
-              chatName: entry.chat.name,
-              senderName: enrichedMsg.senderName || entry.chat.name,
-              memoryContext: recallCtx.memoryPromptBlock,
-              projectIds: recallCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
-              maxSteps: 5,
-            });
-            if (inv.ok) {
-              const locStr =
-                inv.locations.length > 0
-                  ? `（${inv.locations
-                      .slice(0, 2)
-                      .map((l) => `${l.relPath}:${l.line}`)
-                      .join("、")}）`
-                  : "";
-              autoInvTag = `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`;
-            }
-          }
-
           const recallCachedLinks = this.buildCachedLinkContext(recallQuestion, recallLinks);
-          const findings = inv?.ok ? inv.summary.trim() : "";
-          const directReply = inv?.ok && inv.hasClearAnswer !== false ? inv.suggestedReply.trim() : "";
-          let aiRes: CopilotDraftResult;
-          if (directReply) {
+          const recallInput = {
+            chatName: entry.chat.name,
+            chatType: entry.chat.chatType,
+            senderName: enrichedMsg.senderName || entry.chat.name,
+            messageText: enrichedMsg.text,
+            selfName,
+            hostPlatform,
+            quotedMessage: quotedRecallObj,
+            recentContext,
+            urgentKeywords: this.configManager.config.filters.urgentKeywords,
+            customSystemPrompt: cfg.systemPrompt,
+            mentionHint: `用户主动贴了「${recallLabel}」表情要求起草回复`,
+            extraInstruction: [
+              "这是用户主动捞回的消息，即使是本人自聊或群聊未点名，也请针对消息本身拟答。",
+              "只陈述已核实的事实，说明尚未确认的部分，不要编造结论或透露内部路径。",
+            ].join("\n"),
+            allowSilentSkip: false,
+            useTemplateFallback: false,
+            memoryContext: recallCtx.memoryPromptBlock,
+            projectAgentsContext: recallCtx.projectAgentsContext,
+            calendarContext: calCtx.promptBlock || undefined,
+            historyContext: histCtx.promptBlock || undefined,
+            linkContext: recallCachedLinks.promptBlock || undefined,
+            enableEmojiReactions: cfg.enableEmojiReactions,
+          };
+          const drafted = await this.draftIncomingReply(recallInput, {
+            question: recallQuestion,
+            projects: recallCtx.matchedProjects,
+            excludeFileNames: recallExcludeFiles,
+            extensions: recallCachedLinks.extensions,
+          });
+          assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
+          let aiRes = drafted.aiRes;
+          const autoInvTag = drafted.findings ? aiRes.reason : "";
+
+          // A recall always creates an editable pending card. Retry a blank reply once.
+          if (!aiRes.suggestedReply.trim()) {
+            const retry = this.ai.isReady()
+              ? await this.ai.draftFeishuReply({
+                  ...recallInput,
+                  rewriteSource: drafted.findings ?? "",
+                }).catch(() => null)
+              : null;
+            const reply = retry?.suggestedReply.trim();
+            const usable = reply && !(drafted.findings && asksForProjectLookup(reply));
             aiRes = {
-              shouldNotify: true,
-              urgency: "normal",
-              summary: findings || enrichedMsg.text.slice(0, 50),
-              suggestedReply: directReply,
-              reason: autoInvTag,
+              ...aiRes,
+              suggestedReply: usable ? reply : "这个情况目前还无法确认。",
+              reason: [autoInvTag, usable ? "已按要求补写回复" : "未生成有效回复，已使用兜底文案"].filter(Boolean).join(" · "),
             };
-          } else {
-            const recallInput = {
-              chatName: entry.chat.name,
-              chatType: entry.chat.chatType,
-              senderName: enrichedMsg.senderName || entry.chat.name,
-              messageText: enrichedMsg.text,
-              selfName,
-              hostPlatform,
-              quotedMessage: quotedRecallObj,
-              recentContext,
-              urgentKeywords: this.configManager.config.filters.urgentKeywords,
-              customSystemPrompt: cfg.systemPrompt,
-              mentionHint: `用户主动贴了「${recallLabel}」表情要求起草回复`,
-              extraInstruction: [
-                "这是用户主动捞回的消息，即使是本人自聊或群聊未点名，也请针对消息本身拟答。",
-                findings ? `本轮工程排查摘要（仅作事实参考）：${findings}` : "",
-                "只陈述已核实的事实。证据不足时说明尚未确认的部分，必要时追问具体缺失信息，不要编造结论或透露内部路径。",
-              ].filter(Boolean).join("\n"),
-              allowSilentSkip: false,
-              useTemplateFallback: false,
-              memoryContext: recallCtx.memoryPromptBlock,
-              projectAgentsContext: recallCtx.projectAgentsContext,
-              calendarContext: calCtx.promptBlock || undefined,
-              historyContext: histCtx.promptBlock || undefined,
-              linkContext: recallCachedLinks.promptBlock || undefined,
-              enableEmojiReactions: cfg.enableEmojiReactions,
-            };
-            aiRes = await this.ai.draftFeishuReply(recallInput);
-            assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
-            if (findings) aiRes = { ...aiRes, summary: findings, reason: autoInvTag };
-
-            // A recall always creates a pending card. Retry once in drafting-only mode if
-            // the model treated it as ordinary inbox triage and supplied no reply.
-            if (!aiRes.suggestedReply.trim()) {
-              const retry = this.ai.isReady()
-                ? await this.ai.draftFeishuReply({ ...recallInput, rewriteSource: findings }).catch(() => null)
-                : null;
-              const reply = retry?.suggestedReply.trim();
-              aiRes = {
-                ...aiRes,
-                suggestedReply: reply || "这个情况还没确认，方便补充一下具体场景吗？",
-                reason: [autoInvTag, reply ? "已按要求补写回复" : "未生成有效回复，已使用兜底文案"].filter(Boolean).join(" · "),
-              };
-            }
           }
-
           assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
           const recallPrefix = `[${recallLabel}·表情捞回] `;
           const projectSuffix = !autoInvTag && recallCtx.projectHint ? ` · ${recallCtx.projectHint}` : "";
@@ -4478,27 +4543,6 @@ export class FeishuCopilotPlugin extends BasePlugin {
           quotedMessage: quotedMessageObj,
         });
 
-        const memCfg = this.configManager.config.memory;
-        const canAutoInvestigate = Boolean(
-          this.investigator &&
-            memCfg.enabled &&
-            memCfg.injectProjectsIntoDrafts &&
-            memCfg.autoInvestigateOnDraft &&
-            unreadCtx.matchedProjects.length > 0 &&
-            this.ai.isReady() &&
-            shouldAutoInvestigateQuestion(unreadQuestion, unreadExcludeFiles),
-        );
-
-        let aiRes: {
-          shouldNotify: boolean;
-          hasClearAnswer?: boolean;
-          urgency: "high" | "normal" | "low";
-          summary: string;
-          suggestedReply: string;
-          suggestedReaction?: string;
-          reason: string;
-        };
-        let autoInvTag = "";
         const calCtx = await this.buildCalendarContextForMessage(unreadQuestion);
         const histCtx = await this.buildHistoryContextForMessage(
           unreadQuestion,
@@ -4512,101 +4556,33 @@ export class FeishuCopilotPlugin extends BasePlugin {
         const hostPlatform = formatLocalHostPlatform();
         const selfName = auth.userName || undefined;
 
-        if (canAutoInvestigate && this.investigator && unreadCtx.matchedProjects.length > 0) {
-          const inv = await this.investigator.investigate({
-            question: unreadQuestion,
-            chatName: entry.chat.name,
-            senderName: anchor.senderName || entry.chat.name,
-            memoryContext: unreadCtx.memoryPromptBlock,
-            projectIds: unreadCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
-            maxSteps: 5,
-          });
-          assertLinkContextCurrent(unreadCachedLinks.extensions, this.configManager.config.extensions);
-          const invHasClearAnswer = Boolean(
-            inv.ok &&
-              inv.hasClearAnswer !== false &&
-              inv.suggestedReply &&
-              !isUncertainOrFillerReply(inv.suggestedReply),
-          );
-          if (invHasClearAnswer) {
-            const urgentHit = this.configManager.config.filters.urgentKeywords.some(
-              (kw) => kw.trim() && combinedText.includes(kw.trim()),
-            );
-            const locStr =
-              inv.locations.length > 0
-                ? `（${inv.locations
-                    .slice(0, 2)
-                    .map((l) => `${l.relPath}:${l.line}`)
-                    .join("、")}）`
-                : "";
-            autoInvTag = `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`;
-            aiRes = {
-              shouldNotify: true,
-              hasClearAnswer: true,
-              urgency: isForceMention || urgentHit ? "high" : "normal",
-              summary: inv.summary || combinedText.slice(0, 50),
-              suggestedReply: inv.suggestedReply,
-              reason: autoInvTag,
-            };
-          } else if (inv.ok && !addressing.explicitlyAddressedToMe && !isForceMention) {
-            aiRes = {
-              shouldNotify: false,
-              hasClearAnswer: false,
-              urgency: "low",
-              summary: inv.summary || combinedText.slice(0, 50),
-              suggestedReply: "",
-              suggestedReaction: "",
-              reason: "非明确提问，且排查本地工程后暂无明确答案，无需回复",
-            };
-          } else {
-            aiRes = await this.ai.draftFeishuReply({
-              chatName: entry.chat.name,
-              chatType: entry.chat.chatType,
-              senderName: anchor.senderName || entry.chat.name,
-              messageText: combinedText,
-              selfName,
-              hostPlatform,
-              quotedMessage: quotedMessageObj,
-              recentContext,
-              urgentKeywords: this.configManager.config.filters.urgentKeywords,
-              customSystemPrompt: cfg.systemPrompt,
-              mentionHint,
-              explicitlyAddressedToMe: addressing.explicitlyAddressedToMe,
-              addressingHint: addressing.reason,
-              allowSilentSkip: !isForceMention,
-              memoryContext: unreadCtx.memoryPromptBlock,
-              projectAgentsContext: unreadCtx.projectAgentsContext,
-              calendarContext: calCtx.promptBlock || undefined,
-              historyContext: histCtx.promptBlock || undefined,
-              linkContext: unreadCachedLinks.promptBlock || undefined,
-              enableEmojiReactions: cfg.enableEmojiReactions,
-            });
-          }
-        } else {
-          aiRes = await this.ai.draftFeishuReply({
-            chatName: entry.chat.name,
-            chatType: entry.chat.chatType,
-            senderName: anchor.senderName || entry.chat.name,
-            messageText: combinedText,
-            selfName,
-            hostPlatform,
-            quotedMessage: quotedMessageObj,
-            recentContext,
-            urgentKeywords: this.configManager.config.filters.urgentKeywords,
-            customSystemPrompt: cfg.systemPrompt,
-            mentionHint,
-            explicitlyAddressedToMe: addressing.explicitlyAddressedToMe,
-            addressingHint: addressing.reason,
-            allowSilentSkip: !isForceMention,
-            memoryContext: unreadCtx.memoryPromptBlock,
-            projectAgentsContext: unreadCtx.projectAgentsContext,
-            calendarContext: calCtx.promptBlock || undefined,
-            historyContext: histCtx.promptBlock || undefined,
-            linkContext: unreadCachedLinks.promptBlock || undefined,
-            enableEmojiReactions: cfg.enableEmojiReactions,
-          });
-        }
-
+        const { aiRes, findings } = await this.draftIncomingReply({
+          chatName: entry.chat.name,
+          chatType: entry.chat.chatType,
+          senderName: anchor.senderName || entry.chat.name,
+          messageText: combinedText,
+          selfName,
+          hostPlatform,
+          quotedMessage: quotedMessageObj,
+          recentContext,
+          urgentKeywords: this.configManager.config.filters.urgentKeywords,
+          customSystemPrompt: cfg.systemPrompt,
+          mentionHint,
+          explicitlyAddressedToMe: addressing.explicitlyAddressedToMe,
+          addressingHint: addressing.reason,
+          allowSilentSkip: !isForceMention,
+          memoryContext: unreadCtx.memoryPromptBlock,
+          projectAgentsContext: unreadCtx.projectAgentsContext,
+          calendarContext: calCtx.promptBlock || undefined,
+          historyContext: histCtx.promptBlock || undefined,
+          linkContext: unreadCachedLinks.promptBlock || undefined,
+          enableEmojiReactions: cfg.enableEmojiReactions,
+        }, {
+          question: unreadQuestion,
+          projects: unreadCtx.matchedProjects,
+          excludeFileNames: unreadExcludeFiles,
+          extensions: unreadCachedLinks.extensions,
+        });
         assertLinkContextCurrent(unreadCachedLinks.extensions, this.configManager.config.extensions);
         const nowIso = new Date().toISOString();
         // Hard guarantee: @me (and optional @all) are NEVER suppressed by AI or buried in digest queue
@@ -4645,7 +4621,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
           : hasMentionAllHit
             ? `[@所有人${entry.chat.isMuted ? "·免打扰群" : ""}] `
             : "";
-        const projectSuffix = !autoInvTag && unreadCtx.projectHint ? ` · ${unreadCtx.projectHint}` : "";
+        const projectSuffix = !findings && unreadCtx.projectHint ? ` · ${unreadCtx.projectHint}` : "";
         const unreadAgentsSuffix = this.formatAgentsGuideSuffix(unreadCtx.agentsGuideProjects);
         const calSuffix = calCtx.used ? " · 📅 已结合飞书日程" : "";
         const histSuffix = histCtx.hitCount > 0 ? ` · 🔎 已查历史消息(${histCtx.hitCount}条)` : "";
@@ -4794,112 +4770,24 @@ export class FeishuCopilotPlugin extends BasePlugin {
       includeMentionAll: cfg.includeMentionAll,
     });
 
-    const memCfg = this.configManager.config.memory;
-    const canAutoInvestigate = Boolean(
-      this.investigator &&
-        memCfg.enabled &&
-        memCfg.injectProjectsIntoDrafts &&
-        memCfg.autoInvestigateOnDraft &&
-        simCtx.matchedProjects.length > 0 &&
-        this.ai.isReady() &&
-        shouldAutoInvestigateQuestion(messageText),
-    );
-
-    let aiRes: {
-      shouldNotify: boolean;
-      hasClearAnswer?: boolean;
-      urgency: "high" | "normal" | "low";
-      summary: string;
-      suggestedReply: string;
-      suggestedReaction?: string;
-      reason: string;
-    };
-    let autoInvUsed = false;
     const simCalCtx = await this.buildCalendarContextForMessage(messageText);
-
-    if (canAutoInvestigate && this.investigator && simCtx.matchedProjects.length > 0) {
-      const inv = await this.investigator.investigate({
-        question: messageText,
-        chatName,
-        senderName,
-        memoryContext: simCtx.memoryPromptBlock,
-        projectIds: simCtx.matchedProjects.slice(0, 2).map((p) => p.project.id),
-        maxSteps: 5,
-      });
-      const invHasClearAnswer = Boolean(
-        inv.ok &&
-          inv.hasClearAnswer !== false &&
-          inv.suggestedReply &&
-          !isUncertainOrFillerReply(inv.suggestedReply),
-      );
-      if (invHasClearAnswer) {
-        autoInvUsed = true;
-        const urgentHit = this.configManager.config.filters.urgentKeywords.some(
-          (kw) => kw.trim() && messageText.includes(kw.trim()),
-        );
-        const locStr =
-          inv.locations.length > 0
-            ? `（${inv.locations
-                .slice(0, 2)
-                .map((l) => `${l.relPath}:${l.line}`)
-                .join("、")}）`
-            : "";
-        aiRes = {
-          shouldNotify: true,
-          hasClearAnswer: true,
-          urgency: urgentHit ? "high" : "normal",
-          summary: inv.summary || messageText.slice(0, 50),
-          suggestedReply: inv.suggestedReply,
-          reason: `🔍 已自动查本地工程 ${inv.projectsInspected.map((p) => p.name).join("、")}${locStr}`,
-        };
-      } else if (inv.ok && !simAddressing.explicitlyAddressedToMe) {
-        aiRes = {
-          shouldNotify: false,
-          hasClearAnswer: false,
-          urgency: "low",
-          summary: inv.summary || messageText.slice(0, 50),
-          suggestedReply: "",
-          suggestedReaction: "",
-          reason: "非明确提问，且排查本地工程后暂无明确答案，无需回复",
-        };
-      } else {
-        aiRes = await this.ai.draftFeishuReply({
-          chatName,
-          chatType,
-          senderName,
-          messageText,
-          selfName,
-          hostPlatform: formatLocalHostPlatform(),
-          urgentKeywords: this.configManager.config.filters.urgentKeywords,
-          customSystemPrompt: cfg.systemPrompt,
-          explicitlyAddressedToMe: simAddressing.explicitlyAddressedToMe,
-          addressingHint: simAddressing.reason,
-          allowSilentSkip: this.ai.isReady(),
-          memoryContext: simCtx.memoryPromptBlock,
-          projectAgentsContext: simCtx.projectAgentsContext,
-          calendarContext: simCalCtx.promptBlock || undefined,
-          enableEmojiReactions: cfg.enableEmojiReactions,
-        });
-      }
-    } else {
-      aiRes = await this.ai.draftFeishuReply({
-        chatName,
-        chatType,
-        senderName,
-        messageText,
-        selfName,
-        hostPlatform: formatLocalHostPlatform(),
-        urgentKeywords: this.configManager.config.filters.urgentKeywords,
-        customSystemPrompt: cfg.systemPrompt,
-        explicitlyAddressedToMe: simAddressing.explicitlyAddressedToMe,
-        addressingHint: simAddressing.reason,
-        allowSilentSkip: this.ai.isReady(),
-        memoryContext: simCtx.memoryPromptBlock,
-        projectAgentsContext: simCtx.projectAgentsContext,
-        calendarContext: simCalCtx.promptBlock || undefined,
-        enableEmojiReactions: cfg.enableEmojiReactions,
-      });
-    }
+    const { aiRes, findings } = await this.draftIncomingReply({
+      chatName,
+      chatType,
+      senderName,
+      messageText,
+      selfName,
+      hostPlatform: formatLocalHostPlatform(),
+      urgentKeywords: this.configManager.config.filters.urgentKeywords,
+      customSystemPrompt: cfg.systemPrompt,
+      explicitlyAddressedToMe: simAddressing.explicitlyAddressedToMe,
+      addressingHint: simAddressing.reason,
+      allowSilentSkip: this.ai.isReady(),
+      memoryContext: simCtx.memoryPromptBlock,
+      projectAgentsContext: simCtx.projectAgentsContext,
+      calendarContext: simCalCtx.promptBlock || undefined,
+      enableEmojiReactions: cfg.enableEmojiReactions,
+    }, { question: messageText, projects: simCtx.matchedProjects });
 
     const shouldNotify = aiRes.shouldNotify !== false;
     const deferToDigest = Boolean(
@@ -4912,7 +4800,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         }),
     );
 
-    const simProjectSuffix = !autoInvUsed && simCtx.projectHint ? ` · ${simCtx.projectHint}` : "";
+    const simProjectSuffix = !findings && simCtx.projectHint ? ` · ${simCtx.projectHint}` : "";
     const simAgentsSuffix = this.formatAgentsGuideSuffix(simCtx.agentsGuideProjects);
     const simCalSuffix = simCalCtx.used ? " · 📅 已结合飞书日程" : "";
     const nowIso = new Date().toISOString();

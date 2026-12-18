@@ -862,6 +862,8 @@ export interface ProjectInvestigationResult {
   engineUsed: string;
   projectsInspected: Array<{ id: number; name: string; rootPath: string }>;
   hasClearAnswer?: boolean;
+  /** An unfinished read-only lookup within the candidate projects, never a question for the recipient. */
+  nextLookup?: string;
   summary: string;
   analysis: string;
   locations: ProjectInvestigationLocation[];
