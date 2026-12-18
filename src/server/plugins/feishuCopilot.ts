@@ -70,6 +70,7 @@ import {
 } from "../core/netProbe.js";
 import type { FeishuWebSender } from "../core/feishuWebSender.js";
 import type { MemoryCore } from "../core/memory.js";
+import { parseKnowledgeCommand } from "../core/knowledge.js";
 import type { ProfileDistiller } from "../core/profileDistiller.js";
 import type { LocalProjectIndex } from "../core/projectIndex.js";
 import type { InvestigationInput, ProjectInvestigator } from "../core/projectInvestigator.js";
@@ -85,6 +86,8 @@ import { forgetReplyHabit, getReplyHabits, recordReplyHabit, shouldDigestByHabit
 import { replyHabitLearningEnabled } from "../../shared/schemas.js";
 
 const AI_COMMAND_BASELINE_KV = "ai_command_baseline_ms";
+const KNOWLEDGE_MESSAGES_KV = "knowledge_command_message_ids";
+const KNOWLEDGE_CARD_TITLE = "数字记忆 · 术语库";
 const REACTION_RECALL_BASELINE_KV = "copilot_reaction_recall_baseline_ms";
 
 // An explicit blank means the user cleared the editor. Only absent inputs may use the suggestion.
@@ -1299,6 +1302,41 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return savedPaths;
   }
 
+  private isKnowledgeHistory(message: FeishuUserMessageItem, seen: string[]): boolean {
+    if (seen.includes(message.messageId)) return true;
+    if (message.msgType === "interactive" && message.text.includes(KNOWLEDGE_CARD_TITLE)) return true;
+    const parsed = parseAiCommandText(message.text, this.configManager.config.aiCommand.prefix);
+    return Boolean(parseKnowledgeCommand(parsed.matched ? parsed.instruction : message.text));
+  }
+
+  // Both callers have verified the sender's identity. Never use the configured
+  // notification target (which may be a group) for private glossary results.
+  private async handleKnowledgeMessage(
+    instruction: string, messageId: string, owner: string, privateRoot: boolean, dryRun = false,
+  ): Promise<boolean> {
+    if (!privateRoot || !messageId || !this.memory) return Boolean(parseKnowledgeCommand(instruction));
+    const seen = this.storage.getKv<string[]>(KNOWLEDGE_MESSAGES_KV) ?? [];
+    if (seen.includes(messageId)) return true;
+    const result = this.memory.runKnowledgeCommand(instruction, { dryRun });
+    if (!result) return false;
+    if (dryRun) return true;
+    // Finish both synchronous writes before yielding to the other delivery channel.
+    this.storage.setKv(KNOWLEDGE_MESSAGES_KV, [...seen.slice(-1023), messageId]);
+    try {
+      const cardId = await this.feishu.sendCard({
+        header: { title: { tag: "plain_text", content: KNOWLEDGE_CARD_TITLE } },
+        elements: [{ tag: "div", text: { tag: "plain_text", content: result.message } }],
+      }, { receiveId: owner, receiveIdType: "open_id" });
+      if (cardId) {
+        const latest = this.storage.getKv<string[]>(KNOWLEDGE_MESSAGES_KV) ?? [];
+        this.storage.setKv(KNOWLEDGE_MESSAGES_KV, [...latest.slice(-1023), cardId]);
+      }
+    } catch {
+      console.warn("[CyberStar] 术语库回执未送达，请在数字记忆中查看结果。");
+    }
+    return true;
+  }
+
   // ---- Real-time WSClient handler for im.message.receive_v1 (/ai commands & Draft card follow-ups) ----
 
   async handleWsMessageReceive(raw: unknown): Promise<void> {
@@ -1352,6 +1390,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
     const aiCmdCfg = this.configManager.config.aiCommand;
     const parsed = parseAiCommandText(text, aiCmdCfg.prefix);
     const inlineImageKeys = extractFeishuMessageImageKeys(msgType, rawContent);
+
+    if (aiCmdCfg.enabled && (parsed.matched || (isBotDm && aiCmdCfg.allowBareBotDm && !parentMessageId)) &&
+        await this.handleKnowledgeMessage(parsed.matched ? parsed.instruction : text, messageId, senderOpenId,
+          msg.chat_type === "p2p" && !parentMessageId && (msgType === "text" || msgType === "post"))) return;
 
     // Universal Bot DM quote-reply to an existing /ai card -> approve action OR resume same agent session!
     if (isBotDm && parentMessageId && this.aiCommands && aiCmdCfg.enabled) {
@@ -1453,7 +1495,8 @@ export class FeishuCopilotPlugin extends BasePlugin {
         try {
           const parentItems = await this.feishuUser.getMessageItems(parentMessageId, chatId);
           const parentMsg = parentItems.find((it) => it.messageId === parentMessageId) ?? parentItems[0];
-          if (parentMsg && !parentMsg.deleted) {
+          if (parentMsg && !parentMsg.deleted &&
+              !this.isKnowledgeHistory(parentMsg, this.storage.getKv<string[]>(KNOWLEDGE_MESSAGES_KV) ?? [])) {
             toEnrich.push(parentMsg);
             priorityIds.add(parentMsg.messageId);
             if (parentMsg.images && parentMsg.images.length > 0) {
@@ -3843,10 +3886,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
       for (let i = 0; i < asc.length; i++) {
         const m = asc[i];
         if (m.deleted || m.msgType === "system" || !m.text.trim()) continue;
-        if (m.senderId !== auth.openId) continue;
+        if (m.senderId !== auth.openId || (m.senderType && m.senderType !== "user") || m.chatId !== chat.chatId) continue;
         if (m.createdAtMs < commandCutoffMs) continue;
         if (this.storage.hasAiCommandByMessageId(m.messageId)) continue;
-        const isPrefixed = parseAiCommandText(m.text, aiCmdCfg.prefix).matched;
+        const parsed = parseAiCommandText(m.text, aiCmdCfg.prefix);
+        const isPrefixed = parsed.matched;
         let isBareBotDmMatch = false;
         if (!isPrefixed) {
           const parentIsDraftCard = Boolean(m.parentId && (
@@ -3868,9 +3912,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
           }
         }
 
+        if (await this.handleKnowledgeMessage(isPrefixed ? parsed.instruction : m.text, m.messageId, auth.openId,
+          isBotDm && chat.chatType === "p2p" && !m.parentId && (m.msgType === "text" || m.msgType === "post"), opts.dryRun)) continue;
+
+        const privateIds = this.storage.getKv<string[]>(KNOWLEDGE_MESSAGES_KV) ?? [];
         const rawRecent = asc
           .slice(Math.max(0, i - 8), i)
-          .filter((prev) => !prev.deleted && prev.msgType !== "system" && prev.text.trim());
+          .filter((prev) => !prev.deleted && prev.msgType !== "system" && prev.text.trim() &&
+            !this.isKnowledgeHistory(prev, privateIds));
 
         const extraParents: FeishuUserMessageItem[] = [];
         if (m.parentId && !rawRecent.some((p) => p.messageId === m.parentId)) {
@@ -3881,7 +3930,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             try {
               const pItems = await this.feishuUser.getMessageItems(m.parentId, chat.chatId);
               const pMsg = pItems.find((it) => it.messageId === m.parentId) ?? pItems[0];
-              if (pMsg && !pMsg.deleted && pMsg.text.trim()) {
+              if (pMsg && !pMsg.deleted && pMsg.text.trim() && !this.isKnowledgeHistory(pMsg, privateIds)) {
                 extraParents.push(pMsg);
               }
             } catch {

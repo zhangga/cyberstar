@@ -11,7 +11,8 @@ import type {
   OverviewResponse,
 } from "../../shared/schemas.js";
 import { currentPlatformName } from "../core/plugin.js";
-import { FeishuConfigSchema, replyHabitLearningEnabled } from "../../shared/schemas.js";
+import { FeishuConfigSchema, MemoryCategorySchema, replyHabitLearningEnabled } from "../../shared/schemas.js";
+import { parseAiCommandText } from "../core/aiCommandRunner.js";
 import { normalizeCommitmentDueText } from "../../shared/commitments.js";
 import { getReplyHabits, resetReplyHabits, setHabitGroupExempt } from "../core/replyHabits.js";
 import { FeishuClient } from "../core/feishu.js";
@@ -1040,6 +1041,11 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
       const explicitTaskMode =
         body.taskMode === "code" || body.taskMode === "action" ? body.taskMode : "auto";
+      if (!body.projectId && !body.linkedDraftId && explicitTaskMode === "auto") {
+        const parsed = parseAiCommandText(normalized, prefix);
+        const knowledge = rt.memory.runKnowledgeCommand(parsed.matched ? parsed.instruction : rawInput, { dryRun: Boolean(body.dryRun) });
+        if (knowledge) return c.json({ ok: true, knowledge });
+      }
       if (body.linkedDraftId && !linkedDraft) {
         return c.json({ ok: false, error: "关联草稿已不存在，请刷新后重新选择" }, 400);
       }
@@ -1303,10 +1309,20 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     });
   });
 
+  app.post("/api/memory/command", async (c) => {
+    const body = await c.req.json<{ text?: string; dryRun?: boolean }>();
+    const text = typeof body?.text === "string" ? body.text.trim() : "";
+    const parsed = parseAiCommandText(text, rt.configManager.config.aiCommand.prefix);
+    const instruction = parsed.matched ? parsed.instruction : text;
+    const knowledge = rt.memory.runKnowledgeCommand(instruction, { dryRun: Boolean(body?.dryRun), allowDefinition: true });
+    if (!knowledge) return c.json({ ok: false, error: "请用「记住」「查询」「更新」或「忘记」开头，后面加冒号和术语。" }, 400);
+    return c.json({ ok: true, knowledge });
+  });
+
   app.post("/api/memory/items", async (c) => {
     try {
       const body = (await c.req.json()) as {
-        category?: "commitment" | "fact" | "preference" | "contact_note";
+        category?: string;
         title?: string;
         content?: string;
         contactName?: string;
@@ -1320,13 +1336,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       if (!title) {
         return c.json({ ok: false, error: "记忆标题不能为空" }, 400);
       }
-      const category =
-        body.category === "commitment" ||
-        body.category === "fact" ||
-        body.category === "preference" ||
-        body.category === "contact_note"
-          ? body.category
-          : "fact";
+      const category = MemoryCategorySchema.catch("fact").parse(body.category);
       const importance =
         body.importance === "high" || body.importance === "normal" || body.importance === "low"
           ? body.importance
@@ -1365,17 +1375,11 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       const body = (await c.req.json()) as Record<string, unknown>;
       const existing = rt.storage.getMemory(id);
       if (body.expectedUpdatedAt !== undefined && existing?.updatedAt !== body.expectedUpdatedAt) {
-        return c.json({ error: "待办已更新，请刷新后重试" }, 409);
+        return c.json({ error: existing?.category === "term" ? "术语已更新，请重新打开编辑。" : "待办已更新，请刷新后重试" }, 409);
       }
       const patch: Parameters<typeof rt.storage.updateMemory>[1] = {};
-      if (
-        body.category === "commitment" ||
-        body.category === "fact" ||
-        body.category === "preference" ||
-        body.category === "contact_note"
-      ) {
-        patch.category = body.category;
-      }
+      const category = MemoryCategorySchema.safeParse(body.category);
+      if (category.success) patch.category = category.data;
       if (typeof body.title === "string") patch.title = body.title;
       if (typeof body.content === "string") patch.content = body.content;
       if (typeof body.contactName === "string") patch.contactName = body.contactName;

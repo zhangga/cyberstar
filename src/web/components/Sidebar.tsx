@@ -21,7 +21,7 @@ const navItems = [
   ["settings", "设置", Settings2],
 ] as const;
 const shortcuts = [
-  ["新建记忆或待办", "/memory#add"], ["查看承诺", "/memory#commitments"], ["联系人画像", "/memory#contacts"],
+  ["新建记忆或待办", "/memory#add"], ["术语库", "/memory#terms"], ["查看承诺", "/memory#commitments"], ["联系人画像", "/memory#contacts"],
   ["记忆与回复策略", "/memory#samples"], ["巡检策略", "/copilot#strategy"],
   ["AI 能力与提示词", "/copilot#capabilities"], ["授权与发送通道", "/copilot#channels"],
   ["飞书应用与接收人", "/settings#feishu"], ["AI 模型与 API Key", "/settings#ai"],

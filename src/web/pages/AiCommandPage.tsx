@@ -27,6 +27,7 @@ import type {
   AiCommandRecord,
   AiCommandTaskMode,
   CopilotDraftRecord,
+  KnowledgeReply,
   LocalProjectRecord,
   SafeAppConfig,
 } from "../../shared/schemas.js";
@@ -178,6 +179,7 @@ export function AiCommandPage({
 
   // Manual trigger / test form
   const [cmdText, setCmdText] = useState("");
+  const [knowledge, setKnowledge] = useState<KnowledgeReply | null>(null);
   const [selectedTaskMode, setSelectedTaskMode] = useState<"auto" | AiCommandTaskMode>("auto");
   const [selectedProjectId, setSelectedProjectId] = useState<number>(0);
   const [selectedDraftId, setSelectedDraftId] = useState<number>(0);
@@ -341,6 +343,7 @@ export function AiCommandPage({
       return;
     }
     setBusy("run");
+    setKnowledge(null);
     try {
       const res = await api.runAiCommand({
         rawText: cmdText.trim(),
@@ -349,6 +352,11 @@ export function AiCommandPage({
         taskMode: selectedTaskMode,
         sendCard,
       });
+      if ("knowledge" in res) {
+        setKnowledge(res.knowledge);
+        if (res.knowledge.status !== "error") setCmdText("");
+        return;
+      }
       setCmdText("");
       onToast(
         `已创建${res.item.taskMode === "action" ? "办公" : "代码"}任务 #${res.item.id}（${ENGINE_LABELS[res.item.engine]}）`,
@@ -679,7 +687,7 @@ export function AiCommandPage({
                 rows={4}
                 value={cmdText}
                 readOnly={busy === "run"}
-                onChange={(e) => setCmdText(e.target.value)}
+                onChange={(e) => { setCmdText(e.target.value); setKnowledge(null); }}
                 placeholder={selectedTaskMode === "code"
                   ? "修复上面提到的空指针报错，并运行单元测试验证"
                   : "整理本周项目进展，列出需要更新的表格行和依据"}
@@ -722,8 +730,17 @@ export function AiCommandPage({
             </div>
           </form>
 
+          {knowledge && (
+            <div role="status" className={`mt-4 whitespace-pre-wrap break-words border-l-2 pl-3 text-sm [overflow-wrap:anywhere] ${knowledge.status === "error" ? "border-amber-500" : "border-emerald-500"}`}>
+              {knowledge.message}
+            </div>
+          )}
           <details className="mt-5 border-t border-zinc-200 pt-4 text-sm dark:border-zinc-800">
             <summary className="cursor-pointer font-medium">如何从飞书发起任务</summary>
+            <p className="mt-2 leading-relaxed">
+              在机器人私聊或此处的自动识别模式下，不指定工程或草稿，即可输入「记住：星桥 是团队发布平台」或「查询：星桥」。
+              术语指令在本机处理，不创建任务，也不会向通知群发卡片。
+            </p>
             <p className="mt-2 leading-relaxed">
               在会话里发送 <code>{activePrefix} 帮我查下最近提交</code>
               。引用机器人发出的草稿卡片还可关联上下文。

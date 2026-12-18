@@ -27,6 +27,7 @@ export const ReasoningEffortSchema = z.enum([
 export const MemoryCategorySchema = z.enum([
   "commitment",
   "fact",
+  "term",
   "preference",
   "contact_note",
 ]);
@@ -252,6 +253,7 @@ export const MemoryConfigSchema = z.object({
   learnReplyHabits: z.boolean().default(true),
   autoExtractCommitments: z.boolean().default(true),
   injectIntoDrafts: z.boolean().default(true),
+  injectIntoTasks: z.boolean().default(true),
   injectProjectsIntoDrafts: z.boolean().default(true),
   autoInvestigateOnDraft: z.boolean().default(true),
   preferredEditor: PreferredEditorSchema.default("vscode"),
@@ -649,6 +651,12 @@ export interface MemoryRecord {
   tags: string[];
   createdAt: string;
   updatedAt: string;
+}
+
+export interface KnowledgeReply {
+  status: "created" | "updated" | "found" | "unchanged" | "forgotten" | "preview" | "error";
+  message: string;
+  item?: MemoryRecord;
 }
 
 export interface ReplySampleRecord {

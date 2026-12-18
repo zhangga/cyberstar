@@ -959,6 +959,7 @@ export function CopilotPage({
         taskMode: "code",
         sendCard: true,
       });
+      if ("knowledge" in res) return onToast(res.knowledge.message, res.knowledge.status === "error" ? "err" : "ok");
       onToast(`已派发 /ai 代码修复任务 #${res.item.id}，可在飞书或「/ai 代码助手」查看进度与 Diff`, "ok");
     } catch (err) {
       onToast(err instanceof Error ? err.message : String(err), "err");
@@ -978,6 +979,7 @@ export function CopilotPage({
         taskMode: "action",
         sendCard: true,
       });
+      if ("knowledge" in res) return onToast(res.knowledge.message, res.knowledge.status === "error" ? "err" : "ok");
       onToast(
         autonomousActions
           ? `已派发自主执行任务 #${res.item.id}，请在飞书查看进度。`

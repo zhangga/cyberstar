@@ -834,6 +834,7 @@ export class MeegoAgentPlugin extends BasePlugin {
         if (keywords.length > 0) {
           const recalled = this.storage.recallMemoriesForContext({
             chatName: detail.projectName,
+            messageText: combinedText,
             keywords,
             limit: 3,
           });

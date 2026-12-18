@@ -3,6 +3,7 @@ import {
   AlertCircle,
   Archive,
   BookMarked,
+  BookOpenText,
   Check,
   CheckCircle2,
   Clock,
@@ -11,6 +12,7 @@ import {
   FolderGit2,
   FolderOpen,
   MessageSquareQuote,
+  Pencil,
   Pin,
   Plus,
   RefreshCw,
@@ -26,6 +28,7 @@ import {
 import type {
   ContactProfileRecord,
   CopilotChatType,
+  KnowledgeReply,
   LocalProjectRecord,
   MemoryCategory,
   MemoryConfig,
@@ -74,6 +77,7 @@ function useEditor<T extends object>(empty: T) {
 const CATEGORY_META: Record<MemoryCategory, { label: string; badge: string }> = {
   commitment: { label: "承诺 / 待办", badge: "high" },
   fact: { label: "项目 / 事实", badge: "neutral" },
+  term: { label: "术语库", badge: "live" },
   preference: { label: "个人偏好", badge: "live" },
   contact_note: { label: "人物备忘", badge: "standby" },
 };
@@ -108,12 +112,12 @@ export function MemoryPage({
       setPendingField(section === "samples" && field ? "memory-" + field : "");
       // Only an explicit workbench shortcut should override the user's filters.
       const commitment = hash.startsWith("task-") || hash === "commitments";
-      if (commitment || hash.startsWith("item-") || hash === "today") {
+      if (commitment || hash === "terms" || hash.startsWith("item-") || hash === "today") {
         setDueBucket("all");
         setSearch("");
         setDebouncedSearch("");
-        setCategoryFilter(commitment ? "commitment" : "all");
-        setStatusFilter(commitment ? "open" : "all");
+        setCategoryFilter(commitment ? "commitment" : hash === "terms" ? "term" : "all");
+        setStatusFilter(commitment || hash === "terms" ? "open" : "all");
         setTodayOnly(hash === "today");
       }
       setShowAddMemory(hash === "add");
@@ -171,6 +175,11 @@ export function MemoryPage({
   const [statusFilter, setStatusFilter] = useState<string>("open");
   const [dueBucket, setDueBucket] = useState<DueBucket | "all">("all");
   const tracking = categoryFilter === "commitment" && statusFilter === "open" && !todayOnly;
+  const glossary = categoryFilter === "term";
+  const [termText, setTermText] = useState("");
+  const [termResult, setTermResult] = useState<KnowledgeReply | null>(null);
+  const [editingTerm, setEditingTerm] = useState<MemoryRecord | null>(null);
+  const termInput = useRef<HTMLTextAreaElement>(null);
 
   // New memory form
   const [showAddMemory, setShowAddMemory] = useState(false);
@@ -262,7 +271,7 @@ export function MemoryPage({
     });
   }
   const {
-    enabled: memEnabled = true, learnFromReplies = true, autoExtractCommitments = true, injectIntoDrafts = true,
+    enabled: memEnabled = true, learnFromReplies = true, autoExtractCommitments = true, injectIntoDrafts = true, injectIntoTasks = true,
     injectProjectsIntoDrafts = true, autoInvestigateOnDraft = true, morningBriefingEnabled = false,
     morningBriefingTime = "09:30", dailyRecapEnabled = false, dailyRecapTime = "18:30", autoDistillProfiles = false,
     profileDistillTime = "23:00", profileDistillIntervalDays = 5, profileDistillMaxChatsPerRun = 6,
@@ -295,7 +304,7 @@ export function MemoryPage({
     el.scrollIntoView({ block: "center" });
     lastJump.current = anchor;
     if (anchor === "#add") el.querySelector("input")?.focus({ preventScroll: true });
-  }, [anchor, subTab, memories, showAddMemory]);
+  }, [anchor, subTab, memories, showAddMemory, glossary]);
 
   const loadData = useCallback(
     async (signal?: AbortSignal) => {
@@ -391,6 +400,38 @@ export function MemoryPage({
     return () => ctrl.abort();
   }, [loadData, refreshSignal]);
 
+  async function handleTermSubmit(e: FormEvent) {
+    e.preventDefault();
+    if (busy || !termText.trim()) return;
+    setBusy("term");
+    try {
+      let result: KnowledgeReply;
+      if (editingTerm) {
+        const { item } = await api.updateMemory(editingTerm.id, {
+          content: termText.trim(), expectedUpdatedAt: editingTerm.updatedAt,
+        });
+        result = { status: "updated", message: "已更新「" + item.title + "」。", item };
+      } else {
+        result = (await api.runKnowledgeCommand(termText)).knowledge;
+      }
+      setTermResult(result);
+      if (result.status === "error") return;
+      setEditingTerm(null);
+      setTermText("");
+      if (result.status !== "found") {
+        if (debouncedSearch || statusFilter !== "open") {
+          setSearch("");
+          setDebouncedSearch("");
+          setStatusFilter("open");
+        } else await loadData();
+      }
+    } catch (err) {
+      setTermResult({ status: "error", message: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   async function handleCreateMemory(e: FormEvent) {
     e.preventDefault();
     if (!newTitle.trim()) {
@@ -403,8 +444,8 @@ export function MemoryPage({
         category: newCategory,
         title: newTitle.trim(),
         content: newContent.trim(),
-        contactName: newContactName.trim(),
-        dueText: newDueText.trim(),
+        contactName: newCategory === "term" ? "" : newContactName.trim(),
+        dueText: newCategory === "term" ? "" : newDueText.trim(),
         importance: newImportance,
         tags: newTags
           .split(/[,，\s]+/)
@@ -417,7 +458,13 @@ export function MemoryPage({
       setNewDueText("");
       setNewTags("");
       setShowAddMemory(false);
-      if (location.hash === "#add") location.hash = "memories";
+      if (newCategory === "term") {
+        location.hash = "terms";
+        setTermResult(null);
+        setSearch("");
+        setDebouncedSearch("");
+        setStatusFilter("open");
+      } else if (location.hash === "#add") location.hash = "memories";
       onToast("已写入个人数字记忆库", "ok");
       await loadData();
     } catch (err) {
@@ -431,6 +478,7 @@ export function MemoryPage({
     setBusy(`mem-${id}`);
     try {
       await api.updateMemory(id, { status, expectedUpdatedAt: memories.find(item => item.id === id)?.updatedAt });
+      if (termResult?.item?.id === id) setTermResult(null);
       onToast(
         status === "done" ? "已标记为闭环完成" : status === "archived" ? "已归档" : "已重新打开",
         "ok",
@@ -447,6 +495,7 @@ export function MemoryPage({
     setBusy(`del-mem-${id}`);
     try {
       await api.deleteMemory(id);
+      if (termResult?.item?.id === id) setTermResult(null);
       onToast("已删除该条记忆", "ok");
       await loadData();
     } catch (err) {
@@ -975,10 +1024,10 @@ export function MemoryPage({
     }
   }
 
-  async function handleCopyPath(text: string) {
+  async function handleCopyPath(text: string, label = "路径") {
     try {
       await navigator.clipboard.writeText(text);
-      onToast("已复制路径到剪贴板", "ok");
+      onToast("已复制" + label + "到剪贴板", "ok");
     } catch {
       onToast(text, "ok");
     }
@@ -1008,20 +1057,24 @@ export function MemoryPage({
   }
 
   return (
-    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || contactEditor.dirty || projectEditor.dirty || Boolean(newTitle || newContent || newContactName || newDueText || newTags)}>
+    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || contactEditor.dirty || projectEditor.dirty || Boolean(termText || newTitle || newContent || newContactName || newDueText || newTags)}>
       {/* Header */}
       <div className="desk-head">
         <div>
           <h1>数字记忆</h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            管理待办、联系人和副驾起草回复时参考的内容。
+            管理待办、联系人，以及飞书副驾和 AI 任务参考的术语与事实。
           </p>
         </div>
         <div className="memory-actions flex flex-wrap items-center gap-2">
           <button
             type="button"
             disabled={busy !== null}
-            onClick={() => { if (location.hash === "#add") location.hash = "memories"; else setShowAddMemory(v => !v); }}
+            onClick={() => {
+              if (!showAddMemory && glossary && !newTitle && !newContent) setNewCategory("term");
+              if (location.hash === "#add") location.hash = "memories";
+              else setShowAddMemory(v => !v);
+            }}
             className="desk-action"
             aria-expanded={showAddMemory}
           >
@@ -1092,16 +1145,18 @@ export function MemoryPage({
               >
                 <option value="commitment">承诺 / 待办</option>
                 <option value="fact">项目 / 事实记忆</option>
+                <option value="term">术语库（跨会话）</option>
                 <option value="preference">个人沟通偏好（全局生效）</option>
                 <option value="contact_note">人物备忘</option>
               </select>
             </div>
             <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium">标题（必填）</label>
+              <label className="mb-1 block text-xs font-medium" htmlFor="memory-add-title">{newCategory === "term" ? "术语名（必填）" : "标题（必填）"}</label>
               <input
+                id="memory-add-title"
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
-                placeholder="例如：明早 10 点前发接口评审意见给小王 / 回复同事保持简短不用感叹号"
+                placeholder={newCategory === "term" ? "例如 星桥" : "例如：明早 10 点前发接口评审意见给小王 / 回复同事保持简短不用感叹号"}
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
@@ -1119,7 +1174,7 @@ export function MemoryPage({
             </div>
           </div>
           <div className="grid gap-3 md:grid-cols-3">
-            <div>
+            {newCategory !== "term" && <div>
               <label className="mb-1 block text-xs font-medium">关联联系人 / 群（可选）</label>
               <input
                 value={newContactName}
@@ -1127,8 +1182,8 @@ export function MemoryPage({
                 placeholder="留空表示全局生效"
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
               />
-            </div>
-            <div>
+            </div>}
+            {newCategory !== "term" && <div>
               <label className="mb-1 block text-xs font-medium">截止时间（可选）</label>
               <input
                 value={newDueText}
@@ -1136,7 +1191,7 @@ export function MemoryPage({
                 placeholder="如：明早 10 点前 / 本周五"
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
               />
-            </div>
+            </div>}
             <div>
               <label className="mb-1 block text-xs font-medium">标签（空格或逗号分隔）</label>
               <input
@@ -1148,12 +1203,14 @@ export function MemoryPage({
             </div>
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium">补充详情（可选）</label>
+            <label className="mb-1 block text-xs font-medium" htmlFor="memory-add-details">{newCategory === "term" ? "术语解释（必填）" : "补充详情（可选）"}</label>
             <textarea
+              id="memory-add-details"
               rows={2}
+              required={newCategory === "term"}
               value={newContent}
               onChange={(e) => setNewContent(e.target.value)}
-              placeholder="记录背景上下文或具体要点..."
+              placeholder={newCategory === "term" ? "写下含义和常用入口，请勿保存密钥或密码。" : "记录背景上下文或具体要点..."}
               className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
             />
           </div>
@@ -1224,11 +1281,16 @@ export function MemoryPage({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div role="group" aria-label="分类" className="memory-categories flex flex-wrap items-center gap-1.5">
               <span className="muted">分类</span>
-              {(["all", "commitment", "fact", "preference", "contact_note"] as const).map((cat) => (
+              {(["all", "commitment", "fact", "term", "preference", "contact_note"] as const).map((cat) => (
                 <button
                   key={cat}
                   type="button"
-                  onClick={() => { setCategoryFilter(cat); setDueBucket("all"); }}
+                  onClick={() => {
+                    if (cat === "term" && location.hash !== "#terms") location.hash = "terms";
+                    else if (cat !== "term" && location.hash === "#terms") location.hash = "memories";
+                    setCategoryFilter(cat);
+                    setDueBucket("all");
+                  }}
                   aria-label={cat === "all" ? "全部分类" : CATEGORY_META[cat].label}
                   aria-pressed={categoryFilter === cat}
                   className={`rounded-full px-3 py-1 text-xs font-medium ${
@@ -1238,7 +1300,7 @@ export function MemoryPage({
                   }`}
                 >
                   <span className="hidden sm:inline">{cat === "all" ? "全部分类" : CATEGORY_META[cat].label}</span>
-                  <span className="sm:hidden">{{all: "全部", commitment: "待办", fact: "项目", preference: "偏好", contact_note: "人物"}[cat]}</span>
+                  <span className="sm:hidden">{{all: "全部", commitment: "待办", fact: "项目", term: "术语库", preference: "偏好", contact_note: "人物"}[cat]}</span>
                 </button>
               ))}
             </div>
@@ -1246,12 +1308,12 @@ export function MemoryPage({
               <span className="muted">状态</span>
               {(
                 [
-                  { id: "open", label: "进行中" },
+                  { id: "open", label: glossary ? "使用中" : "进行中" },
                   { id: "done", label: "已完成" },
                   { id: "archived", label: "已归档" },
                   { id: "all", label: "全部状态" },
                 ] as const
-              ).map((st) => (
+              ).filter(st => !glossary || st.id !== "done").map((st) => (
                 <button
                   key={st.id}
                   type="button"
@@ -1269,6 +1331,50 @@ export function MemoryPage({
             </div>
           </div>
 
+          {glossary && (
+            <form id="terms" onSubmit={handleTermSubmit} className="space-y-2.5">
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                <label htmlFor="term-instruction" className="inline-flex items-center gap-2 text-sm font-semibold">
+                  <BookOpenText className="size-4 text-indigo-600 dark:text-indigo-300" />
+                  {editingTerm ? "编辑「" + editingTerm.title + "」的解释" : "用一句话管理术语"}
+                </label>
+                {!editingTerm && <span className="text-xs text-zinc-600 dark:text-zinc-400">
+                  提到术语时可跨会话引用。请勿保存密钥或密码。
+                </span>}
+              </div>
+              <div className="flex items-end gap-2 rounded-xl border border-zinc-300 bg-white p-2 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-zinc-700 dark:bg-zinc-900">
+                <textarea id="term-instruction" ref={termInput} value={termText}
+                  rows={editingTerm ? 3 : 2} readOnly={busy === "term"}
+                  className="min-w-0 flex-1 resize-y bg-transparent px-1.5 py-1 text-sm leading-relaxed outline-none"
+                  placeholder={editingTerm ? "输入完整解释和常用链接" : "星桥指的是团队发布平台，入口是 https://example.com"}
+                  onChange={e => { setTermText(e.target.value); setTermResult(null); }}
+                  onKeyDown={e => {
+                    if (e.key === "Enter" && !e.nativeEvent.isComposing && (e.ctrlKey || e.metaKey)) e.currentTarget.form?.requestSubmit();
+                  }} />
+                <button type="submit" disabled={busy !== null || !termText.trim()} className="desk-action shrink-0">
+                  {busy === "term" ? "处理中…" : editingTerm ? "保存解释" : "执行"}
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
+                {editingTerm ? <button type="button" disabled={!!busy} className="text-blue-600 dark:text-blue-400"
+                  onClick={() => { setEditingTerm(null); setTermResult(null); setTermText(""); }}>取消编辑</button>
+                  : <>
+                    <span className="muted">试试这些写法</span>
+                    {["记住：星桥 是团队发布平台", "查询：星桥 是什么", "更新：星桥 的地址改成 https://example.com", "忘记：星桥"].map(text => (
+                      <button type="button" key={text} disabled={!!busy || Boolean(termText.trim())}
+                        onClick={() => { setTermText(text); setTermResult(null); termInput.current?.focus(); }}
+                        className="text-blue-700 hover:underline disabled:text-zinc-500 dark:text-blue-300 dark:disabled:text-zinc-400">
+                        {text}
+                      </button>
+                    ))}
+                  </>}
+              </div>
+              {termResult && <p role="status" className={`whitespace-pre-wrap border-l-2 pl-3 text-sm leading-relaxed ${termResult.status === "error" ? "border-amber-500" : "border-emerald-500"}`}>
+                  {termResult.item && ["created", "updated", "unchanged"].includes(termResult.status)
+                    ? termResult.message.split("\n")[0] : termResult.message}
+              </p>}
+            </form>
+          )}
           {tracking && <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="承诺追踪">
             <span className="mr-2 text-sm font-medium">承诺追踪</span>
             {dueTabs.map(([key, name]) => <button key={key} aria-pressed={dueBucket === key} onClick={() => setDueBucket(key)}
@@ -1285,7 +1391,8 @@ export function MemoryPage({
           </div>}
           {memories.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
-              {tracking ? "这个日期范围内没有待跟进的承诺。" : "当前筛选下暂无记忆条目。可以点「新建记忆或待办」记录个人偏好或待办。"}
+              {glossary ? (search || statusFilter === "archived" ? "没有符合条件的术语。" : "还没有术语。在上方输入术语和含义，或点「新建记忆或待办」填写。")
+                : tracking ? "这个日期范围内没有待跟进的承诺。" : "当前筛选下暂无记忆条目。可以点「新建记忆或待办」记录个人偏好或待办。"}
             </div>
           ) : (
             <div className="surface divide-y divide-zinc-200 overflow-hidden dark:divide-zinc-700">
@@ -1351,7 +1458,26 @@ export function MemoryPage({
                     </div>
 
                     <div className="flex shrink-0 items-center gap-1.5">
-                      {m.status !== "done" ? (
+                      {m.category === "term" && (
+                        <button type="button" aria-label="复制术语解释" title="复制术语解释"
+                          onClick={() => void handleCopyPath(m.content, "解释")}
+                          className="rounded-lg border border-zinc-200 p-1.5 text-zinc-500 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-400 dark:hover:bg-zinc-800">
+                          <Copy className="size-3.5" />
+                        </button>
+                      )}
+                      {m.category === "term" && m.status === "open" ? (
+                        <button type="button" disabled={!!busy || !!termText}
+                          className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
+                          onClick={() => {
+                            setTermResult(null);
+                            setEditingTerm(m);
+                            setTermText(m.content);
+                            if (!glossary) location.hash = "terms";
+                            requestAnimationFrame(() => termInput.current?.focus());
+                          }}>
+                          <Pencil className="size-3.5" />编辑
+                        </button>
+                      ) : m.category !== "term" && m.status !== "done" ? (
                         <button
                           type="button"
                           disabled={busy !== null}
@@ -1368,13 +1494,13 @@ export function MemoryPage({
                           onClick={() => void handleUpdateMemoryStatus(m.id, "open")}
                           className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                         >
-                          重开
+                          {m.category === "term" ? "恢复" : "重开"}
                         </button>
                       )}
                       {m.status !== "archived" && (
                         <button
                           type="button"
-                          disabled={busy !== null}
+                          disabled={busy !== null || editingTerm?.id === m.id}
                           onClick={() => void handleUpdateMemoryStatus(m.id, "archived")}
                           title="归档"
                           aria-label="归档记忆"
@@ -1385,7 +1511,7 @@ export function MemoryPage({
                       )}
                       <button
                         type="button"
-                        disabled={busy !== null}
+                        disabled={busy !== null || editingTerm?.id === m.id}
                         onClick={() =>
                           setDeleteConfirm({ type: "memory", id: m.id, label: m.title })
                         }
@@ -2912,6 +3038,11 @@ export function MemoryPage({
                     onChange={(e) => editSetting("injectIntoDrafts", e.target.checked)}
                   />
                   起草 / 改写回复时，自动注入我的真实风格样本与相关记忆
+                </label>
+                <label className="flex items-center gap-2">
+                  <input type="checkbox" id="memory-injectIntoTasks" checked={injectIntoTasks}
+                    onChange={e => editSetting("injectIntoTasks", e.target.checked)} />
+                  在 AI 任务中引用相关术语与项目事实（会提供给所选模型）
                 </label>
                 {isDeveloperMode && (
                   <>

@@ -20,6 +20,7 @@ import type {
   FeishuCalendarEventItem,
   FeishuConfig,
   FeishuWebSenderStatus,
+  KnowledgeReply,
   LocalProjectRecord,
   MeegoProposalCounts,
   MeegoProposalRecord,
@@ -434,6 +435,10 @@ export const api = {
       { signal: opts?.signal },
     );
   },
+  runKnowledgeCommand: (text: string) =>
+    request<{ ok: true; knowledge: KnowledgeReply }>("/api/memory/command", {
+      method: "POST", body: JSON.stringify({ text }),
+    }),
   createMemory: (payload: {
     category: MemoryCategory;
     title: string;
@@ -749,7 +754,7 @@ export const api = {
     sendCard?: boolean;
     dryRun?: boolean;
   }) =>
-    request<{ ok: boolean; item: AiCommandRecord }>("/api/ai-commands/run", {
+    request<{ ok: true; item: AiCommandRecord } | { ok: true; knowledge: KnowledgeReply }>("/api/ai-commands/run", {
       method: "POST",
       body: JSON.stringify(payload),
     }),

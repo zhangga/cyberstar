@@ -1,6 +1,7 @@
 import type { QueueKind, WorkItem, Workbench, DueBucket, DailyPriorities } from "../shared/workbench.js";
 import { getCommitmentTiming, compareCommitments } from "../shared/commitments.js";
 import { prioritizeDay } from "./core/dailyPriorities.js";
+import { validateTerm } from "./core/knowledge.js";
 import { AssistantActivity } from "./core/assistantActivity.js";
 import { AI_COMMAND_FILTERS } from "../shared/aiCommandFilters.js";
 import fs from "node:fs";
@@ -325,6 +326,8 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_memories_chat_contact ON memories(chat_id, contact_name);
       CREATE INDEX IF NOT EXISTS idx_memories_source_ref ON memories(source_ref);
       CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC);
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_active_terms ON memories(title COLLATE NOCASE)
+        WHERE category = 'term' AND status = 'open';
 
       CREATE TABLE IF NOT EXISTS memory_search_tokens (
         token TEXT NOT NULL,
@@ -1628,6 +1631,7 @@ export class Storage {
     const updatedAt = input.updatedAt || now;
     const cleanTags = Array.from(new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean)));
     return this.transaction(() => {
+      if (input.category === "term") this.checkTerm(input);
       const res = this.db
         .prepare(
           `
@@ -1681,6 +1685,19 @@ export class Storage {
     return row ? this.mapMemoryRow(row) : null;
   }
 
+  getActiveTerm(name: string): MemoryRecord | null {
+    const row = this.db.prepare(
+      "SELECT * FROM memories WHERE category='term' AND status='open' AND title=? COLLATE NOCASE",
+    ).get(name.trim());
+    return row ? this.mapMemoryRow(row) : null;
+  }
+
+  private checkTerm(item: Omit<MemoryRecord, "id" | "createdAt" | "updatedAt">, id?: number): void {
+    validateTerm(item);
+    const existing = item.status === "open" && this.getActiveTerm(item.title);
+    if (existing && existing.id !== id) throw new Error("该术语已有解释，请在术语库更新。");
+  }
+
   getMemoryBySourceRef(sourceRef: string): MemoryRecord | null {
     if (!sourceRef) return null;
     const row = this.db.prepare("SELECT * FROM memories WHERE source_ref = ? LIMIT 1").get(sourceRef);
@@ -1718,6 +1735,11 @@ export class Storage {
       updatedAt,
     };
     this.transaction(() => {
+      if (next.category === "term") {
+        next.title = next.title.trim();
+        next.content = next.content.trim();
+        this.checkTerm(next, id);
+      }
       this.db
         .prepare(
           `
@@ -1916,6 +1938,8 @@ export class Storage {
     contactName?: string;
     chatName?: string;
     keywords?: string[];
+    messageText?: string;
+    knowledgeOnly?: boolean;
     limit?: number;
   }): MemoryRecord[] {
     const limit = Math.max(1, Math.min(opts.limit ?? 5, 20));
@@ -1938,6 +1962,15 @@ export class Storage {
         if (!poolById.has(rec.id)) poolById.set(rec.id, rec);
       }
     };
+
+    // Match the whole message, including terms after the keyword cap and Chinese names
+    // spanning tokenizer boundaries. Definitions alone must not trigger unrelated terms.
+    const text = (opts.messageText ?? kws.join(" ")).toLowerCase();
+    if (text) {
+      addRows(this.db.prepare(
+        "SELECT * FROM memories WHERE category='term' AND status='open' AND instr(?, lower(title)) > 0",
+      ).all(text));
+    }
 
     // 1) All active global preferences (never lost regardless of total memory count)
     addRows(
@@ -2034,6 +2067,27 @@ export class Storage {
 
     const scored: Array<{ rec: MemoryRecord; score: number }> = [];
     for (const rec of poolById.values()) {
+      if (rec.category === "term") {
+        const name = rec.title.toLowerCase();
+        let pos = text.indexOf(name);
+        while (pos >= 0) {
+          const end = pos + name.length;
+          const left = /^[a-z0-9_]/.test(name) && /[a-z0-9_]/.test(text[pos - 1] ?? "");
+          const right = /[a-z0-9_]$/.test(name) && /[a-z0-9_]/.test(text[end] ?? "");
+          if (!left && !right) {
+            scored.push({ rec, score: 100 + name.length });
+            break;
+          }
+          pos = text.indexOf(name, pos + 1);
+        }
+        continue;
+      }
+      if (opts.knowledgeOnly && rec.category !== "fact") continue;
+      if (rec.category === "fact") {
+        if (rec.chatId && rec.chatId !== chatId) continue;
+        if (!rec.chatId && rec.contactName && ![contactL, chatNameL].includes(rec.contactName.toLowerCase())) continue;
+        if (!rec.chatId && rec.chatName && rec.chatName.toLowerCase() !== chatNameL) continue;
+      }
       let score = 0;
       if (chatId && rec.chatId && rec.chatId === chatId) score += 10;
       if (contactL && rec.contactName.toLowerCase() === contactL) score += 9;
@@ -2053,7 +2107,7 @@ export class Storage {
         score += Math.min(12, (recallTokenScores.get(rec.id) ?? 0) * 0.6);
       }
 
-      if (score <= 0) continue;
+      if (score <= 0 || (opts.knowledgeOnly && !kwHits)) continue;
       if (rec.status === "open" && rec.category === "commitment") score += 3;
       if (rec.importance === "high") score += 2;
       scored.push({ rec, score });
@@ -3817,6 +3871,7 @@ export class Storage {
         const category =
           m.category === "commitment" ||
           m.category === "fact" ||
+          m.category === "term" ||
           m.category === "preference" ||
           m.category === "contact_note"
             ? m.category
@@ -3847,6 +3902,10 @@ export class Storage {
           ? Array.from(new Set(m.tags.map((t) => String(t).trim()).filter(Boolean)))
           : [];
 
+        if (category === "term") {
+          validateTerm({ title, content: m.content ?? "", contactName, chatId: m.chatId ?? "", chatName: m.chatName ?? "" });
+          if (mode === "merge" && status === "open" && this.getActiveTerm(title)) continue;
+        }
         memInsert.run(
           category,
           title,
