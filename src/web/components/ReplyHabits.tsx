@@ -90,7 +90,7 @@ export function ReplyHabits({ config, refreshSignal, onConfigSaved, onToast }: P
     <div className="grid items-start gap-4 lg:grid-cols-2">
       <section className="surface space-y-3 p-4 sm:p-5">
         <h3 className="flex items-center gap-2 font-semibold"><MessageCircle className="size-4 text-indigo-500"/>回复风格</h3>
-        <p className="text-sm leading-6 text-zinc-500 dark:text-zinc-400">已记录 {data.styleSamples} 条文字回复，其中 {data.edited} 条在发送前修改过。{!enabled || !memory?.injectIntoDrafts ? "目前未用于起草。" : "起草时参考稳定的表达习惯。"}</p>
+        <p className="text-sm leading-6 text-zinc-500 dark:text-zinc-400">已统计 {data.styleSamples} 条本人回复，其中 {data.edited} 条由你改写。原样发送的建议不计入措辞统计。{!enabled || !memory?.injectIntoDrafts ? "目前未用于起草。" : "起草时参考稳定的表达习惯。"}</p>
         {data.preferences.length > 0
           ? <ul className="space-y-3 text-sm">{data.preferences.map(t => <li key={t} className="flex gap-2"><Check className="mt-1 size-4 shrink-0 text-emerald-600"/>{t}</li>)}</ul>
           : <div className="rounded-xl bg-indigo-500/5 p-4 text-sm">

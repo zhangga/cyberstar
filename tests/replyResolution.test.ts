@@ -5,6 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FeishuUserMessageItem } from "../src/server/core/feishuUser.js";
 import { CyberStarRuntime } from "../src/server/runtime.js";
 import { createApp } from "../src/server/web/app.js";
+import { recordReplyHabit, setHabitGroupExempt } from "../src/server/core/replyHabits.js";
 import type { CopilotDraftRecord } from "../src/shared/schemas.js";
 
 describe("Daily inbox reconciliation", () => {
@@ -36,6 +37,7 @@ describe("Daily inbox reconciliation", () => {
     });
   });
   afterEach(async () => {
+    vi.useRealTimers();
     await rt.stop();
     vi.restoreAllMocks();
     fs.rmSync(rt.dataDir, { recursive: true, force: true });
@@ -68,6 +70,110 @@ describe("Daily inbox reconciliation", () => {
       method: "POST", body: JSON.stringify({ resolved, expectedUpdatedAt }),
     });
   }
+
+  function enableChatLearning() {
+    vi.useFakeTimers({ now: now - 60_000, toFake: ["Date"] });
+    rt.configManager.updateFromPatch({
+      memory: { learnFromChat: true }, feishuCopilot: { autoResolveReplies: false },
+    });
+    vi.setSystemTime(now);
+  }
+
+  it("samples direct replies and standalone updates without a pending draft, extra history or model calls", async () => {
+    enableChatLearning();
+    const history = vi.spyOn(rt.feishuUser, "listChatMessagesHistory");
+    const rows = [
+      message("before", { text: "启用前的发言", createdAtMs: now - 70_000 }),
+      message("question", { senderId: "you", text: "准备好了吗", createdAtMs: now - 20_000 }),
+      message("answer", { text: "我还在确认呢" }),
+      message("group", { chatId: "group", text: "群里有人吗", senderId: "you", createdAtMs: now - 25_000 }),
+      message("free", { chatId: "group", text: "同步一下排期" }),
+      message("quote", { chatId: "group", parentId: "group", text: "在呢" }),
+    ];
+    await scan(rows, true);
+    expect(rt.storage.listReplySamples()).toEqual([]);
+    await scan(rows);
+    await scan(rows);
+    const samples = rt.storage.listReplySamples();
+    expect(samples).toHaveLength(3);
+    expect(samples).toEqual(expect.arrayContaining([
+      expect.objectContaining({ sourceMessageId: "answer", incomingText: "准备好了吗", finalReply: "我还在确认呢" }),
+      expect.objectContaining({ sourceMessageId: "free", incomingText: "", finalReply: "同步一下排期" }),
+      expect.objectContaining({ sourceMessageId: "quote", incomingText: "群里有人吗", finalReply: "在呢" }),
+    ]));
+    expect(rt.storage.findContactProfile({ chatId: "group" })?.sampleCount).toBe(2);
+    expect(history).not.toHaveBeenCalled();
+    expect(rt.ai.draftFeishuReply).not.toHaveBeenCalled();
+    expect(rt.feishu.sendCard).not.toHaveBeenCalled();
+    rt.storage.deleteReplySample(samples[0].id);
+    await scan(rows);
+    expect(rt.storage.listReplySamples()).toHaveLength(2);
+  });
+
+  it("does not collect commands, secrets, simulations, bot traffic, or unaltered suggestions", async () => {
+    enableChatLearning();
+    seed("sent", { status: "sent", replyMessageId: "copied", suggestedReply: "这样做没问题" });
+    seed("pending", { suggestedReply: "待发送的建议" });
+    rt.configManager.updateFromPatch({ aiCommand: { prefix: "/助手" } });
+    await scan([
+      message("copied", { text: "按消息标识去重" }),
+      ...["这样做没问题！", "待发送的建议", "自动生成的内容\n[AI 生成]", "@机器人 /ai: 收集数据",
+        "/助手 梳理进度", "验证码是 123456", "我的密码是ABC", "https://example.com", "[图片]"]
+        .map((text, i) => message("omit" + i, { text })),
+      message("sim_source", { text: "这是模拟消息" }),
+      message("removed", { text: "撤回不能入库", deleted: true }),
+      message("robot", { senderType: "app", text: "机器人代发内容" }),
+      message("source", { msgType: "file", text: "这个是附件信息" }),
+    ]);
+    expect(rt.storage.listReplySamples()).toEqual([]);
+  });
+
+  it("respects exclusions and the start of a new opt-in window even after a backup restore", async () => {
+    const patch = (memory: Record<string, boolean>) => rt.configManager.updateFromPatch({ memory });
+    const rows = [message("one", { text: "刚才有个想法" }), message("two", { chatId: "group", text: "一起讨论一下" })];
+    rt.configManager.restoreBackup({ schemaVersion: 1, config: { memory: { learnFromChat: true } } }, "merge", true);
+    expect(rt.configManager.config.memory.learnFromChat).toBe(false);
+    enableChatLearning();
+    const contact = rt.storage.upsertContactProfile({ chatId: "p2p", contactName: "同事", autoDistillEnabled: false });
+    recordReplyHabit(rt.storage, seed("ordinary", {
+      chatType: "group", chatId: "group", status: "dismissed", addressed: false, digestState: "none",
+    }), "dismiss", { addressed: false });
+    setHabitGroupExempt(rt.storage, "group", true);
+    await scan(rows);
+    rt.storage.updateContactProfile(contact.id, { autoDistillEnabled: true });
+    rt.configManager.updateFromPatch({ feishuCopilot: { ignoredChatIds: ["p2p"] } });
+    await scan(rows);
+    rt.configManager.updateFromPatch({ feishuCopilot: { ignoredChatIds: [] } });
+    patch({ learnFromReplies: false });
+    await scan(rows);
+    patch({ learnFromReplies: true });
+    await scan(rows);
+    expect(rt.storage.listReplySamples()).toEqual([]);
+    vi.setSystemTime(now + 5000);
+    await scan([message("latest", { createdAtMs: now + 1500, text: "下午再讨论吧" })]);
+    expect(rt.storage.listReplySamples().map(s => s.sourceMessageId)).toEqual(["latest"]);
+  });
+
+  it("caps daily learning and derives phrasing only from current, same-chat examples", async () => {
+    enableChatLearning();
+    const texts = ["收到，我先看下日志哈", "收到！我来处理哈", "收到 我再查一下哈", "目前数据没问题", "明天下午开会"];
+    const rows = texts.map((text, i) => message("r" + i, { text, createdAtMs: now - 10_000 + i }));
+    await scan(rows);
+    await scan([...rows, message("extra", { text: "第六条不收录" })]);
+    const preview = (chatId: string) => rt.memory.buildDraftMemoryContext({
+      chatId, chatName: "p2p", chatType: "p2p", senderName: "p2p", messageText: "有进展吗",
+    });
+    expect(rt.storage.listReplySamples()).toHaveLength(5);
+    expect(preview("p2p").promptBlock).toContain("以「收到」开头");
+    expect(preview("p2p").promptBlock).toContain("我的发言");
+    expect(preview("p2p").usedSamples).toBe(2);
+    expect(preview("other").usedSamples).toBe(0);
+    expect(preview("other").promptBlock).not.toContain("以「收到」开头");
+    rt.storage.deleteReplySample(rt.storage.listReplySamples()[0].id);
+    expect(preview("p2p").promptBlock).not.toContain("以「收到」开头");
+    rt.configManager.updateFromPatch({ memory: { injectIntoDrafts: false } });
+    expect(preview("p2p").usedSamples).toBe(0);
+  });
 
   it("captures a dated promise made before the first draft without a model call or repeatedly recreating deleted tasks", async () => {
     const rows = [

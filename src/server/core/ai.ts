@@ -1551,6 +1551,7 @@ export class AITriageClient {
       "2. **只沉淀慢变量（长期稳定特征）**：严禁把一次性事件（某天会议、某次约饭/请假、单个已结束待办或偶发临时报错单号）写入长期关系、语气或背景摘要；仅可在 `recent_focus` 中用一句话概括当前阶段仍在持续的活跃议题（若无则留空）。\n" +
       "3. **宁缺毋滥、严禁臆测**：从对话中看不出的部门/职级/成员分工绝不要瞎编，没有依据的字段直接输出空字符串或空数组，并如实给出较低 `confidence`。\n" +
       "4. **紧扣回复副驾用途**：`tone_preference` 必须直接写可执行的回复风格规律（重点观察「[我]」真实发出的回复长度、口吻、标点/表情习惯和直接程度）；**严禁出现「仅N条样本」「现有样本」「不足以判断」等元分析评语**——如果「[我]」发言极少看不出稳定风格，请直接将该字段留空字符串 `\"\"`。\n" +
+      "只从我在当前会话中反复出现的说法归纳口头禅、句式和表达顺序，例如先澄清细节、先说明条件再给结论。不要照搬对方措辞，不能把过去的选择、立场或承诺当成今后的决定。\n" +
       (isIncremental
         ? "5. **增量滚动合并**：你将同时看到 `<existing_auto_profile>`（旧画像）与本次新增聊天记录。请保留旧画像中仍然成立的长期特征，用新证据补充、细化或修正过时结论，并按最新对话刷新 `recent_focus`；切勿无故丢失旧画像里仍有效的重要事实。\n"
         : "5. **冷启动全量重建**：请严格基于本次历史聊天记录与已有回复样本提炼全新画像，简洁高密度。\n");
@@ -1634,6 +1635,7 @@ export class AITriageClient {
 
     if (input.replySamples && input.replySamples.length > 0) {
       const sampleLines = input.replySamples.slice(0, 8).map((s, idx) => {
+        if (!s.incomingText.trim()) return `${idx + 1}. [主动发言] 我说「${s.finalReply.replace(/\s+/g, " ").slice(0, 100)}」`;
         const tag = s.wasEdited ? "[人工精修]" : "[真实发送]";
         return `${idx + 1}. ${tag} 收到「${s.incomingText.replace(/\s+/g, " ").slice(0, 80)}」→ 我回复「${s.finalReply.replace(/\s+/g, " ").slice(0, 100)}」`;
       });

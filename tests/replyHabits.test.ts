@@ -47,19 +47,20 @@ describe("local reply habits", () => {
     recordReplyHabit(store, draft(5, {
       status: "sent", reactionSent: "OK", replyMessageId: "reaction_OK_1",
     }), "reaction");
-    expect(getReplyHabits(store, true)).toMatchObject({ total: 5, sent: 4, edited: 3, reactions: 1, styleSamples: 4 });
+    expect(getReplyHabits(store, true)).toMatchObject({ total: 5, sent: 4, edited: 3, reactions: 1, styleSamples: 3 });
     expect(replyHabitPrompt(getReplyHabits(store, true))).toBe("");
+    recordReplyHabit(store, draft(7, { status: "resolved", resolution: "reply" }), "reply", { text: "谢谢 🌟" });
     recordReplyHabit(store, draft(6, {
       status: "resolved", resolution: "reply", chatType: "p2p", chatName: "private-name",
     }), "reply", { text: "private-text" });
     const view = getReplyHabits(store, true);
-    expect(view).toMatchObject({ total: 6, replied: 1, edited: 3, styleSamples: 5 });
+    expect(view).toMatchObject({ total: 7, replied: 2, edited: 3, styleSamples: 5 });
     expect(replyHabitPrompt(view)).toContain("3 次把草稿缩短");
     expect(replyHabitPrompt(view)).toContain("4 条使用了表情");
     expect(JSON.stringify(write.mock.calls)).not.toMatch(/private-|🌟|自定义|ou_name|om_source/);
     expect(replyHabitPrompt(getReplyHabits(store, false))).toBe("");
     forgetReplyHabit(store, 6);
-    expect(getReplyHabits(store, true)).toMatchObject({ styleSamples: 4, replied: 0, preferences: [] });
+    expect(getReplyHabits(store, true)).toMatchObject({ styleSamples: 4, replied: 1, preferences: [] });
   });
 
   it("requires five decisions and an 80% dismissal rate in the same group, and protects direct questions", () => {

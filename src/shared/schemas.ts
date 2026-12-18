@@ -250,6 +250,7 @@ export const PreferredEditorSchema = z.enum(["vscode", "cursor", "explorer"]);
 export const MemoryConfigSchema = z.object({
   enabled: z.boolean().default(true),
   learnFromReplies: z.boolean().default(true),
+  learnFromChat: z.boolean().default(false),
   learnReplyHabits: z.boolean().default(true),
   autoExtractCommitments: z.boolean().default(true),
   injectIntoDrafts: z.boolean().default(true),
@@ -386,6 +387,9 @@ export type FilterConfig = z.infer<typeof FilterConfigSchema>;
 export type MacWeChatConfig = z.infer<typeof MacWeChatConfigSchema>;
 export type FeishuCopilotConfig = z.infer<typeof FeishuCopilotConfigSchema>;
 export type MemoryConfig = z.infer<typeof MemoryConfigSchema>;
+export function chatLearningEnabled(config: MemoryConfig): boolean {
+  return config.enabled && config.learnFromReplies && config.learnFromChat;
+}
 export function replyHabitLearningEnabled(config: MemoryConfig): boolean {
   return config.enabled && config.learnFromReplies && config.learnReplyHabits;
 }

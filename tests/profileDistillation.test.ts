@@ -43,6 +43,21 @@ afterEach(() => {
 });
 
 describe("Profile Distillation: Cleaning & Sample Extraction", () => {
+  it("keeps generated suggestions and instruction commands out of both profiles and chat samples", () => {
+    const rows = ["对方来信", "带标记回复 [AI 生成]", "网页副驾回复", "@助手 /ai：执行任务", "手动输入的消息"].map(
+      (text, i) => makeMsg({ text, messageId: String(i), createdAtMs: 10000 + i, senderId: i ? "me" : "you" }),
+    );
+    const corpus = prepareChatMessagesForDistillation(rows, {
+      chatType: "p2p", selfOpenId: "me", isCopilotReply: id => id === "2", commandPrefix: "/助手",
+    });
+    expect(corpus.transcript).not.toMatch(/带标记|网页副驾|执行任务/);
+    expect(corpus.selfCount).toBe(1);
+    expect(extractRealChatReplySamples(corpus.cleanedMessages, { chatType: "p2p" })).toMatchObject([
+      { sourceMessageId: "4", incomingText: "对方来信", finalReply: "手动输入的消息" },
+    ]);
+    expect(prepareChatMessagesForDistillation(rows, { chatType: "p2p", selfName: "张三" }).selfCount).toBe(0);
+  });
+
   it("cleans noise, reuses cached image descriptions, folds bot spam, and prioritizes self context", () => {
     const baseMs = Date.UTC(2026, 11, 10, 10, 0, 0);
     const msgs: FeishuUserMessageItem[] = [

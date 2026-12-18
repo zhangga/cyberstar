@@ -163,6 +163,7 @@ const catalog = [
   ...fields<keyof SafeAppConfig["memory"]>("数字记忆 · 回复风格样本与策略", "/memory#samples/", [
     ["enabled", "启用数字记忆", "记忆引擎"],
     ["learnFromReplies", "从回复中学习", "自动学习 回复样本"],
+    ["learnFromChat", "从日常飞书聊天学习我的表达", "聊天记录 口头禅 语气 主动发言 表达习惯 日常聊天"],
     ["injectIntoDrafts", "在草稿中引用记忆", "记忆注入"],
     ["injectIntoTasks", "在 AI 任务中引用术语与项目事实", "知识记忆"],
     ["injectProjectsIntoDrafts", "在草稿中注入工程信息", "工程注入 关联本地工程", true],

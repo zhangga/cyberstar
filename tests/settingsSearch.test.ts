@@ -21,6 +21,8 @@ describe("settings search", () => {
     ["副驾 系统提示词", "/copilot#capabilities/systemPrompt"],
     ["用户 OAuth", "/copilot#channels/auth"],
     ["晨报 时间", "/memory#samples/morningBriefingTime"],
+    ["日常聊天 学习", "/memory#samples/learnFromChat"],
+    ["飞书 口头禅", "/memory#samples/learnFromChat"],
     ["提交策略", "/ai-commands#config/commitMode"],
     ["隐私 脱敏", "/rules#rule-mask"],
     ["巡检策略", "/copilot#strategy"],

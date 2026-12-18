@@ -16,6 +16,8 @@ import type { AITriageClient } from "./ai.js";
 import type { EventBus } from "./bus.js";
 import type { FeishuUserClient, FeishuUserMessageItem } from "./feishuUser.js";
 import type { LocalProjectIndex } from "./projectIndex.js";
+import { suitableStyleText } from "./chatLearning.js";
+import { parseAiCommandText } from "./aiCommandRunner.js";
 
 const LAST_PROFILE_DISTILL_DATE_KV = "memory_last_profile_distill_date";
 const LAST_PROFILE_DISTILL_SUMMARY_KV = "memory_last_profile_distill_summary";
@@ -111,13 +113,13 @@ export function prepareChatMessagesForDistillation(
     selfName?: string;
     aiGeneratedTagText?: string;
     commandPrefix?: string;
+    isCopilotReply?: (messageId: string, text: string, at: number) => boolean;
     lookupImageCache?: (imageKey: string) => string | null;
     maxChars?: number;
   },
 ): PreparedDistillCorpus {
   const maxChars = Math.max(1_500, Math.min(opts.maxChars ?? MAX_TRANSCRIPT_CHARS, 14_000));
   const selfOpenId = (opts.selfOpenId ?? "").trim();
-  const selfName = (opts.selfName ?? "").trim();
   const cmdPrefix = (opts.commandPrefix ?? "/ai").trim().toLowerCase();
 
   const sorted = [...messages].sort((a, b) => a.createdAtMs - b.createdAtMs);
@@ -128,7 +130,10 @@ export function prepareChatMessagesForDistillation(
     if (m.createdAtMs > latestMessageTs) latestMessageTs = m.createdAtMs;
     if (m.deleted || m.msgType === "system") continue;
 
+    const isSelf = Boolean(selfOpenId && m.senderId === selfOpenId && m.senderType === "user");
     let text = stripAiGeneratedTag(m.text || "", opts.aiGeneratedTagText);
+    if (isSelf && (text !== m.text.trim() || opts.isCopilotReply?.(m.messageId, m.text, m.createdAtMs) ||
+        parseAiCommandText(text, cmdPrefix).matched || parseAiCommandText(text).matched)) continue;
     // Reuse already-cached image recognition descriptions for free (never trigger new vision calls)
     if (opts.lookupImageCache && m.images && m.images.length > 0 && text.includes("[图片]")) {
       const descs: string[] = [];
@@ -146,17 +151,6 @@ export function prepareChatMessagesForDistillation(
     // Skip pure placeholder noise that carries zero conversational signal
     if (/^(\[动画表情\]|\[语音\]|\[视频\]|\[位置\]|\[系统消息\])$/.test(text)) continue;
 
-    const isSelf = Boolean(
-      (selfOpenId && m.senderId === selfOpenId) ||
-        (!selfOpenId && selfName && m.senderName && m.senderName === selfName),
-    );
-    // Filter out CyberStar `/ai` trigger commands sent by self so commands never pollute persona or samples
-    if (isSelf && cmdPrefix) {
-      const lowerText = text.toLowerCase();
-      if (lowerText === cmdPrefix || lowerText.startsWith(`${cmdPrefix} `)) {
-        continue;
-      }
-    }
     const isBot = !isSelf && (m.senderType === "app" || m.senderType === "bot");
     const clippedText =
       text.length > MAX_LINE_TEXT_CHARS ? `${text.slice(0, MAX_LINE_TEXT_CHARS)}…` : text;
@@ -323,7 +317,7 @@ export function extractRealChatReplySamples(
 
   for (let i = human.length - 1; i >= 0; i -= 1) {
     const cur = human[i];
-    if (!cur.isSelf) continue;
+    if (!cur.isSelf || !cur.messageId || !suitableStyleText(cur.text)) continue;
     if (opts.hasExistingSample?.(cur.messageId)) continue;
     if (isNoisyText(cur.text)) continue;
 
@@ -347,7 +341,7 @@ export function extractRealChatReplySamples(
       }
     }
 
-    if (!incoming) continue;
+    if (!incoming || !suitableStyleText(incoming.text)) continue;
     const replyKey = cur.text.toLowerCase();
     if (seenReply.has(replyKey)) continue;
     seenReply.add(replyKey);
@@ -759,6 +753,7 @@ export class ProfileDistiller {
             selfName: auth.userName,
             aiGeneratedTagText: aiTagText,
             commandPrefix: cmdPrefix,
+            isCopilotReply: this.storage.copilotReplyMatcher(target.chatId, aiTagText),
             lookupImageCache: (imageKey) => this.storage.getCachedImageDescription(imageKey),
           });
           item.validMessages = corpus.validCount;
@@ -827,6 +822,9 @@ export class ProfileDistiller {
 
           const existingSamples = this.storage.listReplySamplesForChat({
             chatId: target.chatId,
+            chatType: target.chatType,
+            aiTagText,
+            commandPrefix: cmdPrefix,
             contactName: displayName,
             limit: 8,
           });
@@ -916,7 +914,8 @@ export class ProfileDistiller {
 
           // Optional real-chat reply sample import
           let importedSamples = 0;
-          if (opts.importSamples && memCfg.learnFromReplies) {
+          const current = this.configManager.config.memory;
+          if (opts.importSamples && current.enabled && current.learnFromReplies) {
             const extracted = extractRealChatReplySamples(corpus.cleanedMessages, {
               chatType: target.chatType,
               maxSamples: 3,

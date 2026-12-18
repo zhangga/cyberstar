@@ -83,7 +83,8 @@ import {
 import type { Storage } from "../storage.js";
 import { shouldQueueNotification } from "../core/notificationPolicy.js";
 import { forgetReplyHabit, getReplyHabits, recordReplyHabit, shouldDigestByHabit } from "../core/replyHabits.js";
-import { replyHabitLearningEnabled } from "../../shared/schemas.js";
+import { chatLearningEnabled, replyHabitLearningEnabled } from "../../shared/schemas.js";
+import { learnFromChat } from "../core/chatLearning.js";
 
 const AI_COMMAND_BASELINE_KV = "ai_command_baseline_ms";
 const KNOWLEDGE_MESSAGES_KV = "knowledge_command_message_ids";
@@ -4065,6 +4066,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
     let resolvedByReply = 0;
     for (const { chat, asc } of fetchedChats) {
+      if (!opts.dryRun && !opts.signal?.aborted && auth.openId && chatLearningEnabled(this.configManager.config.memory)) {
+        try {
+          const count = learnFromChat(this.storage, this.configManager, chat, asc, auth.openId);
+          if (count) this.bus.emit({ type: "memory", data: { event: "chat_samples_learned", count } });
+        } catch {
+          console.warn("[CyberStar] 未能保存本次聊天样本，继续处理消息");
+        }
+      }
       if (auth.openId && cfg.autoResolveReplies && !opts.dryRun) {
         resolvedByReply += await this.reconcileReplies(chat, asc, auth.openId);
       }

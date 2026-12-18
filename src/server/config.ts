@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import {
   AppConfigSchema,
+  chatLearningEnabled,
   DEFAULT_PENDING_DRAFT_RETENTION_HOURS,
   type AppConfig,
   type BackupRestoreResult,
@@ -17,6 +18,7 @@ import {
 } from "./core/secretStore.js";
 
 const CONFIG_KV_KEY = "app_config";
+const CHAT_LEARNING_SINCE = "memory_chat_learning_since";
 const SECRET_KEEP_SENTINEL = "__KEEP_EXISTING__";
 
 // Only migrate stored documents and backups. Editing the processed TTL alone
@@ -193,9 +195,27 @@ export class ConfigManager {
 
   save(next: AppConfig): AppConfig {
     const validated = AppConfigSchema.parse(next);
+    if (chatLearningEnabled(validated.memory) && !chatLearningEnabled(this.current.memory)) {
+      // The first scan after enabling or resuming may contain earlier messages.
+      this.storage.setKv(CHAT_LEARNING_SINCE, Date.now());
+    } else if (chatLearningEnabled(validated.memory)) {
+      const ignored = new Set(validated.feishuCopilot.ignoredChatIds.map(id => id.trim()));
+      for (const id of this.current.feishuCopilot.ignoredChatIds) {
+        if (!ignored.has(id.trim())) this.storage.resumeChatLearning(id.trim());
+      }
+    }
     this.storage.setKv(CONFIG_KV_KEY, this.serializeForStorage(validated));
     this.current = validated;
     return validated;
+  }
+
+  get chatLearningSince(): number {
+    if (!chatLearningEnabled(this.current.memory)) return Infinity;
+    const since = this.storage.getKv<number>(CHAT_LEARNING_SINCE);
+    if (since && Number.isFinite(since)) return since;
+    const now = Date.now();
+    this.storage.setKv(CHAT_LEARNING_SINCE, now);
+    return now;
   }
 
   exportSanitizedConfig(): Omit<AppConfig, "feishu" | "ai"> & {
@@ -216,6 +236,7 @@ export class ConfigManager {
     // Restore parameters, but never opt this device into an extension or background scans.
     delete backup.config?.extensions;
     delete backup.config?.meegoAgent?.enabled;
+    delete backup.config?.memory?.learnFromChat;
     const patch = backup.config && migrateDraftRetention(backup.config);
     if (patch) {
       for (const section of retained) delete patch[section];
@@ -223,6 +244,7 @@ export class ConfigManager {
 
     // Validate the merged configuration and encrypt secrets before any DELETE.
     const next = patch && Object.keys(patch).length ? this.applyPatch(patch) : null;
+    if (next && !chatLearningEnabled(this.current.memory) && chatLearningEnabled(next.memory)) next.memory.learnFromChat = false;
     const stored = next && this.serializeForStorage(next);
     const counts = this.storage.importMemoryBackupData(
       backup, mode,

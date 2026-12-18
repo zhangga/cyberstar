@@ -4,6 +4,7 @@ import { prioritizeDay } from "./core/dailyPriorities.js";
 import { validateTerm } from "./core/knowledge.js";
 import { AssistantActivity } from "./core/assistantActivity.js";
 import { AI_COMMAND_FILTERS } from "../shared/aiCommandFilters.js";
+import { isEditedReplySample, normalizeReplyText, stripAiGeneratedTag } from "../shared/replyTag.js";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -161,6 +162,21 @@ export function normalizeContactProfileMeta(raw: unknown): ContactProfileMeta {
 }
 
 const MEMORY_SEARCH_INDEX_VERSION = "v1";
+
+interface ReplySampleQuery {
+  chatId?: string;
+  contactName?: string;
+  chatType?: CopilotChatType;
+  limit?: number;
+  commandPrefix?: string;
+  aiTagText?: string;
+}
+
+export function selectReplyExamples(samples: ReplySampleRecord[], maxSamples: number): ReplySampleRecord[] {
+  const pairs = samples.filter(s => s.incomingText.trim());
+  const standalone = samples.filter(s => !s.incomingText.trim()).slice(0, 2);
+  return [...pairs, ...standalone].slice(0, Math.max(1, Math.min(maxSamples, 10)));
+}
 
 export class Storage {
   readonly dbPath: string;
@@ -353,9 +369,15 @@ export class Storage {
         created_at TEXT NOT NULL
       );
       CREATE INDEX IF NOT EXISTS idx_reply_samples_chat ON reply_samples(chat_id, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_reply_samples_recency ON reply_samples(chat_id, created_at DESC, id DESC);
       CREATE INDEX IF NOT EXISTS idx_reply_samples_contact ON reply_samples(contact_name, id DESC);
       CREATE INDEX IF NOT EXISTS idx_reply_samples_draft ON reply_samples(draft_id);
       CREATE INDEX IF NOT EXISTS idx_reply_samples_type_edited ON reply_samples(chat_type, was_edited DESC, id DESC);
+      CREATE INDEX IF NOT EXISTS idx_reply_samples_copilot ON reply_samples(chat_id)
+        WHERE draft_id > 0 OR ai_draft <> '';
+      CREATE TABLE IF NOT EXISTS deleted_reply_sources (
+        source_message_id TEXT PRIMARY KEY
+      ) WITHOUT ROWID;
 
       CREATE TABLE IF NOT EXISTS contact_profiles (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -546,6 +568,7 @@ export class Storage {
     if (!aiCmdCols.some((c) => c.name === "reply_filled")) {
       this.db.exec("ALTER TABLE ai_commands ADD COLUMN reply_filled INTEGER NOT NULL DEFAULT 0;");
     }
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_ai_commands_linked_chat ON ai_commands(linked_chat_id);");
     if (!aiCmdCols.some((c) => c.name === "completed_at")) {
       // Older rows only recorded the last update. Keep that approximation once.
       this.transaction(() => {
@@ -2151,9 +2174,49 @@ export class Storage {
     const clean = sourceMessageId.trim();
     if (!clean) return false;
     const row = this.db
-      .prepare("SELECT 1 AS hit FROM reply_samples WHERE source_message_id = ? LIMIT 1")
-      .get(clean);
+      .prepare(`SELECT 1 FROM reply_samples WHERE source_message_id = ?
+                UNION ALL SELECT 1 FROM deleted_reply_sources WHERE source_message_id = ? LIMIT 1`)
+      .get(clean, clean);
     return Boolean(row);
+  }
+
+  // Poll windows overlap. Don't collect messages written while the chat was excluded.
+  resumeChatLearning(chatId: string): void {
+    if (chatId) this.setKv("memory_chat_resumed:" + chatId, Date.now());
+  }
+
+  chatLearningResumedAt(chatId: string): number {
+    return this.getKv<number>("memory_chat_resumed:" + chatId) ?? 0;
+  }
+
+  /** Keep the per-day quota, profile and samples consistent even if an insert fails. */
+  saveChatSamples(
+    chat: Pick<ReplySampleRecord, "chatId" | "chatType" | "chatName" | "contactName"> & { openId: string },
+    candidates: Array<{ sourceMessageId: string; createdAt: string; incomingText: string; finalReply: string }>,
+  ): number {
+    const key = "memory_daily_chat_samples";
+    const day = new Date().toDateString();
+    return this.transaction(() => {
+      const quota = this.getKv<{ day: string; counts: [string, number][] }>(key);
+      const counts = new Map(quota?.day === day ? quota.counts : []);
+      const used = counts.get(chat.chatId) ?? 0;
+      let added = 0;
+      let latest = "";
+      const { openId, ...scope } = chat;
+      for (const candidate of candidates) {
+        if (used + added >= 5) break;
+        if (this.hasReplySampleBySourceMessageId(candidate.sourceMessageId)) continue;
+        this.insertReplySample({ ...scope, ...candidate, aiDraft: "", wasEdited: false, draftId: 0 });
+        if (candidate.createdAt > latest) latest = candidate.createdAt;
+        added++;
+      }
+      if (added) {
+        this.upsertContactProfile({ ...scope, openId, incrementSamples: added, lastInteractionAt: latest });
+        counts.set(chat.chatId, used + added);
+        this.setKv(key, { day, counts: [...counts] });
+      }
+      return added;
+    });
   }
 
   insertReplySample(
@@ -2191,31 +2254,90 @@ export class Storage {
     };
   }
 
-  listReplySamplesForChat(opts: {
-    chatId?: string;
-    contactName?: string;
-    limit?: number;
-  }): ReplySampleRecord[] {
-    const limit = Math.max(1, Math.min(opts.limit ?? 12, 50));
-    const chatId = (opts.chatId ?? "").trim();
-    const contactName = (opts.contactName ?? "").trim();
-    if (chatId) {
-      const rows = this.db
-        .prepare(
-          "SELECT * FROM reply_samples WHERE chat_id = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
-        )
-        .all(chatId, limit) as Array<Record<string, unknown>>;
-      if (rows.length > 0) return rows.map((r) => this.mapReplySampleRow(r));
+  /** Web sends have synthetic IDs. Match their text too, once per chat scan. */
+  copilotReplyMatcher(chatId: string, aiTagText?: string): (messageId: string, text: string, at?: number) => boolean {
+    const ids = new Set<string>();
+    const texts = new Map<string, number>();
+    const id = chatId.trim();
+    if (id) {
+      const rows = this.db.prepare(`
+        SELECT reply_message_id, suggested_reply, edited_reply, created_at FROM copilot_drafts
+        WHERE chat_id = ?
+          AND feishu_message_id NOT GLOB 'sim_*' AND reaction_sent = '' AND reply_message_id NOT GLOB 'reaction_*'
+        UNION ALL
+        SELECT source_message_id, ai_draft, final_reply, created_at FROM reply_samples
+        WHERE chat_id = ? AND (draft_id > 0 OR ai_draft <> '')
+        UNION ALL
+        SELECT '', suggested_chat_reply, '', created_at FROM ai_commands
+        WHERE linked_chat_id = ? AND (reply_sent = 1 OR reply_filled = 1)
+      `).all(id, id, id);
+      for (const row of rows) {
+        if (row.reply_message_id) ids.add(String(row.reply_message_id));
+        for (const text of [row.suggested_reply, row.edited_reply]) {
+          if (!text) continue;
+          const key = normalizeReplyText(String(text), aiTagText);
+          texts.set(key, Math.min(texts.get(key) ?? Infinity, Date.parse(String(row.created_at)) || 0));
+        }
+      }
+      texts.delete("");
     }
-    if (contactName) {
-      const rows = this.db
-        .prepare(
-          "SELECT * FROM reply_samples WHERE contact_name = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
-        )
-        .all(contactName, limit) as Array<Record<string, unknown>>;
-      return rows.map((r) => this.mapReplySampleRow(r));
+    return (messageId, text, at) => {
+      if (ids.has(messageId.trim()) || stripAiGeneratedTag(text, aiTagText) !== text.trim()) return true;
+      // A later suggestion that echoes a genuine earlier reply must not invalidate its example.
+      const first = texts.get(normalizeReplyText(text, aiTagText));
+      return first !== undefined && (!at || first <= at + 5_000);
+    };
+  }
+
+  /** Only simulations without a chat ID may use a unique name as a fallback. */
+  listReplySamplesForChat(opts: ReplySampleQuery): ReplySampleRecord[] {
+    const limit = Math.max(1, Math.min(opts.limit ?? 12, 60));
+    const chatId = opts.chatId?.trim();
+    const name = opts.contactName?.trim();
+    if (!chatId && !name) return [];
+
+    const where = (chatId ? "chat_id = ?" : "contact_name = ?") + (opts.chatType ? " AND chat_type = ?" : "");
+    const params = [chatId || name!];
+    if (opts.chatType) params.push(opts.chatType);
+    let resolvedId = chatId;
+    if (!chatId) {
+      const chats = this.db.prepare(`
+        SELECT DISTINCT chat_id, chat_type FROM reply_samples WHERE ${where} LIMIT 2
+      `).all(...params);
+      if (chats.length !== 1) return [];
+      resolvedId = String(chats[0].chat_id);
     }
-    return [];
+
+    const rows = this.db.prepare(`
+      SELECT * FROM reply_samples WHERE ${where}
+        AND ((draft_id = 0 AND ai_draft = '') OR was_edited = 1)
+      ORDER BY created_at DESC, id DESC LIMIT ?
+    `).all(...params, Math.max(60, limit * 4));
+    if (!rows.length) return [];
+
+    const isCopilot = this.copilotReplyMatcher(resolvedId!, opts.aiTagText);
+    const prefixes = ["/ai", opts.commandPrefix?.trim().toLowerCase()].filter(Boolean);
+    const picked: ReplySampleRecord[] = [];
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const sample = this.mapReplySampleRow(row);
+      const reply = sample.finalReply.trim();
+      const command = reply.replace(/^(?:@\S+\s+)+/, "").toLowerCase();
+      if (!reply || prefixes.some(p => p && (command === p ||
+          (command.startsWith(p) && /[\s:：]/.test(command[p.length]))))) continue;
+      if (sample.draftId || sample.aiDraft) {
+        if (!isEditedReplySample(sample, opts.aiTagText)) continue;
+      } else if (isCopilot(sample.sourceMessageId ?? "", reply, Date.parse(sample.createdAt))) {
+        // Also protect old history imports that had no explicit authorship field.
+        continue;
+      }
+      const key = normalizeReplyText(reply, opts.aiTagText);
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      picked.push(sample);
+      if (picked.length >= limit) break;
+    }
+    return picked;
   }
 
   listReplySamples(opts: { limit?: number; contactName?: string } = {}): ReplySampleRecord[] {
@@ -2246,92 +2368,26 @@ export class Storage {
     return rows.map((r) => this.mapReplySampleRow(r));
   }
 
-  findReplySamplesForContext(opts: {
-    chatId?: string;
-    contactName?: string;
-    chatType?: CopilotChatType;
-    limit?: number;
-    commandPrefix?: string;
-  }): ReplySampleRecord[] {
-    const limit = Math.max(1, Math.min(opts.limit ?? 4, 10));
-    const cmdPrefix = (opts.commandPrefix ?? "/ai").trim().toLowerCase();
-    const picked: ReplySampleRecord[] = [];
-    const seen = new Set<number>();
-    const seenReplyText = new Set<string>();
-
-    const isCommandNoise = (reply: string): boolean => {
-      const clean = reply.trim().toLowerCase();
-      if (!clean) return true;
-      if (cmdPrefix && (clean === cmdPrefix || clean.startsWith(`${cmdPrefix} `) || clean.startsWith(`${cmdPrefix}\n`))) {
-        return true;
-      }
-      return false;
-    };
-
-    const pushRows = (rows: Array<Record<string, unknown>>, cap = limit) => {
-      for (const r of rows) {
-        const mapped = this.mapReplySampleRow(r);
-        if (seen.has(mapped.id)) continue;
-        if (isCommandNoise(mapped.finalReply)) continue;
-        const replyNorm = mapped.finalReply.replace(/\s+/g, " ").trim().toLowerCase();
-        if (seenReplyText.has(replyNorm)) continue;
-        seen.add(mapped.id);
-        seenReplyText.add(replyNorm);
-        picked.push(mapped);
-        if (picked.length >= cap) break;
-      }
-    };
-
-    if (opts.chatId?.trim()) {
-      pushRows(
-        this.db
-          .prepare(
-            "SELECT * FROM reply_samples WHERE chat_id = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
-          )
-          .all(opts.chatId.trim(), limit * 2) as Array<Record<string, unknown>>,
-      );
-    }
-    if (picked.length < limit && opts.contactName?.trim()) {
-      pushRows(
-        this.db
-          .prepare(
-            "SELECT * FROM reply_samples WHERE contact_name = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
-          )
-          .all(opts.contactName.trim(), limit * 2) as Array<Record<string, unknown>>,
-      );
-    }
-
-    // Once we already have >= 2 direct samples for this exact chat/contact, avoid polluting
-    // with samples from unrelated groups/contacts (prevents cross-chat name/link leakage).
-    if (picked.length >= 2) {
-      return picked.slice(0, limit);
-    }
-
-    const fallbackCap = Math.min(limit, 3);
-    if (picked.length < fallbackCap && opts.chatType) {
-      pushRows(
-        this.db
-          .prepare(
-            "SELECT * FROM reply_samples WHERE chat_type = ? ORDER BY was_edited DESC, id DESC LIMIT ?",
-          )
-          .all(opts.chatType, fallbackCap * 3) as Array<Record<string, unknown>>,
-        fallbackCap,
-      );
-    }
-    if (picked.length < fallbackCap) {
-      pushRows(
-        this.db
-          .prepare("SELECT * FROM reply_samples ORDER BY was_edited DESC, id DESC LIMIT ?")
-          .all(fallbackCap * 3) as Array<Record<string, unknown>>,
-        fallbackCap,
-      );
-    }
-    return picked;
+  findReplySamplesForContext(opts: ReplySampleQuery): ReplySampleRecord[] {
+    const samples = this.listReplySamplesForChat({ ...opts, limit: 60 });
+    return selectReplyExamples(samples, opts.limit ?? 4);
   }
 
   deleteReplySample(id: number): boolean {
-    const res = this.db.prepare("DELETE FROM reply_samples WHERE id = ?").run(id);
-    return Number(res.changes ?? 0) > 0;
+    return this.transaction(() => {
+      const row = this.db.prepare("SELECT chat_id, contact_name FROM reply_samples WHERE id = ?").get(id);
+      if (!row) return false;
+      this.db.prepare(`
+        UPDATE contact_profiles SET sample_count = MAX(0, sample_count - 1)
+        WHERE chat_id = ? AND (chat_id <> '' OR contact_name = ?)
+      `).run(String(row.chat_id), String(row.contact_name));
+      // Keep only the ID so the next overlapping history scan cannot undo a deletion.
+      this.db.prepare(`
+        INSERT OR IGNORE INTO deleted_reply_sources(source_message_id)
+        SELECT source_message_id FROM reply_samples WHERE id = ? AND source_message_id <> ''
+      `).run(id);
+      return Number(this.db.prepare("DELETE FROM reply_samples WHERE id = ?").run(id).changes) > 0;
+    });
   }
 
   // ---- Contact Profiles ----
@@ -2384,7 +2440,9 @@ export class Storage {
       const blankChat = this.db
         .prepare("SELECT * FROM contact_profiles WHERE chat_id = '' AND contact_name = ? LIMIT 1")
         .get(contactName) as Record<string, unknown> | undefined;
-      if (blankChat) return { row: blankChat, adoptedChatId: chatId };
+      if (blankChat && (!openId || !blankChat.open_id || blankChat.open_id === openId)) {
+        return { row: blankChat, adoptedChatId: chatId };
+      }
 
       if (openId) {
         const byOpen = this.db
@@ -2723,7 +2781,12 @@ export class Storage {
       : byOpenRow
         ? this.mapContactProfileRow(byOpenRow)
         : null;
-    const byName = byNameRow ? this.mapContactProfileRow(byNameRow) : null;
+    // A display name is not an identity. Keep manually entered, unbound profiles
+    // available without mixing the tone/notes of two people with the same name.
+    const byName = byNameRow &&
+      (!chatId || !byNameRow.chat_id || byNameRow.chat_id === chatId) &&
+      (!openId || !byNameRow.open_id || byNameRow.open_id === openId)
+      ? this.mapContactProfileRow(byNameRow) : null;
 
     if (primary && byName && primary.id !== byName.id) {
       return {
@@ -2768,7 +2831,7 @@ export class Storage {
           "SELECT * FROM contact_profiles WHERE chat_type = 'p2p' AND contact_name = ? ORDER BY updated_at DESC LIMIT 1",
         )
         .get(senderName) as Record<string, unknown> | undefined;
-      if (byName) return this.mapContactProfileRow(byName);
+      if (byName && (!senderId || !byName.open_id)) return this.mapContactProfileRow(byName);
     }
     return null;
   }
@@ -2916,6 +2979,7 @@ export class Storage {
         next.updatedAt,
         id,
       );
+    if (!cur.autoDistillEnabled && next.autoDistillEnabled) this.resumeChatLearning(next.chatId);
     return next;
   }
 

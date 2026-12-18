@@ -1,3 +1,5 @@
+import type { ReplySampleRecord } from "./schemas.js";
+
 export const DEFAULT_AI_GENERATED_TAG = "[AI 生成]";
 
 function escapeRegExp(s: string): string {
@@ -47,4 +49,18 @@ export function stripAiGeneratedTag(text: string, tagText?: string): string {
     }
   }
   return out;
+}
+
+/** A marker, spacing or punctuation change alone does not establish authorship. */
+export function normalizeReplyText(text: string, aiTagText?: string): string {
+  return stripAiGeneratedTag(text, aiTagText).normalize("NFKC").toLowerCase().replace(/[\s\p{P}\p{Cf}]/gu, "");
+}
+
+export function isEditedReplySample(
+  sample: Pick<ReplySampleRecord, "aiDraft" | "finalReply" | "wasEdited">,
+  aiTagText?: string,
+): boolean {
+  if (!sample.wasEdited) return false;
+  const reply = normalizeReplyText(sample.finalReply, aiTagText);
+  return reply.length > 0 && reply !== normalizeReplyText(sample.aiDraft, aiTagText);
 }

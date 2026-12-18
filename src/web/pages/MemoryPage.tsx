@@ -46,6 +46,7 @@ import type {
   SafeAppConfig,
   Urgency,
 } from "../../shared/schemas.js";
+import { isEditedReplySample } from "../../shared/replyTag.js";
 import { api } from "../lib/api";
 import { focusSetting } from "../lib/settingsSearch";
 import { Badge, Switch } from "../components/Badge";
@@ -81,6 +82,13 @@ const CATEGORY_META: Record<MemoryCategory, { label: string; badge: string }> = 
   preference: { label: "个人偏好", badge: "live" },
   contact_note: { label: "人物备忘", badge: "standby" },
 };
+
+function SampleSource({ sample, aiTagText }: { sample: ReplySampleRecord; aiTagText?: string }) {
+  if (sample.draftId || sample.aiDraft) {
+    return isEditedReplySample(sample, aiTagText) ? <Badge tone="live">人工改写</Badge> : <Badge>副驾建议 · 仅记录</Badge>;
+  }
+  return <Badge tone="live">{sample.incomingText ? "日常聊天" : "主动发言"}</Badge>;
+}
 
 export function MemoryPage({
   config,
@@ -271,7 +279,8 @@ export function MemoryPage({
     });
   }
   const {
-    enabled: memEnabled = true, learnFromReplies = true, autoExtractCommitments = true, injectIntoDrafts = true, injectIntoTasks = true,
+    enabled: memEnabled = true, learnFromReplies = true, learnFromChat = false,
+    autoExtractCommitments = true, injectIntoDrafts = true, injectIntoTasks = true,
     injectProjectsIntoDrafts = true, autoInvestigateOnDraft = true, morningBriefingEnabled = false,
     morningBriefingTime = "09:30", dailyRecapEnabled = false, dailyRecapTime = "18:30", autoDistillProfiles = false,
     profileDistillTime = "23:00", profileDistillIntervalDays = 5, profileDistillMaxChatsPerRun = 6,
@@ -565,8 +574,8 @@ export function MemoryPage({
       const res = await api.bootstrapMemory();
       onToast(
         res.importedSamples > 0
-          ? `已从历史已发送草稿学习 ${res.importedSamples} 条风格样本，更新 ${res.updatedContacts} 个联系人画像`
-          : "历史已发送草稿均已学习完毕（暂无新增样本）",
+          ? `已导入 ${res.importedSamples} 条已发送记录，更新 ${res.updatedContacts} 个联系人画像`
+          : "暂无可导入的已发送记录",
         "ok",
       );
       await loadData();
@@ -1106,7 +1115,7 @@ export function MemoryPage({
           <dd>{stats?.totalMemories ?? 0}<small>今日 +{stats?.todayMemories ?? 0}</small></dd>
         </div>
         <div>
-          <dt>已学习的回复样本</dt>
+          <dt>已保存的回复样本</dt>
           <dd>{stats?.totalSamples ?? 0}<small>今日 +{stats?.todaySamples ?? 0}</small></dd>
         </div>
         <div>
@@ -2421,7 +2430,7 @@ export function MemoryPage({
                           )}
                           {c.relationship && <Badge tone="standby">手工:{c.relationship}</Badge>}
                           <Badge tone="neutral">{c.sampleCount} 条样本</Badge>
-                          {!c.autoDistillEnabled && <Badge tone="neutral">已停用自动提炼</Badge>}
+                          {!c.autoDistillEnabled && <Badge tone="neutral">已暂停自动更新</Badge>}
                         </div>
                         <div className="flex flex-wrap items-center gap-1.5">
                           <button
@@ -2472,6 +2481,23 @@ export function MemoryPage({
                                   重建
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                disabled={busy !== null}
+                                title="同时控制此会话的定期画像提炼和日常聊天采样"
+                                onClick={() =>
+                                  void handleQuickPatchContact(
+                                    c,
+                                    { autoDistillEnabled: !c.autoDistillEnabled },
+                                    c.autoDistillEnabled
+                                      ? `已暂停「${c.contactName}」的定期提炼和日常聊天采样`
+                                      : `「${c.contactName}」已恢复使用定期提炼和日常聊天采样设置`,
+                                  )
+                                }
+                                className="rounded-lg border border-zinc-200 px-2 py-1 text-[11px] text-zinc-600 hover:bg-zinc-100 disabled:opacity-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                              >
+                                {c.autoDistillEnabled ? "暂停自动更新" : "恢复自动更新"}
+                              </button>
                             </>
                           )}
                           <button
@@ -2534,22 +2560,6 @@ export function MemoryPage({
                                 className="text-indigo-600 hover:underline dark:text-indigo-400"
                               >
                                 采纳到手工
-                              </button>
-                              <button
-                                type="button"
-                                disabled={busy !== null}
-                                onClick={() =>
-                                  void handleQuickPatchContact(
-                                    c,
-                                    { autoDistillEnabled: !c.autoDistillEnabled },
-                                    c.autoDistillEnabled
-                                      ? `已关闭「${c.contactName}」的定期自动提炼`
-                                      : `已恢复「${c.contactName}」的定期自动提炼`,
-                                  )
-                                }
-                                className="text-zinc-500 hover:underline dark:text-zinc-400"
-                              >
-                                {c.autoDistillEnabled ? "暂停自动更新" : "恢复自动更新"}
                               </button>
                               <button
                                 type="button"
@@ -3028,8 +3038,32 @@ export function MemoryPage({
                     checked={learnFromReplies}
                     onChange={(e) => editSetting("learnFromReplies", e.target.checked)}
                   />
-                  发送真实飞书回复后，自动沉淀语气样本与联系人画像
+                  启用回复学习，保存通过副驾发送的飞书回复
                 </label>
+                <div data-setting-row className="ml-5 space-y-1.5 rounded-lg bg-zinc-50 p-3 dark:bg-zinc-950/60">
+                  <label className="flex items-center gap-2 font-medium">
+                    <input
+                      type="checkbox"
+                      id="memory-learnFromChat"
+                      aria-describedby="memory-learnFromChat-help"
+                      checked={learnFromChat}
+                      disabled={!learnFromChat && (!memEnabled || !learnFromReplies)}
+                      onChange={(e) => editSetting("learnFromChat", e.target.checked)}
+                    />
+                    从日常飞书聊天学习我的表达
+                  </label>
+                  <div id="memory-learnFromChat-help" className="space-y-1 text-xs leading-relaxed text-zinc-600 dark:text-zinc-400">
+                    {(!memEnabled || !learnFromReplies) && (
+                      <p className="font-medium">需同时开启数字记忆和回复学习才会采集。</p>
+                    )}
+                    <p>
+                      副驾只在原有巡检范围内选取你新发的文字，每个会话每天最多 5 条。跳过已忽略、已排除或暂停自动更新的会话。
+                      回复会保留对应的来信片段，主动发言只保存你的文字。
+                    </p>
+                    <p>样本保存在本机，随备份导出。起草回复或提炼画像时，相关样本可能会发送给你配置的 AI。</p>
+                    <p>关闭后停止采集，已保存的样本可在下方删除。历史聊天抽样单独设置。</p>
+                  </div>
+                </div>
                 <label className="flex items-center gap-2">
                   <input
                     type="checkbox"
@@ -3195,7 +3229,7 @@ export function MemoryPage({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-medium text-indigo-700 hover:bg-indigo-100 disabled:opacity-50 dark:border-indigo-500/30 dark:bg-indigo-500/15 dark:text-indigo-300 dark:hover:bg-indigo-500/25"
                 >
                   <Sparkles className="h-3.5 w-3.5" />
-                  {busy === "bootstrap" ? "导入中..." : "从历史已发送草稿冷启动学习"}
+                  {busy === "bootstrap" ? "导入中..." : "导入已发送的历史草稿"}
                 </button>
                 <button
                   type="submit"
@@ -3312,14 +3346,14 @@ export function MemoryPage({
           {/* Learned Reply Samples List */}
           <div className="rounded-xl border border-zinc-200 bg-white p-5 shadow-xs dark:border-zinc-800 dark:bg-zinc-900">
             <h2 className="text-sm font-semibold">
-              已学习的真实回复样本（共 {samples.length} 条）
+              回复样本与发送记录（当前显示 {samples.length} 条）
             </h2>
             <p className="mt-0.5 text-xs text-zinc-500 dark:text-zinc-400">
-              所有样本仅存于本地 SQLite；如某条不代表你的习惯语气，可随时删掉。
+              起草时只参考同一会话的表达样本。原样发送或仅调整标点、空格的副驾建议会保留记录，不用于模仿。你可以逐条删除。
             </p>
             {samples.length === 0 ? (
               <div className="mt-4 rounded-lg border border-dashed border-zinc-200 py-8 text-center text-xs text-zinc-400 dark:border-zinc-800">
-                暂无回复样本。通过飞书卡片或管理后台发送真实回复后会自动沉淀，或点击上方「从历史已发送草稿冷启动学习」。
+                {debouncedSearch ? "没有匹配的回复样本。" : "暂无回复样本。可开启日常聊天学习，或在「联系人画像」中从指定会话导入历史回复。"}
               </div>
             ) : (
               <div className="mt-3 space-y-2.5">
@@ -3329,10 +3363,10 @@ export function MemoryPage({
                     className="rounded-lg border border-zinc-200 bg-zinc-50/70 p-3 text-xs dark:border-zinc-800 dark:bg-zinc-950/70"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
                         <span className="font-semibold">{s.contactName}</span>
                         <Badge tone="neutral">{s.chatType === "group" ? "群聊" : "单聊"}</Badge>
-                        {s.wasEdited && <Badge tone="live">人工改写样本</Badge>}
+                        <SampleSource sample={s} aiTagText={config?.feishuCopilot.aiGeneratedTagText} />
                       </div>
                       <div className="flex items-center gap-2">
                         <span className="text-[11px] text-zinc-400">
@@ -3356,16 +3390,18 @@ export function MemoryPage({
                         </button>
                       </div>
                     </div>
-                    <div className="mt-2 grid gap-2 md:grid-cols-2">
-                      <div className="rounded bg-white p-2 text-zinc-600 dark:bg-zinc-900 dark:text-zinc-300">
-                        <span className="text-[10px] text-zinc-400">对方来信：</span>
-                        <div>{s.incomingText}</div>
-                      </div>
+                    <div className={`mt-2 grid gap-2 ${s.incomingText ? "md:grid-cols-2" : ""}`}>
+                      {s.incomingText && (
+                        <div className="rounded bg-white p-2 text-zinc-600 dark:bg-zinc-900 dark:text-zinc-300">
+                          <span className="text-[10px] text-zinc-400">对方来信</span>
+                          <div className="whitespace-pre-wrap">{s.incomingText}</div>
+                        </div>
+                      )}
                       <div className="rounded border border-indigo-100 bg-indigo-50/50 p-2 text-zinc-800 dark:border-indigo-500/20 dark:bg-indigo-500/10 dark:text-zinc-100">
                         <span className="text-[10px] text-indigo-600 dark:text-indigo-400">
-                          我的真实回复：
+                          {s.incomingText ? "我的回复" : "我的发言"}
                         </span>
-                        <div>{s.finalReply}</div>
+                        <div className="whitespace-pre-wrap">{s.finalReply}</div>
                       </div>
                     </div>
                   </div>

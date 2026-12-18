@@ -1,5 +1,5 @@
 import type { ReplyHabitGroup, ReplyHabitsSnapshot } from "../../shared/replyHabits.js";
-import { stripAiGeneratedTag } from "../../shared/replyTag.js";
+import { isEditedReplySample, stripAiGeneratedTag } from "../../shared/replyTag.js";
 import type { CopilotDraftRecord } from "../../shared/schemas.js";
 import type { Storage } from "../storage.js";
 
@@ -24,6 +24,10 @@ type Style = {
 };
 type Signal = { draftId: number; at: number; action: Action; group?: Group; style?: Style };
 type History = { events: Signal[]; exempt: Group[]; resetAt: number };
+
+export function isHabitGroupExempt(storage: Store, chatId: string): boolean {
+  return history(storage, Date.now()).exempt.some(group => group.chatId === chatId);
+}
 
 // No historical import. "dismissed" in older draft rows also includes silent AI filtering.
 function history(storage: Store, now: number): History {
@@ -98,7 +102,10 @@ export function recordReplyHabit(
     const suggestion = action === "send"
       ? stripAiGeneratedTag(options.suggested ?? draft.suggestedReply, options.aiTag)
       : "";
-    signal.style = styleOf(text, suggestion);
+    // Accepted suggestions count as sends, but their wording isn't evidence of human style.
+    if (isEditedReplySample({
+      aiDraft: options.suggested ?? draft.suggestedReply, finalReply: text, wasEdited: true,
+    }, options.aiTag)) signal.style = styleOf(text, suggestion);
   }
   const events = prior ? data.events.filter(e => e !== prior) : data.events;
   events.push(signal);
@@ -118,7 +125,7 @@ export function resetReplyHabits(storage: Store): void {
   storage.setKv(KEY, { events: [], exempt: history(storage, now).exempt, resetAt: now });
 }
 
-export function setHabitGroupExempt(storage: Store, chatId: string, exempt: boolean): void {
+export function setHabitGroupExempt(storage: Store & Pick<Storage, "resumeChatLearning">, chatId: string, exempt: boolean): void {
   const data = history(storage, Date.now());
   if (data.exempt.some(group => group.chatId === chatId) === exempt) return;
   const next = data.exempt.filter(group => group.chatId !== chatId);
@@ -127,6 +134,7 @@ export function setHabitGroupExempt(storage: Store, chatId: string, exempt: bool
     if (!label) throw new Error("该群的学习记录已过期，请刷新后重试。");
     next.push(label);
   }
+  if (!exempt) storage.resumeChatLearning(chatId);
   storage.setKv(KEY, { ...data, exempt: next });
 }
 
@@ -164,7 +172,7 @@ export function getReplyHabits(storage: Store, enabled: boolean, nowMs = Date.no
   let edited = 0;
   for (const event of events) {
     counts[event.action]++;
-    if (event.style) {
+    if (event.style && !(event.action === "send" && event.style.edit === "none")) {
       styles.push(event.style);
       if (event.style.edit !== "none") edited++;
     }

@@ -83,12 +83,12 @@ describe("reply habits through the scanner and local API", () => {
   }
 
   it("learns only delivered edits and actual replies, then removes an undone reply from subsequent prompts", async () => {
-    for (let i = 0; i < 4; i++) {
+    for (let i = 0; i < 5; i++) {
       const draft = await incoming("dm");
       await action(draft, "send", { replyText: i === 0 ? suggestion : "明白", expectedDelivery: "send" });
     }
-    expect(rt.feishuUser.replyMessageAsUser).toHaveBeenCalledTimes(4);
-    expect(await habits()).toMatchObject({ sent: 4, edited: 3, styleSamples: 4, preferences: [] });
+    expect(rt.feishuUser.replyMessageAsUser).toHaveBeenCalledTimes(5);
+    expect(await habits()).toMatchObject({ sent: 5, edited: 4, styleSamples: 4, preferences: [] });
     const observed = await incoming("dm");
     expect(lastContext()).not.toContain("近 30 天的回复习惯");
     const createdAtMs = Date.now() - 1_000;
@@ -99,7 +99,7 @@ describe("reply habits through the scanner and local API", () => {
     expect((await scan()).resolvedByReply).toBe(1);
     expect((await scan()).resolvedByReply).toBe(0);
     const learned = await habits();
-    expect(learned).toMatchObject({ total: 5, replied: 1, sent: 4, styleSamples: 5 });
+    expect(learned).toMatchObject({ total: 6, replied: 1, sent: 5, styleSamples: 5 });
     expect(learned.preferences[0]).toContain("缩短");
     expect(JSON.stringify(learned)).not.toMatch(/妥了|明白|测试标记|进展如何/);
     await incoming("dm");
@@ -107,10 +107,10 @@ describe("reply habits through the scanner and local API", () => {
     await setLearning(false);
     await action(await incoming("dm"), "send", { replyText: "已核实", expectedDelivery: "send" });
     expect(lastContext()).not.toContain(learned.preferences[0]);
-    expect(await habits()).toMatchObject({ enabled: false, total: 5 });
+    expect(await habits()).toMatchObject({ enabled: false, total: 6 });
     await setLearning(true);
     await action(observed, "resolution", { resolved: false });
-    expect(await habits()).toMatchObject({ total: 4, replied: 0, preferences: [] });
+    expect(await habits()).toMatchObject({ total: 5, replied: 0, preferences: [] });
     await incoming("dm");
     expect(lastContext()).not.toContain(learned.preferences[0]);
   });
