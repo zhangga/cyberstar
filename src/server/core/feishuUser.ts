@@ -451,6 +451,10 @@ const RAW_HTTP_URL_RE =
   /https?:\/\/[^\s<>"'{}|\\^`\u3000-\u303f\u4e00-\u9fff\uff00-\uffef]+/gi;
 const MARKDOWN_LINK_RE = /\[([^\]\r\n]{1,120})\]\((https?:\/\/[^\s)]+)\)/gi;
 
+export function stripHttpUrls(text: string): string {
+  return text.replace(RAW_HTTP_URL_RE, " ");
+}
+
 /**
  * Normalize and validate an extracted HTTP(S) URL, stripping trailing punctuation
  * while preserving balanced parentheses (e.g. Wikipedia or doc anchor URLs).

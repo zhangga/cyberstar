@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Blocks, Bot, Brain, History, House, Menu, Moon, PanelLeftClose,
+  Blocks, Bot, Brain, History, House, Menu, Moon, PanelLeftClose, Radar,
   PanelLeftOpen, Search, Settings2, ShieldCheck, Sun, SquareTerminal, X, ArrowUpRight, Star,
 } from "lucide-react";
 import type { ExtensionConfig, UiMode } from "../../shared/schemas.js";
@@ -8,11 +8,12 @@ import type { Workbench } from "../../shared/workbench.js";
 import { BrandIcon } from "./BrandIcon";
 import { searchSettings } from "../lib/settingsSearch";
 
-export type NavTab = "overview" | "copilot" | "ai-commands" | "memory" | "plugins" | "rules" | "settings" | "history";
+export type NavTab = "overview" | "copilot" | "ai-commands" | "memory" | "matters" | "plugins" | "rules" | "settings" | "history";
 
 const navItems = [
   ["overview", "工作台", House],
   ["copilot", "飞书副驾", Bot],
+  ["matters", "事项托管", Radar],
   ["memory", "数字记忆", Brain],
   ["ai-commands", "AI 任务", SquareTerminal],
   ["plugins", "插件中心", Blocks],
@@ -21,6 +22,7 @@ const navItems = [
   ["settings", "设置", Settings2],
 ] as const;
 const shortcuts = [
+  ["新建托管事项", "/matters#new"], ["我在等谁", "/memory#commitments-theirs"], ["谁在等我", "/memory#commitments-mine"],
   ["新建记忆或待办", "/memory#add"], ["术语库", "/memory#terms"], ["查看承诺", "/memory#commitments"], ["联系人画像", "/memory#contacts"],
   ["记忆与回复策略", "/memory#samples"], ["巡检策略", "/copilot#strategy"],
   ["AI 能力与提示词", "/copilot#capabilities"], ["授权与发送通道", "/copilot#channels"],
@@ -61,6 +63,7 @@ export function Sidebar({ activeTab, onNavigate, uiMode, extensions, platform, v
   const developer = uiMode === "developer";
   const items = navItems.filter(([id]) => developer || id !== "ai-commands");
   const counts: Partial<Record<NavTab, number>> = {
+    matters: work?.matters?.attention,
     copilot: work?.counts.reply, memory: work?.counts.task, "ai-commands": work?.counts.command,
     plugins: extensions?.bytedance ? work?.counts.proposal : 0,
   };

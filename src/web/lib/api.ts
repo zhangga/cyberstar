@@ -61,7 +61,7 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(url: string, init?: RequestInit): Promise<T> {
+export async function request<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -411,6 +411,7 @@ export const api = {
   listMemories: (
     params: {
       dueBucket?: import("../../shared/workbench.js").DueBucket;
+      direction?: MemoryRecord["direction"];
       focusId?: number;
       todayOnly?: boolean;
       category?: string;
@@ -425,12 +426,13 @@ export const api = {
     if (params.todayOnly) q.set("todayOnly", "1");
     if (params.category && params.category !== "all") q.set("category", params.category);
     if (params.dueBucket) q.set("dueBucket", params.dueBucket);
+    if (params.direction) q.set("direction", params.direction);
     if (params.status && params.status !== "all") q.set("status", params.status);
     if (params.search?.trim()) q.set("search", params.search.trim());
     if (params.contactName?.trim()) q.set("contactName", params.contactName.trim());
     if (params.focusId) q.set("focusId", String(params.focusId));
     if (params.limit) q.set("limit", String(params.limit));
-    return request<{ items: MemoryRecord[]; stats: MemoryStats; helpedIds: number[] }>(
+    return request<{ items: MemoryRecord[]; stats: MemoryStats; helpedIds: number[]; inactiveRuleIds: number[] }>(
       `/api/memory/items?${q.toString()}`,
       { signal: opts?.signal },
     );
@@ -441,6 +443,7 @@ export const api = {
     }),
   createMemory: (payload: {
     category: MemoryCategory;
+    direction?: MemoryRecord["direction"];
     title: string;
     content?: string;
     contactName?: string;
@@ -458,6 +461,8 @@ export const api = {
     patch: Partial<{
       expectedUpdatedAt: string;
       category: MemoryCategory;
+      direction: MemoryRecord["direction"];
+      delivery: null;
       title: string;
       content: string;
       contactName: string;

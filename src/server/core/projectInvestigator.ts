@@ -14,6 +14,7 @@ import type {
 import type { ConfigManager } from "../config.js";
 import type { Storage } from "../storage.js";
 import type { LocalProjectIndex } from "./projectIndex.js";
+import { lookupHint } from "./projectRules.js";
 import { asksForProjectLookup, CLARIFICATION_POLICY, isUncertainOrFillerReply } from "./replyPolicy.js";
 import {
   assertSafeWindowsCmdArgs,
@@ -310,8 +311,9 @@ export class ProjectInvestigator {
   }): LocalProjectRecord[] {
     const excluded = new Set(input.excludeProjectIds ?? []);
     if (input.projectIds && input.projectIds.length > 0) {
+      const candidates = this.projectIndex.candidatesForMessage(input.question);
       return input.projectIds
-        .map((id) => this.storage.getLocalProject(id))
+        .map((id) => candidates.find(p => p.id === id && !excluded.has(id)))
         .filter((p): p is LocalProjectRecord => Boolean(p))
         .slice(0, 4);
     }
@@ -355,6 +357,7 @@ export class ProjectInvestigator {
       return [
         `### 工程名：${p.name}`,
         `本地路径：${p.rootPath}`,
+        lookupHint(p),
         metaLine ? `元信息：${metaLine}` : "",
         p.description ? `简介：${p.description}` : "",
         agentsGuide

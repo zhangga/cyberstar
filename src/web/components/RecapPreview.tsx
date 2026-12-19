@@ -1,7 +1,7 @@
 import { useId, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ChartNoAxesCombined, RefreshCw, Send, X } from "lucide-react";
-import { getCommitmentTiming } from "../../shared/commitments.js";
+import { commitmentCardTitle, getCommitmentTiming } from "../../shared/commitments.js";
 import type { MemoryRecapPayload, SafeAppConfig } from "../../shared/schemas.js";
 import { recapTrendRows, type ValueReport } from "../../shared/valueReport.js";
 import { api } from "../lib/api";
@@ -52,7 +52,7 @@ function ValuePreview({ report }: { report: ValueReport }) {
   </section>;
 }
 
-function RecapContent({ recap }: { recap: MemoryRecapPayload }) {
+function RecapContent({ recap, group }: { recap: MemoryRecapPayload; group: boolean }) {
   const tasks = recap.openCommitments.slice(0, 10);
   const total = recap.totalOpenCommitments ?? recap.openCommitments.length;
   const date = new Date(recap.dateLabel + "T12:00:00");
@@ -65,7 +65,7 @@ function RecapContent({ recap }: { recap: MemoryRecapPayload }) {
     <section className="space-y-2 border-t border-[var(--line)] pt-3">
       <h3 className="font-semibold">卡片中的承诺与待办（共 {total} 项）</h3>
       {tasks.length ? <ol className="list-inside list-decimal space-y-1">{tasks.map((task, i) => <li key={task.id}>
-        {task.title}{task.contactName && "（" + task.contactName + "）"}
+        {commitmentCardTitle(task, group)}
         {i < 6 && <span className="ml-2 text-xs text-[var(--soft)]">
           {task.dueText && getCommitmentTiming(task, date).label}
           {recap.helpedIds?.includes(task.id) && " 「差点忘了」已记录"}
@@ -146,7 +146,7 @@ export function RecapPreview({ config, onToast }: {
           <button type="button" className="icon-button ml-auto" disabled={sending} onClick={close} aria-label="关闭复盘预览"><X /></button>
         </header>
         <div className="overflow-y-auto overscroll-contain p-4 sm:px-6">
-          {recap ? <RecapContent recap={recap} /> : error
+          {recap ? <RecapContent recap={recap} group={group} /> : error
             ? <button type="button" className="secondary-action" onClick={preview}><RefreshCw />重试</button>
             : <p role="status" className="py-6 text-sm text-[var(--soft)]">正在整理今日复盘…</p>}
         </div>

@@ -13,7 +13,9 @@ import type {
 import { currentPlatformName } from "../core/plugin.js";
 import { FeishuConfigSchema, MemoryCategorySchema, replyHabitLearningEnabled } from "../../shared/schemas.js";
 import { parseAiCommandText } from "../core/aiCommandRunner.js";
+import { resolveRuleTarget } from "../core/projectRules.js";
 import { normalizeCommitmentDueText } from "../../shared/commitments.js";
+import { registerMatterRoutes } from "./matters.js";
 import { getReplyHabits, resetReplyHabits, setHabitGroupExempt } from "../core/replyHabits.js";
 import { FeishuClient } from "../core/feishu.js";
 import { escapeHtml } from "../core/security.js";
@@ -159,12 +161,14 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     await next();
   });
 
+  registerMatterRoutes(app, rt);
   app.get("/api/workbench", (c) => {
     const { auth, webSender, lastScanAt, focus, wsState } = rt.copilot.getStatus("");
     const channel = rt.copilot.resolveDeliveryChannel();
     const { ui, extensions } = rt.configManager.config;
     return c.json({
       ...rt.storage.getWorkbench(ui.mode === "developer", new Date(), extensions.bytedance),
+      matters: rt.storage.matters.summary(),
       valueReport: rt.storage.activity.report(),
       account: { name: auth.userName, valid: auth.authorized && auth.tokenValid, missing: auth.missingScopes.length },
       scan: { last: lastScanAt, muted: Boolean(focus?.active), connection: wsState },
@@ -1291,7 +1295,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
   app.get("/api/memory/items", (c) => {
     const limit = Number.parseInt(c.req.query("limit") ?? "80", 10);
     const due = c.req.query("dueBucket");
+    const direction = c.req.query("direction");
     const items = rt.storage.listMemories({
+      direction: direction === "mine" || direction === "theirs" ? direction : undefined,
       dueBucket: due === "overdue" || due === "today" || due === "tomorrow" || due === "later" || due === "unscheduled" ? due : undefined,
       todayOnly: c.req.query("todayOnly") === "1",
       focusId: Number(c.req.query("focusId")),
@@ -1302,8 +1308,11 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       search: c.req.query("search"),
       limit: Number.isFinite(limit) ? limit : 80,
     });
+    const rules = items.filter(m => m.category === "project_rule" && m.status === "open");
+    const projects = rules.length ? rt.storage.listLocalProjects() : [];
     return c.json({
       items,
+      inactiveRuleIds: rules.filter(r => !rt.configManager.config.memory.enabled || !resolveRuleTarget(projects, r.content)).map(r => r.id),
       helpedIds: rt.storage.activity.helpedIds(items.filter(m => m.category === "commitment").map(m => m.id)),
       stats: rt.storage.getMemoryStats(),
     });
@@ -1315,7 +1324,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     const parsed = parseAiCommandText(text, rt.configManager.config.aiCommand.prefix);
     const instruction = parsed.matched ? parsed.instruction : text;
     const knowledge = rt.memory.runKnowledgeCommand(instruction, { dryRun: Boolean(body?.dryRun), allowDefinition: true });
-    if (!knowledge) return c.json({ ok: false, error: "请用「记住」「查询」「更新」或「忘记」开头，后面加冒号和术语。" }, 400);
+    if (!knowledge) return c.json({ ok: false, error: "请用「记住：」开头，或用「查询」「更新」「忘记」管理术语。" }, 400);
     return c.json({ ok: true, knowledge });
   });
 
@@ -1323,6 +1332,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
     try {
       const body = (await c.req.json()) as {
         category?: string;
+        direction?: string;
         title?: string;
         content?: string;
         contactName?: string;
@@ -1337,6 +1347,9 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
         return c.json({ ok: false, error: "记忆标题不能为空" }, 400);
       }
       const category = MemoryCategorySchema.catch("fact").parse(body.category);
+      if (body.direction !== undefined && body.direction !== "mine" && body.direction !== "theirs") {
+        return c.json({ error: "请选择承诺方向" }, 400);
+      }
       const importance =
         body.importance === "high" || body.importance === "normal" || body.importance === "low"
           ? body.importance
@@ -1344,6 +1357,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
 
       const item = rt.storage.insertMemory({
         category,
+        ...(category === "commitment" && body.direction === "theirs" ? { direction: "theirs" as const } : {}),
         title,
         content: body.content ?? "",
         contactName: body.contactName ?? "",
@@ -1375,11 +1389,19 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       const body = (await c.req.json()) as Record<string, unknown>;
       const existing = rt.storage.getMemory(id);
       if (body.expectedUpdatedAt !== undefined && existing?.updatedAt !== body.expectedUpdatedAt) {
-        return c.json({ error: existing?.category === "term" ? "术语已更新，请重新打开编辑。" : "待办已更新，请刷新后重试" }, 409);
+        return c.json({ error: existing?.category === "commitment" ? "待办已更新，请刷新后重试" : "记忆已更新，请重新打开编辑。" }, 409);
       }
       const patch: Parameters<typeof rt.storage.updateMemory>[1] = {};
       const category = MemoryCategorySchema.safeParse(body.category);
       if (category.success) patch.category = category.data;
+      if (body.direction !== undefined) {
+        if ((patch.category ?? existing?.category) !== "commitment" ||
+            (body.direction !== "mine" && body.direction !== "theirs")) {
+          return c.json({ error: "请选择承诺方向" }, 400);
+        }
+        patch.direction = body.direction;
+      }
+      if (body.delivery === null) patch.delivery = undefined;
       if (typeof body.title === "string") patch.title = body.title;
       if (typeof body.content === "string") patch.content = body.content;
       if (typeof body.contactName === "string") patch.contactName = body.contactName;
@@ -1938,6 +1960,7 @@ export function createApp(rt: CyberStarRuntime, opts: CreateAppOptions = {}): Ho
       includesSecrets: false,
       config: rt.configManager.exportSanitizedConfig(),
       memories: data.memories,
+      matters: data.matters,
       contactProfiles: data.contactProfiles,
       replySamples: data.replySamples,
     };

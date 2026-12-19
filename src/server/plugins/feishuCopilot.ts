@@ -44,10 +44,12 @@ import {
   injectImageDescriptionsIntoText,
   isReadableTextAttachment,
   parseFeishuMessageContent,
+  stripHttpUrls,
   type FeishuMessageFileRef,
   type FeishuMessageImageRef,
   type FeishuMessageLinkRef,
   type FeishuMessageMention,
+  type FeishuUserChatItem,
   type FeishuUserClient,
   type FeishuUserMessageItem,
 } from "../core/feishuUser.js";
@@ -58,6 +60,7 @@ import {
 import { planDraftRefineAction } from "../core/draftRefineHelper.js";
 import {
   assertLinkContextCurrent,
+  canReadPublicly,
   formatResolvedLinksPromptBlock,
   selectAutoResolvableLinks,
   selectManualResolvableLinks,
@@ -85,10 +88,11 @@ import { shouldQueueNotification } from "../core/notificationPolicy.js";
 import { forgetReplyHabit, getReplyHabits, recordReplyHabit, shouldDigestByHabit } from "../core/replyHabits.js";
 import { chatLearningEnabled, replyHabitLearningEnabled } from "../../shared/schemas.js";
 import { learnFromChat } from "../core/chatLearning.js";
+import { redactSecrets } from "../core/security.js";
 
 const AI_COMMAND_BASELINE_KV = "ai_command_baseline_ms";
 const KNOWLEDGE_MESSAGES_KV = "knowledge_command_message_ids";
-const KNOWLEDGE_CARD_TITLE = "数字记忆 · 术语库";
+const KNOWLEDGE_CARD_PREFIX = "数字记忆 · ";
 const REACTION_RECALL_BASELINE_KV = "copilot_reaction_recall_baseline_ms";
 
 // An explicit blank means the user cleared the editor. Only absent inputs may use the suggestion.
@@ -122,7 +126,8 @@ function formatAutoInvestigation(inv: ProjectInvestigationResult): string {
 }
 
 function shouldAutoInvestigateQuestion(text: string, excludeFileNames: string[] = []): boolean {
-  let clean = text
+  // A query string, a GitHub hostname or a mixed-case handle is not a code question.
+  let clean = stripHttpUrls(text)
     // Strip read-only chat attachment excerpt blocks so script attachments don't trigger false repo lookups
     .replace(/\[文件内容摘要（[\s\S]*?\]/g, " ")
     .replace(/\[文件\]\s*\S+/g, " ");
@@ -784,16 +789,64 @@ export class FeishuCopilotPlugin extends BasePlugin {
     };
   }
 
+  private async incomingLinkContext(input: {
+    messages: FeishuUserMessageItem[];
+    quoted?: FeishuUserMessageItem | null;
+    enrichedById: ReadonlyMap<string, FeishuUserMessageItem>;
+    chatName: string;
+    senderName: string;
+    auto: boolean;
+  }) {
+    const { feishuCopilot: cfg, extensions } = this.configManager.config;
+    // Use original text plus structured links from expanded forwards. Do not
+    // visit URLs discovered in screenshots, file excerpts or nearby history.
+    const sources = input.quoted ? [...input.messages, input.quoted] : input.messages;
+    const text = sources.map(m => m.text).join("\n");
+    const refs = sources.flatMap(m => input.enrichedById.get(m.messageId)?.links ?? m.links ?? []);
+    const { hits } = this.buildCachedLinkContext(text, refs);
+    let failure = "";
+    if (input.auto && cfg.enableLinkResolution && cfg.autoResolveInternalLinks && this.linkResolver) {
+      const targets = selectAutoResolvableLinks(
+        this.collectMessageLinks(text, refs), cfg.linkResolverDomains, 2, extensions, "directed",
+      ).filter(link => !hits.some(hit => hit.normalizedUrl === link.normalizedUrl));
+      if (targets.length) {
+        try {
+          const batch = await this.linkResolver.resolveLinks({
+            links: targets, chatName: input.chatName, senderName: input.senderName, messageSnippet: text,
+          });
+          hits.push(...batch.results.filter(r => r.ok));
+          if (batch.failedCount) {
+            const failed = batch.results.find(r => !r.ok);
+            failure = failed?.engine === "web" ? failed.error || "未读到公开正文" : "请检查访问权限或本地 Agent";
+          }
+        } catch {
+          failure = "读取失败，可手动重试";
+        }
+        assertLinkContextCurrent(extensions, this.configManager.config.extensions);
+      }
+    }
+    const tag = hits.every(r => r.cached) ? "（缓存）" : "";
+    const suffix = (hits.length ? ` · 🔗 已解析 ${hits.length} 个链接${tag}` : "") +
+      (failure ? ` · ⚠️ 链接暂未解析（${failure}）` : "");
+    return {
+      promptBlock: [
+        formatResolvedLinksPromptBlock(hits),
+        failure && "有链接未读到正文。只依据已核实的信息回复，不能按网址或之前的话题猜测内容。",
+      ].filter(Boolean).join("\n"),
+      suffix,
+      extensions: hits.length ? extensions : undefined,
+    };
+  }
+
   private maybeScheduleAutoLinkResolution(
     draft: CopilotDraftRecord,
-    opts: { highSignal: boolean; dryRun?: boolean; extraLinks?: FeishuMessageLinkRef[] },
+    opts: { dryRun?: boolean; extraLinks?: FeishuMessageLinkRef[] },
   ): void {
     const cfg = this.configManager.config.feishuCopilot;
     if (
       !this.linkResolver ||
       !cfg.enableLinkResolution ||
       !cfg.autoResolveInternalLinks ||
-      !opts.highSignal ||
       opts.dryRun ||
       draft.status !== "pending" ||
       this.activeLinkJobs.has(draft.id)
@@ -1305,7 +1358,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
   private isKnowledgeHistory(message: FeishuUserMessageItem, seen: string[]): boolean {
     if (seen.includes(message.messageId)) return true;
-    if (message.msgType === "interactive" && message.text.includes(KNOWLEDGE_CARD_TITLE)) return true;
+    if (message.msgType === "interactive" && message.text.includes(KNOWLEDGE_CARD_PREFIX)) return true;
     const parsed = parseAiCommandText(message.text, this.configManager.config.aiCommand.prefix);
     return Boolean(parseKnowledgeCommand(parsed.matched ? parsed.instruction : message.text));
   }
@@ -1324,8 +1377,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
     // Finish both synchronous writes before yielding to the other delivery channel.
     this.storage.setKv(KNOWLEDGE_MESSAGES_KV, [...seen.slice(-1023), messageId]);
     try {
+      const category = result.item?.category;
+      const label = !category || result.items?.some(m => m.category !== category) ? "记忆管理"
+        : category === "term" ? "术语库" : category === "project_rule" ? "工程定位规则"
+        : category === "fact" ? "项目事实" : "个人偏好";
       const cardId = await this.feishu.sendCard({
-        header: { title: { tag: "plain_text", content: KNOWLEDGE_CARD_TITLE } },
+        header: { title: { tag: "plain_text", content: KNOWLEDGE_CARD_PREFIX + label } },
         elements: [{ tag: "div", text: { tag: "plain_text", content: result.message } }],
       }, { receiveId: owner, receiveIdType: "open_id" });
       if (cardId) {
@@ -1333,7 +1390,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         this.storage.setKv(KNOWLEDGE_MESSAGES_KV, [...latest.slice(-1023), cardId]);
       }
     } catch {
-      console.warn("[CyberStar] 术语库回执未送达，请在数字记忆中查看结果。");
+      console.warn("[CyberStar] 记忆回执未送达，请在数字记忆中查看结果。");
     }
     return true;
   }
@@ -1645,6 +1702,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       const { host, port } = this.configManager.config.server;
       const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
       return { card: { type: "raw", data: FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), {
+        privateTarget: this.configManager.config.feishu.receiveIdType !== "chat_id",
         consoleUrl: `http://${safeHost}:${port}`, trendDays,
       }) } };
     }
@@ -1688,7 +1746,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
               }),
               { consoleUrl, privateTarget: this.configManager.config.feishu.receiveIdType !== "chat_id" },
             )
-          : FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), { consoleUrl, trendDays });
+          : FeishuClient.buildMemoryRecapCard(this.memory.buildDailyRecap(), {
+            consoleUrl, trendDays, privateTarget: this.configManager.config.feishu.receiveIdType !== "chat_id",
+          });
 
       return {
         toast: {
@@ -2140,7 +2200,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         return { toast: { type: "info", content: "该草稿正在解析链接，请稍候片刻..." } };
       }
       const engineSpec = this.linkResolver.getConfiguredEngine();
-      if (!engineSpec) {
+      if (!engineSpec && !draftCardLinks(draft.originalText, this.configManager.config.extensions).links.some(canReadPublicly)) {
         return {
           toast: {
             type: "warning",
@@ -2150,7 +2210,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       }
       const forceRefresh =
         actionValue.forceRefresh === "1" || actionValue.forceRefresh === true;
-      const engineLabel = engineSpec.engine === "agy_cli" ? "Antigravity CLI" : "Codex CLI";
+      const engineLabel = engineSpec?.engine === "agy_cli" ? "Antigravity CLI" : "Codex CLI";
       void this.resolveLinksForDraft(draft.id, {
         mode: "manual",
         forceRefresh,
@@ -2159,7 +2219,9 @@ export class FeishuCopilotPlugin extends BasePlugin {
       return {
         toast: {
           type: "info",
-          content: `🔗 正在通过本地 ${engineLabel} 只读解析链接并更新草稿，完成后自动刷新卡片...`,
+          content: engineSpec
+            ? `🔗 正在通过本地 ${engineLabel} 只读解析链接并更新草稿，完成后自动刷新卡片...`
+            : "🔗 正在读取公开网页，完成后自动刷新卡片...",
         },
       };
     }
@@ -2799,7 +2861,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       return { aiRes: await this.ai.draftFeishuReply(input) };
     }
     const check = {
-      question: context.question,
+      question: [context.question, input.linkContext].filter(Boolean).join("\n\n"),
       chatName: input.chatName,
       senderName: input.senderName,
       memoryContext: input.memoryContext,
@@ -3008,7 +3070,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
 
   /**
    * Resolve links inside a draft (from text, rich-text links, or interactive card buttons/card_link)
-   * using the configured local CLI agent (reusing `/ai` engine by default), then regenerate the
+   * using the configured local CLI agent or anonymous HTTP, then regenerate the
    * draft with grounded document/requirement details and patch the Feishu card in-place.
    */
   async resolveLinksForDraft(
@@ -3172,7 +3234,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
             projectAgentsContext: linkDraftCtx.projectAgentsContext,
             linkContext,
             extraInstruction:
-              "已通过本机只读 Agent 获取了原消息/卡片中链接的真实文档/需求/页面内容（见 <resolved_links_context>）。" +
+              "已只读获取原消息或卡片中链接的内容（见 <resolved_links_context>）。" +
               "请直接结合链接里的真实标题、核心方案、字段或待确认项，更新摘要与回复草稿，给出具体、有针对性的中文回复，不要再笼统地说“我先点开看看”。" +
               (opts.extraInstruction?.trim()
                 ? `\n\n用户补充指示：${opts.extraInstruction.trim()}`
@@ -3733,6 +3795,50 @@ export class FeishuCopilotPlugin extends BasePlugin {
     return this.cachedBotOpenId;
   }
 
+  /** Both trackers consume the same bounded window, before draft, read-state
+   * or urgency filtering. No additional history, AI calls or notifications. */
+  private observeWork(
+    chats: Array<{ chat: FeishuUserChatItem; asc: FeishuUserMessageItem[] }>, selfId: string, botId: string,
+  ): void {
+    const { memory, feishuCopilot: cfg, aiCommand } = this.configManager.config;
+    const current = this.feishuUser.getSafeStatus();
+    if (!memory.enabled || !selfId || !current.authorized || current.openId !== selfId) return;
+    const now = Date.now();
+    const since = now - cfg.lookbackMinutes * 60_000;
+    const observations = chats.flatMap(({ chat, asc }) => {
+      if (!chat.chatId || chat.chatId.startsWith("sim_") ||
+          (chat.chatType === "group" ? !cfg.includeGroups : !cfg.includeP2P) ||
+          cfg.ignoredChatIds.some(id => id.trim() === chat.chatId) || chat.p2pTargetId === selfId) return [];
+      const eligible = asc.filter(m =>
+        !m.deleted && m.messageId && !m.messageId.startsWith("sim_") && m.chatId === chat.chatId &&
+        m.createdAtMs >= since && m.createdAtMs <= now && m.senderId && m.senderId !== botId &&
+        (m.senderType === "user" ? ["text", "post", "file"].includes(m.msgType) :
+          botId && cfg.includeBotMentions && m.mentionedMe && ["app", "bot"].includes(m.senderType) &&
+          ["text", "post", "interactive"].includes(m.msgType)) && m.text.trim() &&
+        (!chat.isMuted || (cfg.scanMutedForMentions && (m.mentionedMe || (cfg.includeMentionAll && m.mentionedAll)))) &&
+        !parseAiCommandText(m.text, aiCommand.prefix).matched && !parseAiCommandText(m.text).matched &&
+        !(m.senderId === selfId && parseKnowledgeCommand(m.text)) && redactSecrets(m.text) === m.text);
+      if (!eligible.length) return [];
+      try {
+        this.memory?.observeIncomingCommitments(chat, eligible.filter(m => m.senderType === "user"), selfId);
+      } catch {
+        console.warn("[CyberStar] 未能更新对方承诺，继续处理消息");
+      }
+      return eligible.map(m => ({
+        messageId: m.messageId, chatId: chat.chatId, chatName: chat.name,
+        senderName: m.senderId === selfId ? "我" : m.senderName || (chat.chatType === "p2p" ? chat.name : "群成员"),
+        text: m.text, at: new Date(m.createdAtMs).toISOString(),
+      }));
+    });
+    if (!observations.length) return;
+    try {
+      const changed = this.storage.matters.observeMessages(observations);
+      if (changed) this.bus.emit({ type: "memory", data: { event: "matters_updated" } });
+    } catch {
+      console.warn("[CyberStar] 未能更新托管事项，继续处理消息");
+    }
+  }
+
   // Use only the current scan. Reading a chat, participating in a thread or sending
   // a command is not sufficient evidence that the specific question was answered.
   private async reconcileReplies(
@@ -4064,6 +4170,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
       throw fatalScopeErr;
     }
 
+    if (!opts.dryRun && !opts.signal?.aborted && auth.openId) this.observeWork(fetchedChats, auth.openId, botOpenId);
     let resolvedByReply = 0;
     for (const { chat, asc } of fetchedChats) {
       if (!opts.dryRun && !opts.signal?.aborted && auth.openId && chatLearningEnabled(this.configManager.config.memory)) {
@@ -4300,14 +4407,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
             recallQuestion,
             new Set([msg.messageId, ...(recallQuotedItem ? [recallQuotedItem.messageId] : [])]),
           );
-          const recallLinks = [
-            ...(enrichedMsg.links ?? []),
-            ...(enrichedQuotedRecall?.links ?? []),
-          ];
           const hostPlatform = formatLocalHostPlatform();
           const selfName = auth.userName || undefined;
 
-          const recallCachedLinks = this.buildCachedLinkContext(recallQuestion, recallLinks);
+          const recallLinks = await this.incomingLinkContext({
+            messages: [msg], quoted: recallQuotedItem, enrichedById: recallEnrichedById, chatName: entry.chat.name,
+            senderName: enrichedMsg.senderName || entry.chat.name, auto: !opts.dryRun && !opts.signal?.aborted,
+          });
           const recallInput = {
             chatName: entry.chat.name,
             chatType: entry.chat.chatType,
@@ -4330,16 +4436,16 @@ export class FeishuCopilotPlugin extends BasePlugin {
             projectAgentsContext: recallCtx.projectAgentsContext,
             calendarContext: calCtx.promptBlock || undefined,
             historyContext: histCtx.promptBlock || undefined,
-            linkContext: recallCachedLinks.promptBlock || undefined,
+            linkContext: recallLinks.promptBlock || undefined,
             enableEmojiReactions: cfg.enableEmojiReactions,
           };
           const drafted = await this.draftIncomingReply(recallInput, {
             question: recallQuestion,
             projects: recallCtx.matchedProjects,
             excludeFileNames: recallExcludeFiles,
-            extensions: recallCachedLinks.extensions,
+            extensions: recallLinks.extensions,
           });
-          assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
+          assertLinkContextCurrent(recallLinks.extensions, this.configManager.config.extensions);
           let aiRes = drafted.aiRes;
           const autoInvTag = drafted.findings ? aiRes.reason : "";
 
@@ -4359,17 +4465,14 @@ export class FeishuCopilotPlugin extends BasePlugin {
               reason: [autoInvTag, usable ? "已按要求补写回复" : "未生成有效回复，已使用兜底文案"].filter(Boolean).join(" · "),
             };
           }
-          assertLinkContextCurrent(recallCachedLinks.extensions, this.configManager.config.extensions);
+          assertLinkContextCurrent(recallLinks.extensions, this.configManager.config.extensions);
           const recallPrefix = `[${recallLabel}·表情捞回] `;
           const projectSuffix = !autoInvTag && recallCtx.projectHint ? ` · ${recallCtx.projectHint}` : "";
           const recallAgentsSuffix = this.formatAgentsGuideSuffix(recallCtx.agentsGuideProjects);
           const calSuffix = calCtx.used ? " · 📅 已结合飞书日程" : "";
           const histSuffix = histCtx.hitCount > 0 ? ` · 🔎 已查历史消息(${histCtx.hitCount}条)` : "";
           const recallImgSuffix = this.formatImageEnrichSuffix(recallImgInfo);
-          const recallLinkSuffix =
-            recallCachedLinks.hits.length > 0
-              ? ` · 🔗 已解析 ${recallCachedLinks.hits.length} 个链接（缓存）`
-              : "";
+          const recallLinkSuffix = recallLinks.suffix;
           const finalReason = `${recallPrefix}${aiRes.reason}${projectSuffix}${recallAgentsSuffix}${calSuffix}${histSuffix}${recallImgSuffix}${recallLinkSuffix}`;
           const nowIso = new Date().toISOString();
 
@@ -4451,11 +4554,6 @@ export class FeishuCopilotPlugin extends BasePlugin {
             type: "copilot",
             data: { event: existing ? "draft_updated" : "draft_created", draft },
           });
-          this.maybeScheduleAutoLinkResolution(draft, {
-            highSignal: true,
-            dryRun: opts.dryRun,
-            extraLinks: recallLinks,
-          });
         }
       }
     }
@@ -4494,8 +4592,10 @@ export class FeishuCopilotPlugin extends BasePlugin {
         // Enrich unread messages, quoted parent message, and recent context media (images & small text files)
         const unreadIdSet = new Set(unreadInChat.map((m) => m.messageId));
         const recentWindow = entry.allRecent.slice(-8);
+        // A single @me in a group must not authorize visiting other senders' links.
+        const directedMessages = hasDirectMention && entry.chat.chatType === "group" ? directMentionMsgs : unreadInChat;
         const quotedParentItem = await this.resolveQuotedParentItem(
-          unreadInChat,
+          directedMessages,
           entry.allRecent,
           entry.chat.chatId,
         );
@@ -4606,11 +4706,11 @@ export class FeishuCopilotPlugin extends BasePlugin {
           unreadQuestion,
           new Set([...unreadIdSet, ...(quotedParentItem ? [quotedParentItem.messageId] : [])]),
         );
-        const unreadLinks = [
-          ...enrichedUnread.flatMap((m) => m.links ?? []),
-          ...(enrichedQuoted?.links ?? []),
-        ];
-        const unreadCachedLinks = this.buildCachedLinkContext(unreadQuestion, unreadLinks);
+        const directed = entry.chat.chatType === "p2p" || hasDirectMention;
+        const unreadLinks = await this.incomingLinkContext({
+          messages: directedMessages, quoted: quotedParentItem, enrichedById, chatName: entry.chat.name,
+          senderName: anchor.senderName || entry.chat.name, auto: directed && !opts.dryRun && !opts.signal?.aborted,
+        });
         const hostPlatform = formatLocalHostPlatform();
         const selfName = auth.userName || undefined;
 
@@ -4633,15 +4733,15 @@ export class FeishuCopilotPlugin extends BasePlugin {
           projectAgentsContext: unreadCtx.projectAgentsContext,
           calendarContext: calCtx.promptBlock || undefined,
           historyContext: histCtx.promptBlock || undefined,
-          linkContext: unreadCachedLinks.promptBlock || undefined,
+          linkContext: unreadLinks.promptBlock || undefined,
           enableEmojiReactions: cfg.enableEmojiReactions,
         }, {
           question: unreadQuestion,
           projects: unreadCtx.matchedProjects,
           excludeFileNames: unreadExcludeFiles,
-          extensions: unreadCachedLinks.extensions,
+          extensions: unreadLinks.extensions,
         });
-        assertLinkContextCurrent(unreadCachedLinks.extensions, this.configManager.config.extensions);
+        assertLinkContextCurrent(unreadLinks.extensions, this.configManager.config.extensions);
         const nowIso = new Date().toISOString();
         // Hard guarantee: @me (and optional @all) are NEVER suppressed by AI or buried in digest queue
         const shouldNotify = isForceMention ? true : aiRes.shouldNotify;
@@ -4684,10 +4784,7 @@ export class FeishuCopilotPlugin extends BasePlugin {
         const calSuffix = calCtx.used ? " · 📅 已结合飞书日程" : "";
         const histSuffix = histCtx.hitCount > 0 ? ` · 🔎 已查历史消息(${histCtx.hitCount}条)` : "";
         const imgSuffix = this.formatImageEnrichSuffix(imgEnrichInfo);
-        const unreadLinkSuffix =
-          unreadCachedLinks.hits.length > 0
-            ? ` · 🔗 已解析 ${unreadCachedLinks.hits.length} 个链接（缓存）`
-            : "";
+        const unreadLinkSuffix = unreadLinks.suffix;
 
         let draft = this.storage.insertCopilotDraft({
           feishuMessageId: anchor.messageId,
@@ -4736,8 +4833,13 @@ export class FeishuCopilotPlugin extends BasePlugin {
           draft.id,
         );
 
-        if (!opts.dryRun && this.memory && draft.urgency === "high" && shouldNotify) {
-          void this.memory.onIncomingImportantDraft(draft).catch(() => {});
+        if (!opts.dryRun && !opts.signal?.aborted && this.memory && draft.urgency === "high" && shouldNotify &&
+            anchor.senderType === "user") {
+          // A combined draft can include build bots or other speakers. Only
+          // attribute requests to the person this reply actually addresses.
+          const originalText = enrichedUnread.filter(m => m.senderType === "user" && m.senderId === anchor.senderId)
+            .slice(-5).map(m => m.text).join("\n");
+          void this.memory.onIncomingImportantDraft({ ...draft, originalText }, { messagesObserved: true }).catch(() => {});
         }
 
         if (shouldNotify && !deferToDigest && !opts.dryRun && this.feishu.canSend()) {
@@ -4755,14 +4857,12 @@ export class FeishuCopilotPlugin extends BasePlugin {
         draftsCreated += 1;
         createdDrafts.push(draft);
         this.bus.emit({ type: "copilot", data: { event: "draft_created", draft } });
-        this.maybeScheduleAutoLinkResolution(draft, {
-          highSignal:
-            shouldNotify &&
-            !deferToDigest &&
-            (entry.chat.chatType === "p2p" || isForceMention || finalUrgency === "high"),
-          dryRun: opts.dryRun,
-          extraLinks: unreadLinks,
-        });
+        if (!directed && shouldNotify && !deferToDigest && (isForceMention || finalUrgency === "high")) {
+          this.maybeScheduleAutoLinkResolution(draft, {
+            dryRun: opts.dryRun,
+            extraLinks: [...enrichedUnread.flatMap(m => m.links ?? []), ...(enrichedQuoted?.links ?? [])],
+          });
+        }
       }
     }
 

@@ -1,7 +1,7 @@
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { CalendarDays, CheckSquare, RefreshCw, Send, Star, Sunrise, X } from "lucide-react";
-import { getCommitmentTiming } from "../../shared/commitments.js";
+import { commitmentCardTitle, getCommitmentTiming } from "../../shared/commitments.js";
 import type { MorningBriefingPayload, SafeAppConfig } from "../../shared/schemas.js";
 import { computeDayFreeBusy } from "../../server/core/calendarHelper.js";
 import { api } from "../lib/api";
@@ -32,6 +32,7 @@ function BriefingContent({ data, group }: { data: MorningBriefingPayload; group:
         {priorities?.focus.length ? <ol className="space-y-2">
           {priorities.focus.map((item, i) => {
             const title = item.kind === "command" ? "AI 任务 #" + item.id :
+              item.waitingForOthers && group ? "承诺 #" + item.id :
               item.kind === "reply" && group ? "飞书回复 #" + item.id : item.title;
             return <li key={item.kind + item.id} className="flex items-baseline gap-2">
               <span className="font-semibold text-blue-600">{i + 1}.</span>
@@ -41,6 +42,10 @@ function BriefingContent({ data, group }: { data: MorningBriefingPayload; group:
           })}
         </ol> : <p className="text-[var(--soft)]">暂时没有需要优先处理的事项。</p>}
       </section>
+      {!group && !!data.matters?.attention && <section className="py-4">
+        <h3 className={heading}>托管事项需关注（{data.matters.attention}）</h3>
+        {data.matters.highlights.map(m => <p key={m.id}>{m.title} · {m.attention}</p>)}
+      </section>}
       <section className="py-4">
         <h3 className={heading}><CalendarDays className="size-4 text-blue-600" />今日飞书日程</h3>
         {events.length ? <ul className="space-y-1.5">{events.map(({ time, summary }, i) =>
@@ -57,7 +62,7 @@ function BriefingContent({ data, group }: { data: MorningBriefingPayload; group:
           {openCommitments.slice(0, 8).map((task, index) => {
             const timing = getCommitmentTiming(task, date);
             return <li key={task.id}>
-              {task.title}{task.contactName && "（" + task.contactName + "）"}
+              {commitmentCardTitle(task, group)}
               {index < 4 && task.dueText && <span className={"ml-2 text-xs " +
                 (timing.bucket === "overdue" ? "text-rose-600" : "text-[var(--soft)]")}>{timing.label}</span>}
             </li>;

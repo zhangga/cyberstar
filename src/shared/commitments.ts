@@ -1,6 +1,24 @@
 import type { MemoryRecord } from "./schemas.js";
 
 export type CommitmentBucket = "overdue" | "today" | "tomorrow" | "later" | "unscheduled";
+
+// Reuse the concrete subject of a promise for handoff matching and editable watch keywords.
+export function commitmentSubjects(statement: string): string[] {
+  const text = statement.replace(/^原消息：/, "").toLowerCase();
+  const subject = text.replace(findCommitmentDueText(text), " ")
+    .replace(/https?:\/\/\S+|@\S+|今天|明天|下午|上午|下班前|稍后|晚点|一会儿?|到时候|整理|提供|提交|上传|交付|发送|同步|更新|确认|处理|修复|解决|回复|反馈|完成|一份|一下|新的|最新的?|这边|负责|[的了我会是来把将再先前给发你您帮]/g, " ");
+  return [...new Set(subject.match(/[\u4e00-\u9fff]{2,}|[a-z][\w.-]+/g) ?? [])];
+}
+
+/** Counterparty promises can come from ordinary private chats. Never quote them in group summaries. */
+export function commitmentCardTitle(item: MemoryRecord, group: boolean) {
+  const waiting = item.direction === "theirs";
+  const label = item.delivery ? "待验收 · " : waiting ? "等对方 · " : "";
+  if (group && waiting) return label + "承诺 #" + item.id;
+  const who = item.contactName && !item.title.startsWith(item.contactName + " 承诺") ? "（" + item.contactName + "）" : "";
+  return label + item.title + who;
+}
+
 export interface CommitmentTiming {
   bucket: CommitmentBucket;
   date: string | null;

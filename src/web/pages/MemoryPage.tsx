@@ -58,6 +58,10 @@ import { RecapPreview } from "../components/RecapPreview";
 import type { DueBucket } from "../../shared/workbench.js";
 
 type SubTab = "memories" | "projects" | "contacts" | "samples" | "habits";
+type Direction = NonNullable<MemoryRecord["direction"]>;
+const directionTabs = [
+  ["all", "双向承诺"], ["mine", "谁在等我"], ["theirs", "我在等谁"],
+] as const;
 const dueTabs = [
   ["all", "全部日期"], ["overdue", "逾期"], ["today", "今天到期"], ["tomorrow", "明天"],
   ["later", "以后"], ["unscheduled", "未定日期"],
@@ -79,6 +83,7 @@ const CATEGORY_META: Record<MemoryCategory, { label: string; badge: string }> = 
   commitment: { label: "承诺 / 待办", badge: "high" },
   fact: { label: "项目 / 事实", badge: "neutral" },
   term: { label: "术语库", badge: "live" },
+  project_rule: { label: "工程定位规则", badge: "live" },
   preference: { label: "个人偏好", badge: "live" },
   contact_note: { label: "人物备忘", badge: "standby" },
 };
@@ -95,12 +100,14 @@ export function MemoryPage({
   refreshSignal,
   onReloadApp,
   onConfigSaved,
+  onNavigate,
   onToast,
 }: {
   config: SafeAppConfig | null;
   refreshSignal: number;
   onReloadApp: () => Promise<void>;
   onConfigSaved: (saved: SafeAppConfig) => void;
+  onNavigate: (target: string) => void;
   onToast: (msg: string, tone?: "ok" | "err") => void;
 }) {
   const [subTab, setSubTab] = useState<SubTab>("memories");
@@ -119,13 +126,15 @@ export function MemoryPage({
       setSubTab(section === "contacts" || section === "samples" || section === "projects" || section === "habits" ? section : "memories");
       setPendingField(section === "samples" && field ? "memory-" + field : "");
       // Only an explicit workbench shortcut should override the user's filters.
-      const commitment = hash.startsWith("task-") || hash === "commitments";
-      if (commitment || hash === "terms" || hash.startsWith("item-") || hash === "today") {
+      const commitment = hash.startsWith("task-") || /^commitments(?:-mine|-theirs)?$/.test(hash);
+      const knowledgeCategory = hash === "terms" ? "term" : hash === "project-rules" ? "project_rule" : null;
+      if (commitment || knowledgeCategory || hash.startsWith("item-") || hash === "today") {
         setDueBucket("all");
+        setDirectionFilter(hash === "commitments-mine" ? "mine" : hash === "commitments-theirs" ? "theirs" : "all");
         setSearch("");
         setDebouncedSearch("");
-        setCategoryFilter(commitment ? "commitment" : hash === "terms" ? "term" : "all");
-        setStatusFilter(commitment || hash === "terms" ? "open" : "all");
+        setCategoryFilter(commitment ? "commitment" : knowledgeCategory ?? "all");
+        setStatusFilter(commitment || knowledgeCategory ? "open" : "all");
         setTodayOnly(hash === "today");
       }
       setShowAddMemory(hash === "add");
@@ -137,6 +146,7 @@ export function MemoryPage({
   const [stats, setStats] = useState<MemoryStats | null>(null);
   const [memories, setMemories] = useState<MemoryRecord[]>([]);
   const [helpedIds, setHelpedIds] = useState<number[]>([]);
+  const [inactiveRuleIds, setInactiveRuleIds] = useState<number[]>([]);
   const [projects, setProjects] = useState<LocalProjectRecord[]>([]);
   const [contacts, setContacts] = useState<ContactProfileRecord[]>([]);
   const [samples, setSamples] = useState<ReplySampleRecord[]>([]);
@@ -181,17 +191,21 @@ export function MemoryPage({
   const [search, setSearch] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<string>("open");
+  const [directionFilter, setDirectionFilter] = useState<Direction | "all">("all");
   const [dueBucket, setDueBucket] = useState<DueBucket | "all">("all");
   const tracking = categoryFilter === "commitment" && statusFilter === "open" && !todayOnly;
   const glossary = categoryFilter === "term";
-  const [termText, setTermText] = useState("");
-  const [termResult, setTermResult] = useState<KnowledgeReply | null>(null);
-  const [editingTerm, setEditingTerm] = useState<MemoryRecord | null>(null);
-  const termInput = useRef<HTMLTextAreaElement>(null);
+  const rules = categoryFilter === "project_rule";
+  const [commandText, setCommandText] = useState("");
+  const [commandResult, setCommandResult] = useState<KnowledgeReply | null>(null);
+  const [editingEntry, setEditingEntry] = useState<MemoryRecord | null>(null);
+  const commandInput = useRef<HTMLTextAreaElement>(null);
 
   // New memory form
   const [showAddMemory, setShowAddMemory] = useState(false);
   const [newCategory, setNewCategory] = useState<MemoryCategory>("commitment");
+  const globalEntry = newCategory === "term" || newCategory === "project_rule";
+  const [newDirection, setNewDirection] = useState<Direction>("mine");
   const [newTitle, setNewTitle] = useState("");
   const [newContent, setNewContent] = useState("");
   const [newContactName, setNewContactName] = useState("");
@@ -313,7 +327,7 @@ export function MemoryPage({
     el.scrollIntoView({ block: "center" });
     lastJump.current = anchor;
     if (anchor === "#add") el.querySelector("input")?.focus({ preventScroll: true });
-  }, [anchor, subTab, memories, showAddMemory, glossary]);
+  }, [anchor, subTab, memories, showAddMemory, glossary, rules]);
 
   const loadData = useCallback(
     async (signal?: AbortSignal) => {
@@ -323,6 +337,7 @@ export function MemoryPage({
             api.listMemories(
               {
                 category: categoryFilter,
+                direction: categoryFilter === "commitment" && directionFilter !== "all" ? directionFilter : undefined,
                 dueBucket: tracking && dueBucket !== "all" ? dueBucket : undefined,
                 status: statusFilter,
                 focusId: focusedMemory ? Number(focusedMemory) : undefined,
@@ -337,6 +352,7 @@ export function MemoryPage({
           if (signal?.aborted) return;
           setMemories(memRes.items);
           setHelpedIds(memRes.helpedIds ?? []);
+          setInactiveRuleIds(memRes.inactiveRuleIds ?? []);
           setStats(memRes.stats);
           setProjects(projRes.items);
         } else if (subTab === "projects") {
@@ -380,7 +396,7 @@ export function MemoryPage({
         onToast(err instanceof Error ? err.message : String(err), "err");
       }
     },
-    [focusedMemory, todayOnly, categoryFilter, statusFilter, dueBucket, tracking, contactFilter, debouncedSearch, subTab, onToast],
+    [focusedMemory, todayOnly, categoryFilter, directionFilter, statusFilter, dueBucket, tracking, contactFilter, debouncedSearch, subTab, onToast],
   );
 
   // Poll active distillation job smoothly while running
@@ -409,25 +425,30 @@ export function MemoryPage({
     return () => ctrl.abort();
   }, [loadData, refreshSignal]);
 
-  async function handleTermSubmit(e: FormEvent) {
+  async function handleMemoryCommand(e: FormEvent) {
     e.preventDefault();
-    if (busy || !termText.trim()) return;
+    if (busy || !commandText.trim()) return;
     setBusy("term");
     try {
       let result: KnowledgeReply;
-      if (editingTerm) {
-        const { item } = await api.updateMemory(editingTerm.id, {
-          content: termText.trim(), expectedUpdatedAt: editingTerm.updatedAt,
+      if (editingEntry) {
+        const { item } = await api.updateMemory(editingEntry.id, {
+          content: commandText.trim(), expectedUpdatedAt: editingEntry.updatedAt,
         });
         result = { status: "updated", message: "已更新「" + item.title + "」。", item };
       } else {
-        result = (await api.runKnowledgeCommand(termText)).knowledge;
+        result = (await api.runKnowledgeCommand(commandText)).knowledge;
       }
-      setTermResult(result);
+      setCommandResult(result);
       if (result.status === "error") return;
-      setEditingTerm(null);
-      setTermText("");
+      setEditingEntry(null);
+      setCommandText("");
       if (result.status !== "found") {
+        if ((rules || glossary) && result.item && (result.item.category !== categoryFilter ||
+            result.items?.some(m => m.category !== categoryFilter))) {
+          setCategoryFilter("all");
+          location.hash = "memories";
+        }
         if (debouncedSearch || statusFilter !== "open") {
           setSearch("");
           setDebouncedSearch("");
@@ -435,7 +456,7 @@ export function MemoryPage({
         } else await loadData();
       }
     } catch (err) {
-      setTermResult({ status: "error", message: err instanceof Error ? err.message : String(err) });
+      setCommandResult({ status: "error", message: err instanceof Error ? err.message : String(err) });
     } finally {
       setBusy(null);
     }
@@ -449,12 +470,13 @@ export function MemoryPage({
     }
     setBusy("add-mem");
     try {
-      await api.createMemory({
+      const { item } = await api.createMemory({
         category: newCategory,
+        direction: newCategory === "commitment" ? newDirection : undefined,
         title: newTitle.trim(),
         content: newContent.trim(),
-        contactName: newCategory === "term" ? "" : newContactName.trim(),
-        dueText: newCategory === "term" ? "" : newDueText.trim(),
+        contactName: globalEntry ? "" : newContactName.trim(),
+        dueText: globalEntry ? "" : newDueText.trim(),
         importance: newImportance,
         tags: newTags
           .split(/[,，\s]+/)
@@ -467,9 +489,15 @@ export function MemoryPage({
       setNewDueText("");
       setNewTags("");
       setShowAddMemory(false);
-      if (newCategory === "term") {
-        location.hash = "terms";
-        setTermResult(null);
+      setNewDirection("mine");
+      if (newCategory === "commitment") {
+        onToast(newDirection === "theirs" ? "已记录对方的承诺" : "已记录我的待办", "ok");
+        onNavigate("/memory#task-" + item.id);
+        return;
+      }
+      if (globalEntry) {
+        location.hash = newCategory === "term" ? "terms" : "project-rules";
+        setCommandResult(null);
         setSearch("");
         setDebouncedSearch("");
         setStatusFilter("open");
@@ -487,7 +515,7 @@ export function MemoryPage({
     setBusy(`mem-${id}`);
     try {
       await api.updateMemory(id, { status, expectedUpdatedAt: memories.find(item => item.id === id)?.updatedAt });
-      if (termResult?.item?.id === id) setTermResult(null);
+      if (commandResult?.item?.id === id || commandResult?.items?.some(m => m.id === id)) setCommandResult(null);
       onToast(
         status === "done" ? "已标记为闭环完成" : status === "archived" ? "已归档" : "已重新打开",
         "ok",
@@ -504,7 +532,7 @@ export function MemoryPage({
     setBusy(`del-mem-${id}`);
     try {
       await api.deleteMemory(id);
-      if (termResult?.item?.id === id) setTermResult(null);
+      if (commandResult?.item?.id === id || commandResult?.items?.some(m => m.id === id)) setCommandResult(null);
       onToast("已删除该条记忆", "ok");
       await loadData();
     } catch (err) {
@@ -600,11 +628,14 @@ export function MemoryPage({
     }
   }
 
-  async function updateDeadline(item: MemoryRecord, dueText: string) {
-    setBusy("due-" + item.id);
+  async function updateCommitment(item: MemoryRecord, change: { dueText: string } | { direction: Direction } | { delivery: null }) {
+    setBusy("mem-" + item.id);
     try {
-      await api.updateMemory(item.id, { dueText, expectedUpdatedAt: item.updatedAt });
-      onToast(dueText ? "已更新到期日" : "已移除到期日", "ok");
+      await api.updateMemory(item.id, { ...change, expectedUpdatedAt: item.updatedAt });
+      const message = "delivery" in change ? "已忽略这条线索，继续等待交付" :
+        "direction" in change ? (change.direction === "theirs" ? "已改为等待对方" : "已改为由我处理") :
+        change.dueText ? "已更新到期日" : "已移除到期日";
+      onToast(message, "ok");
       await loadData();
       return true;
     } catch (err) {
@@ -1066,13 +1097,13 @@ export function MemoryPage({
   }
 
   return (
-    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || contactEditor.dirty || projectEditor.dirty || Boolean(termText || newTitle || newContent || newContactName || newDueText || newTags)}>
+    <div className="space-y-4 [overflow-wrap:anywhere]" data-dirty={settingsDirty || contactEditor.dirty || projectEditor.dirty || Boolean(commandText || newTitle || newContent || newContactName || newDueText || newTags)}>
       {/* Header */}
       <div className="desk-head">
         <div>
           <h1>数字记忆</h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            管理待办、联系人，以及飞书副驾和 AI 任务参考的术语与事实。
+            管理待办、联系人、术语、项目事实、个人偏好和工程定位规则。
           </p>
         </div>
         <div className="memory-actions flex flex-wrap items-center gap-2">
@@ -1080,7 +1111,14 @@ export function MemoryPage({
             type="button"
             disabled={busy !== null}
             onClick={() => {
-              if (!showAddMemory && glossary && !newTitle && !newContent) setNewCategory("term");
+              if (!showAddMemory && !newTitle && !newContent && !newContactName && !newDueText && !newTags) {
+                if (glossary) setNewCategory("term");
+                if (rules) setNewCategory("project_rule");
+                if (categoryFilter === "commitment") {
+                  setNewCategory("commitment");
+                  setNewDirection(directionFilter === "theirs" ? "theirs" : "mine");
+                }
+              }
               if (location.hash === "#add") location.hash = "memories";
               else setShowAddMemory(v => !v);
             }}
@@ -1155,17 +1193,20 @@ export function MemoryPage({
                 <option value="commitment">承诺 / 待办</option>
                 <option value="fact">项目 / 事实记忆</option>
                 <option value="term">术语库（跨会话）</option>
+                <option value="project_rule">工程定位规则</option>
                 <option value="preference">个人沟通偏好（全局生效）</option>
                 <option value="contact_note">人物备忘</option>
               </select>
             </div>
             <div className="md:col-span-2">
-              <label className="mb-1 block text-xs font-medium" htmlFor="memory-add-title">{newCategory === "term" ? "术语名（必填）" : "标题（必填）"}</label>
+              <label className="mb-1 block text-xs font-medium" htmlFor="memory-add-title">{newCategory === "term" ? "术语名（必填）" : newCategory === "project_rule" ? "关键词（多个用「、」分隔）" : "标题（必填）"}</label>
               <input
                 id="memory-add-title"
                 value={newTitle}
                 onChange={(e) => setNewTitle(e.target.value)}
-                placeholder={newCategory === "term" ? "例如 星桥" : "例如：明早 10 点前发接口评审意见给小王 / 回复同事保持简短不用感叹号"}
+                placeholder={newCategory === "term" ? "例如 星桥" : newCategory === "project_rule" ? "例如 客户端、UE" : newCategory === "commitment"
+                  ? newDirection === "theirs" ? "例如 等小王发来测试包" : "例如 明早 10 点前发评审意见给小王"
+                  : "例如 回复同事时保持简短"}
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>
@@ -1182,19 +1223,29 @@ export function MemoryPage({
               </select>
             </div>
           </div>
-          <div className="grid gap-3 md:grid-cols-3">
-            {newCategory !== "term" && <div>
-              <label className="mb-1 block text-xs font-medium">关联联系人 / 群（可选）</label>
+          <div className={`grid gap-3 ${newCategory === "commitment" ? "sm:grid-cols-2 lg:grid-cols-4" : "md:grid-cols-3"}`}>
+            {newCategory === "commitment" && <label className="text-xs font-medium">
+              承诺方向
+              <select value={newDirection} onChange={e => setNewDirection(e.target.value as Direction)}
+                className="mt-1 block w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 font-normal dark:border-zinc-700 dark:bg-zinc-950">
+                <option value="mine">我来办</option>
+                <option value="theirs">等对方</option>
+              </select>
+            </label>}
+            {!globalEntry && <div>
+              <label htmlFor="memory-add-contact" className="mb-1 block text-xs font-medium">关联联系人 / 群（可选）</label>
               <input
+                id="memory-add-contact"
                 value={newContactName}
                 onChange={(e) => setNewContactName(e.target.value)}
-                placeholder="留空表示全局生效"
+                placeholder={newCategory === "commitment" ? "例如 小王" : "留空表示全局生效"}
                 className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
               />
             </div>}
-            {newCategory !== "term" && <div>
-              <label className="mb-1 block text-xs font-medium">截止时间（可选）</label>
+            {!globalEntry && <div>
+              <label htmlFor="memory-add-due" className="mb-1 block text-xs font-medium">截止时间（可选）</label>
               <input
+                id="memory-add-due"
                 value={newDueText}
                 onChange={(e) => setNewDueText(e.target.value)}
                 placeholder="如：明早 10 点前 / 本周五"
@@ -1212,14 +1263,14 @@ export function MemoryPage({
             </div>
           </div>
           <div>
-            <label className="mb-1 block text-xs font-medium" htmlFor="memory-add-details">{newCategory === "term" ? "术语解释（必填）" : "补充详情（可选）"}</label>
+            <label className="mb-1 block text-xs font-medium" htmlFor="memory-add-details">{newCategory === "term" ? "术语解释（必填）" : newCategory === "project_rule" ? "工程名或工程内目录（必填）" : "补充详情（可选）"}</label>
             <textarea
               id="memory-add-details"
               rows={2}
-              required={newCategory === "term"}
+              required={globalEntry}
               value={newContent}
               onChange={(e) => setNewContent(e.target.value)}
-              placeholder={newCategory === "term" ? "写下含义和常用入口，请勿保存密钥或密码。" : "记录背景上下文或具体要点..."}
+              placeholder={newCategory === "term" ? "写下含义和常用入口，请勿保存密钥或密码。" : newCategory === "project_rule" ? "例如 Client 或 Client/DataSrc" : "记录背景上下文或具体要点..."}
               className="w-full rounded-lg border border-zinc-200 bg-white px-3 py-2 text-xs dark:border-zinc-700 dark:bg-zinc-950"
             />
           </div>
@@ -1290,14 +1341,16 @@ export function MemoryPage({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div role="group" aria-label="分类" className="memory-categories flex flex-wrap items-center gap-1.5">
               <span className="muted">分类</span>
-              {(["all", "commitment", "fact", "term", "preference", "contact_note"] as const).map((cat) => (
+              {(["all", "commitment", "fact", "term", "project_rule", "preference", "contact_note"] as const).map((cat) => (
                 <button
                   key={cat}
                   type="button"
                   onClick={() => {
-                    if (cat === "term" && location.hash !== "#terms") location.hash = "terms";
-                    else if (cat !== "term" && location.hash === "#terms") location.hash = "memories";
+                    if (cat === "term") location.hash = "terms";
+                    else if (cat === "project_rule") location.hash = "project-rules";
+                    else if (["#terms", "#project-rules"].includes(location.hash)) location.hash = "memories";
                     setCategoryFilter(cat);
+                    setDirectionFilter("all");
                     setDueBucket("all");
                   }}
                   aria-label={cat === "all" ? "全部分类" : CATEGORY_META[cat].label}
@@ -1309,7 +1362,7 @@ export function MemoryPage({
                   }`}
                 >
                   <span className="hidden sm:inline">{cat === "all" ? "全部分类" : CATEGORY_META[cat].label}</span>
-                  <span className="sm:hidden">{{all: "全部", commitment: "待办", fact: "项目", term: "术语库", preference: "偏好", contact_note: "人物"}[cat]}</span>
+                  <span className="sm:hidden">{{all: "全部", commitment: "待办", fact: "项目", term: "术语库", project_rule: "定位规则", preference: "偏好", contact_note: "人物"}[cat]}</span>
                 </button>
               ))}
             </div>
@@ -1317,12 +1370,12 @@ export function MemoryPage({
               <span className="muted">状态</span>
               {(
                 [
-                  { id: "open", label: glossary ? "使用中" : "进行中" },
+                  { id: "open", label: glossary || rules ? "使用中" : "进行中" },
                   { id: "done", label: "已完成" },
                   { id: "archived", label: "已归档" },
                   { id: "all", label: "全部状态" },
                 ] as const
-              ).filter(st => !glossary || st.id !== "done").map((st) => (
+              ).filter(st => !(glossary || rules) || st.id !== "done").map((st) => (
                 <button
                   key={st.id}
                   type="button"
@@ -1340,56 +1393,70 @@ export function MemoryPage({
             </div>
           </div>
 
-          {glossary && (
-            <form id="terms" onSubmit={handleTermSubmit} className="space-y-2.5">
+          {(glossary || rules || (categoryFilter === "all" && !focusedMemory && !todayOnly)) && (
+            <form id={rules ? "project-rules" : glossary ? "terms" : "remember"} onSubmit={handleMemoryCommand} className="space-y-2.5">
               <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                 <label htmlFor="term-instruction" className="inline-flex items-center gap-2 text-sm font-semibold">
                   <BookOpenText className="size-4 text-indigo-600 dark:text-indigo-300" />
-                  {editingTerm ? "编辑「" + editingTerm.title + "」的解释" : "用一句话管理术语"}
+                  {editingEntry ? "编辑「" + editingEntry.title + "」的" + (editingEntry.category === "project_rule" ? "目标" : "解释")
+                    : rules ? "添加工程定位规则" : glossary ? "用一句话管理术语" : "用一句话添加记忆"}
                 </label>
-                {!editingTerm && <span className="text-xs text-zinc-600 dark:text-zinc-400">
-                  提到术语时可跨会话引用。请勿保存密钥或密码。
+                {!editingEntry && <span className="text-xs text-zinc-600 dark:text-zinc-400">
+                  {rules ? "命中关键词时优先查找已启用的工程或目录。归档可暂停规则。"
+                    : glossary ? "提到术语时可跨会话引用。请勿保存密钥或密码。"
+                    : "自动区分术语、项目事实、个人偏好和工程定位规则。请勿保存密钥或密码。"}
                 </span>}
               </div>
               <div className="flex items-end gap-2 rounded-xl border border-zinc-300 bg-white p-2 focus-within:border-indigo-500 focus-within:ring-2 focus-within:ring-indigo-500/15 dark:border-zinc-700 dark:bg-zinc-900">
-                <textarea id="term-instruction" ref={termInput} value={termText}
-                  rows={editingTerm ? 3 : 2} readOnly={busy === "term"}
+                <textarea id="term-instruction" ref={commandInput} value={commandText}
+                  rows={editingEntry ? 3 : 2} readOnly={busy === "term"}
                   className="min-w-0 flex-1 resize-y bg-transparent px-1.5 py-1 text-sm leading-relaxed outline-none"
-                  placeholder={editingTerm ? "输入完整解释和常用链接" : "星桥指的是团队发布平台，入口是 https://example.com"}
-                  onChange={e => { setTermText(e.target.value); setTermResult(null); }}
+                  placeholder={editingEntry ? editingEntry.category === "project_rule" ? "例如 Client 或 Client/DataSrc" : "输入完整解释和常用链接"
+                    : glossary ? "星桥指的是团队发布平台，入口是 https://example.com" : "记住：客户端及 UE 相关问题优先定位 Client 工程。策划配置表问题优先查 Client/DataSrc"}
+                  onChange={e => { setCommandText(e.target.value); setCommandResult(null); }}
                   onKeyDown={e => {
                     if (e.key === "Enter" && !e.nativeEvent.isComposing && (e.ctrlKey || e.metaKey)) e.currentTarget.form?.requestSubmit();
                   }} />
-                <button type="submit" disabled={busy !== null || !termText.trim()} className="desk-action shrink-0">
-                  {busy === "term" ? "处理中…" : editingTerm ? "保存解释" : "执行"}
+                <button type="submit" disabled={busy !== null || !commandText.trim()} className="desk-action shrink-0">
+                  {busy === "term" ? "处理中…" : editingEntry ? "保存" : "执行"}
                 </button>
               </div>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-xs">
-                {editingTerm ? <button type="button" disabled={!!busy} className="text-blue-600 dark:text-blue-400"
-                  onClick={() => { setEditingTerm(null); setTermResult(null); setTermText(""); }}>取消编辑</button>
+                {editingEntry ? <button type="button" disabled={!!busy} className="text-blue-600 dark:text-blue-400"
+                  onClick={() => { setEditingEntry(null); setCommandResult(null); setCommandText(""); }}>取消编辑</button>
                   : <>
                     <span className="muted">试试这些写法</span>
-                    {["记住：星桥 是团队发布平台", "查询：星桥 是什么", "更新：星桥 的地址改成 https://example.com", "忘记：星桥"].map(text => (
-                      <button type="button" key={text} disabled={!!busy || Boolean(termText.trim())}
-                        onClick={() => { setTermText(text); setTermResult(null); termInput.current?.focus(); }}
+                    {(glossary ? ["记住：星桥 是团队发布平台", "查询：星桥 是什么", "更新：星桥 的地址改成 https://example.com", "忘记：星桥"]
+                      : rules ? ["记住：客户端及 UE 问题优先定位 Client 工程", "记住：策划配置表问题优先查 Client/DataSrc"]
+                      : ["记住：星桥 是团队发布平台", "记住：项目使用 UE5", "记住：我喜欢先说结论", "记住：配置表问题优先查 Client/DataSrc"]).map(text => (
+                      <button type="button" key={text} disabled={!!busy || Boolean(commandText.trim())}
+                        onClick={() => { setCommandText(text); setCommandResult(null); commandInput.current?.focus(); }}
                         className="text-blue-700 hover:underline disabled:text-zinc-500 dark:text-blue-300 dark:disabled:text-zinc-400">
                         {text}
                       </button>
                     ))}
                   </>}
               </div>
-              {termResult && <p role="status" className={`whitespace-pre-wrap border-l-2 pl-3 text-sm leading-relaxed ${termResult.status === "error" ? "border-amber-500" : "border-emerald-500"}`}>
-                  {termResult.item && ["created", "updated", "unchanged"].includes(termResult.status)
-                    ? termResult.message.split("\n")[0] : termResult.message}
+              {commandResult && <p role="status" className={`whitespace-pre-wrap border-l-2 pl-3 text-sm leading-relaxed ${commandResult.status === "error" ? "border-amber-500" : "border-emerald-500"}`}>
+                  {commandResult.item && !commandResult.items && ["created", "updated", "unchanged"].includes(commandResult.status)
+                    ? commandResult.message.split("\n")[0] : commandResult.message}
               </p>}
             </form>
           )}
-          {tracking && <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="承诺追踪">
-            <span className="mr-2 text-sm font-medium">承诺追踪</span>
-            {dueTabs.map(([key, name]) => <button key={key} aria-pressed={dueBucket === key} onClick={() => setDueBucket(key)}
-              className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${dueBucket === key
-                ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
-                : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>{name}</button>)}
+          {categoryFilter === "commitment" && <div id="commitments" className="flex flex-wrap items-center justify-between gap-2">
+            <div role="group" aria-label="承诺方向" className="flex flex-wrap items-center gap-1 rounded-xl bg-zinc-100 p-1 dark:bg-zinc-800">
+              {directionTabs.map(([key, name]) => <button key={key} id={key === "all" ? undefined : "commitments-" + key}
+                aria-pressed={directionFilter === key} onClick={() => setDirectionFilter(key)}
+                className={`rounded-lg px-3 py-1.5 text-xs font-medium ${directionFilter === key
+                  ? "bg-white text-indigo-700 shadow-xs dark:bg-zinc-700 dark:text-indigo-200"
+                  : "text-zinc-600 hover:text-indigo-700 dark:text-zinc-300 dark:hover:text-indigo-300"}`}>{name}</button>)}
+            </div>
+            {tracking && <div className="flex flex-wrap items-center gap-1.5" role="group" aria-label="承诺追踪">
+              {dueTabs.map(([key, name]) => <button key={key} aria-pressed={dueBucket === key} onClick={() => setDueBucket(key)}
+                className={`rounded-lg px-2.5 py-1.5 text-xs font-medium ${dueBucket === key
+                  ? "bg-indigo-100 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300"
+                  : "text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"}`}>{name}</button>)}
+            </div>}
           </div>}
           {todayOnly && <div className="flex items-center gap-3 text-sm">
             仅看今日新增
@@ -1401,6 +1468,7 @@ export function MemoryPage({
           {memories.length === 0 ? (
             <div className="rounded-xl border border-dashed border-zinc-200 bg-white py-12 text-center text-xs text-zinc-400 dark:border-zinc-800 dark:bg-zinc-900">
               {glossary ? (search || statusFilter === "archived" ? "没有符合条件的术语。" : "还没有术语。在上方输入术语和含义，或点「新建记忆或待办」填写。")
+                : rules ? "暂无符合条件的工程定位规则。"
                 : tracking ? "这个日期范围内没有待跟进的承诺。" : "当前筛选下暂无记忆条目。可以点「新建记忆或待办」记录个人偏好或待办。"}
             </div>
           ) : (
@@ -1412,11 +1480,25 @@ export function MemoryPage({
                   className={`px-4 py-3.5 ${focusedMemory === String(m.id) ? "bg-blue-50 dark:bg-blue-500/10" : ""}`}
                 >
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div className="space-y-1">
+                    <div className="min-w-0 flex-[1_1_24rem] space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
-                        <Badge tone={CATEGORY_META[m.category].badge}>
-                          {CATEGORY_META[m.category].label}
-                        </Badge>
+                        {m.category === "commitment" && m.status === "open" ? (
+                          <select aria-label={"更改承诺方向 · " + m.title} title="更改承诺方向"
+                            disabled={busy !== null} value={m.direction ?? "mine"}
+                            onChange={e => {
+                              const direction = e.target.value as Direction;
+                              if (m.delivery && !window.confirm("改为由我处理将移除交付线索，确认更改吗？")) return;
+                              void updateCommitment(m, { direction });
+                            }}
+                            className={`cursor-pointer rounded-lg px-2 py-1 text-xs font-medium ${m.direction === "theirs"
+                              ? "bg-amber-50 text-amber-800 dark:bg-amber-950 dark:text-amber-200"
+                              : "bg-indigo-50 text-indigo-700 dark:bg-indigo-950 dark:text-indigo-200"}`}>
+                            <option value="mine">我来办</option>
+                            <option value="theirs">等对方</option>
+                          </select>
+                        ) : <Badge tone={CATEGORY_META[m.category].badge}>
+                          {m.category === "commitment" ? m.direction === "theirs" ? "等对方" : "我来办" : CATEGORY_META[m.category].label}
+                        </Badge>}
                         {m.importance === "high" && <Badge tone="high">高优</Badge>}
                         {m.contactName && <Badge tone="neutral">{m.contactName}</Badge>}
                         {m.dueText && (m.category !== "commitment" || m.status !== "open") && (
@@ -1427,15 +1509,17 @@ export function MemoryPage({
                         )}
                         {m.status === "done" && <Badge tone="forwarded">已完成</Badge>}
                         {m.status === "archived" && <Badge tone="filtered">已归档</Badge>}
+                        {inactiveRuleIds.includes(m.id) && <Badge tone="high">待生效 · 请检查数字记忆开关、工程名称和目录</Badge>}
                       </div>
                       <div
                         className={`text-[15px] font-semibold ${
                           m.status === "done" ? "text-zinc-400 line-through" : ""
                         }`}
                       >
-                        {m.title}
+                        {m.category === "project_rule" ? m.title + " → " + m.content : m.title}
                       </div>
-                      {m.content && (
+                      {m.content && m.category !== "project_rule" && m.content !== m.title && !(m.sourceType === "copilot_incoming" && m.content.startsWith("原消息：")
+                        && m.title.endsWith(m.content.slice("原消息：".length))) && (
                         <p className="whitespace-pre-wrap text-sm text-zinc-600 dark:text-zinc-300">
                           {m.content}
                         </p>
@@ -1446,7 +1530,7 @@ export function MemoryPage({
                           {m.sourceType === "copilot_sent"
                             ? "自动提取自已发送回复"
                             : m.sourceType === "copilot_incoming"
-                              ? "自动提取自高优来信"
+                              ? "自动提取自来信"
                               : "手动记录"}
                         </span>
                         <span>· {new Date(m.createdAt).toLocaleString("zh-CN", { hour12: false })}</span>
@@ -1460,9 +1544,12 @@ export function MemoryPage({
                         ))}
                       </div>
                       {m.category === "commitment" && m.status === "open" && (
-                        <CommitmentDate key={m.updatedAt} item={m} domain={config?.feishu.domain}
+                        <CommitmentDate key={m.direction} item={m} domain={config?.feishu.domain}
                           helped={helpedIds.includes(m.id)} onHelped={() => void markHelpful(m)}
-                          disabled={busy !== null} onChange={value => updateDeadline(m, value)} />
+                          disabled={busy !== null} onChange={value => updateCommitment(m, { dueText: value })}
+                          onDismissDelivery={() => void updateCommitment(m, { delivery: null })}
+                          onManage={() => onNavigate("/matters#commitment-" + m.id)}
+                          onToast={onToast} />
                       )}
                     </div>
 
@@ -1474,19 +1561,19 @@ export function MemoryPage({
                           <Copy className="size-3.5" />
                         </button>
                       )}
-                      {m.category === "term" && m.status === "open" ? (
-                        <button type="button" disabled={!!busy || !!termText}
+                      {(m.category === "term" || m.category === "project_rule") && m.status === "open" ? (
+                        <button type="button" disabled={!!busy || !!commandText}
                           className="inline-flex items-center gap-1 rounded-lg border border-zinc-200 px-2.5 py-1 text-xs hover:bg-zinc-100 dark:border-zinc-700 dark:hover:bg-zinc-800"
                           onClick={() => {
-                            setTermResult(null);
-                            setEditingTerm(m);
-                            setTermText(m.content);
-                            if (!glossary) location.hash = "terms";
-                            requestAnimationFrame(() => termInput.current?.focus());
+                            setCommandResult(null);
+                            setEditingEntry(m);
+                            setCommandText(m.content);
+                            location.hash = m.category === "project_rule" ? "project-rules" : "terms";
+                            requestAnimationFrame(() => commandInput.current?.focus());
                           }}>
                           <Pencil className="size-3.5" />编辑
                         </button>
-                      ) : m.category !== "term" && m.status !== "done" ? (
+                      ) : m.category !== "term" && m.category !== "project_rule" && m.status !== "done" ? (
                         <button
                           type="button"
                           disabled={busy !== null}
@@ -1494,7 +1581,7 @@ export function MemoryPage({
                           className="inline-flex items-center gap-1 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 hover:bg-emerald-100 dark:border-emerald-500/30 dark:bg-emerald-500/15 dark:text-emerald-300 dark:hover:bg-emerald-500/25"
                         >
                           <CheckCircle2 className="h-3.5 w-3.5" />
-                          完成
+                          {m.direction === "theirs" && m.delivery && m.status === "open" ? "验收完成" : "完成"}
                         </button>
                       ) : (
                         <button
@@ -1503,13 +1590,13 @@ export function MemoryPage({
                           onClick={() => void handleUpdateMemoryStatus(m.id, "open")}
                           className="rounded-lg border border-zinc-200 px-2.5 py-1 text-xs text-zinc-600 hover:bg-zinc-100 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800"
                         >
-                          {m.category === "term" ? "恢复" : "重开"}
+                          {m.category === "term" || m.category === "project_rule" ? "恢复" : "重开"}
                         </button>
                       )}
                       {m.status !== "archived" && (
                         <button
                           type="button"
-                          disabled={busy !== null || editingTerm?.id === m.id}
+                          disabled={busy !== null || editingEntry?.id === m.id}
                           onClick={() => void handleUpdateMemoryStatus(m.id, "archived")}
                           title="归档"
                           aria-label="归档记忆"
@@ -1520,7 +1607,7 @@ export function MemoryPage({
                       )}
                       <button
                         type="button"
-                        disabled={busy !== null || editingTerm?.id === m.id}
+                        disabled={busy !== null || editingEntry?.id === m.id}
                         onClick={() =>
                           setDeleteConfirm({ type: "memory", id: m.id, label: m.title })
                         }
@@ -3076,7 +3163,7 @@ export function MemoryPage({
                 <label className="flex items-center gap-2">
                   <input type="checkbox" id="memory-injectIntoTasks" checked={injectIntoTasks}
                     onChange={e => editSetting("injectIntoTasks", e.target.checked)} />
-                  在 AI 任务中引用相关术语与项目事实（会提供给所选模型）
+                  在 AI 任务中引用相关术语、项目事实与工程定位规则（会提供给所选模型）
                 </label>
                 {isDeveloperMode && (
                   <>
@@ -3107,7 +3194,7 @@ export function MemoryPage({
                     checked={autoExtractCommitments}
                     onChange={(e) => editSetting("autoExtractCommitments", e.target.checked)}
                   />
-                  从高优来信与我的回复中提取承诺。开启自动识别回复后，也会在本次巡检范围内跟进原会话中明确答应的事项。
+                  从高优来信与我的回复中提取待办。在巡检范围内识别对方的承诺和后续交付线索，包含普通单聊、群里直接 @我 或引用我的消息。开启自动识别回复后，也会跟进我在原会话里答应的事。
                 </label>
                 <div className="flex flex-wrap items-center gap-3 pt-1">
                   <label className="inline-flex items-center gap-2">

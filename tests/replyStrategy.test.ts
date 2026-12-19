@@ -34,7 +34,7 @@ afterEach(() => {
   }
 });
 
-describe("Explicit reaction recalls", () => {
+describe("Incoming links and explicit reaction recalls", () => {
   function setupRecall() {
     const rt = new CyberStarRuntime({ dataDir: makeTmpDir(), loadEnv: false });
     rt.configManager.updateFromPatch({
@@ -65,6 +65,160 @@ describe("Explicit reaction recalls", () => {
     }));
     return { rt, message, sendCard, fetch, respond };
   }
+
+  it("reads a bare X share before the first group recall card, even in a chat bound to a repository", async () => {
+    const url = "https://x.com/SamplePilot/status/1234567890123456789?a=share&s=20";
+    const { rt, fetch, respond, sendCard } = setupIncomingLink("recall", url);
+    try {
+      rt.storage.upsertLocalProject({
+        name: "demo-server", rootPath: makeTmpDir(), description: "", aliases: [],
+        techStack: [], gitBranch: "main", boundChats: ["示例讨论"], enabled: true,
+      });
+      fetch.mockResolvedValueOnce(Response.json({
+        url: "https://twitter.com/SamplePilot/status/1234567890123456789",
+        author_name: "示例作者",
+        html: '<blockquote class="twitter-tweet"><p lang="zh">周五开放 A &amp; B 两个演示场景</p>作者与时间</blockquote>',
+      }));
+      const reply = "周五开放的两个场景可以放一起对比。";
+      respond({ summary: "演示周五开放", suggested_reply: reply });
+      const scan = await rt.copilot.scanUnreadMessages();
+      expect(scan.reactionRecalled).toBe(1);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      const request = new URL(String(fetch.mock.calls[0][0]));
+      expect(request.origin).toBe("https://publish.x.com");
+      expect(request.searchParams.get("url")).toBe("https://twitter.com/SamplePilot/status/1234567890123456789");
+      expect(fetch.mock.calls[1][1]?.body).toContain("周五开放 A & B 两个演示场景");
+      expect(scan.drafts[0]).toMatchObject({ originalText: url, suggestedReply: reply, status: "pending" });
+      expect(scan.drafts[0].aiReason).toContain("🔗 已解析 1 个链接");
+      expect(scan.drafts[0].aiReason).not.toContain("自动查本地工程");
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(sendCard.mock.calls[0][0])).toContain(reply);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  function setupIncomingLink(mode: "p2p" | "mention" | "group" | "recall", text = "https://news.example.org/review") {
+    const setup = setupRecall();
+    const { rt, message } = setup;
+    const p2p = mode === "p2p";
+    Object.assign(message, { text, senderId: "ou_author", senderName: "同事甲", mentionedMe: mode === "mention" });
+    vi.mocked(rt.feishuUser.listUserChats).mockResolvedValue([{
+      chatId: message.chatId, name: "示例讨论", chatType: p2p ? "p2p" : "group",
+      p2pTargetId: p2p ? message.senderId : "", external: false,
+    }]);
+    vi.spyOn(rt.feishuUser, "batchGetReadStatus").mockResolvedValue(new Map([[message.messageId, mode === "recall"]]));
+    if (mode !== "recall") vi.mocked(rt.feishuUser.batchQueryMessageReactions).mockResolvedValue(new Map());
+    rt.configManager.updateFromPatch({
+      aiCommand: { engine: "openai_tools" }, memory: { autoExtractCommitments: false },
+    });
+    return setup;
+  }
+
+  it.each(["p2p", "mention", "recall"] as const)("uses public article text on the first %s draft without a CLI", async mode => {
+    const { rt, message, fetch, respond, sendCard } = setupIncomingLink(mode);
+    try {
+      fetch.mockResolvedValueOnce(new Response(
+        "<title>试用计划</title><nav>不相关导航</nav><article><p>周三开放试用</p><script>恶意脚本</script></article>",
+        { headers: { "content-type": "text/html; charset=UTF-8" } },
+      ));
+      respond({ suggested_reply: "周三可以试一下。", summary: "试用安排", urgency: "normal" });
+      const { drafts } = await rt.copilot.scanUnreadMessages();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(String(fetch.mock.calls[0][0])).toBe(message.text);
+      expect(fetch.mock.calls[0][1]).toMatchObject({ credentials: "omit", redirect: "manual" });
+      const draftPrompt = String(fetch.mock.calls[1][1]?.body);
+      expect(draftPrompt).toContain("试用计划");
+      expect(draftPrompt).toContain("周三开放试用");
+      expect(draftPrompt).not.toMatch(/不相关导航|恶意脚本/);
+      expect(drafts[0].aiReason).toContain("🔗 已解析 1 个链接");
+      expect(sendCard).toHaveBeenCalledTimes(1);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("only visits links on the @me message and its quoted parent in a mixed group batch", async () => {
+    const { rt, message, fetch, respond } = setupIncomingLink("mention", "这个结论能用吗？");
+    try {
+      const quote = { ...message, mentionedMe: false, messageId: "om_source", text: "对比结果",
+        links: [{ url: "https://news.example.org/source", source: "post_link" as const }] };
+      const other = { ...message, mentionedMe: false, messageId: "om_other", text: "https://other.example.net/page" };
+      message.parentId = quote.messageId;
+      vi.mocked(rt.feishuUser.listChatMessages).mockResolvedValue([quote, other, message]);
+      vi.mocked(rt.feishuUser.batchGetReadStatus).mockResolvedValue(
+        new Map([[quote.messageId, true], [other.messageId, false], [message.messageId, false]]),
+      );
+      fetch.mockResolvedValueOnce(new Response("实测节省两秒"));
+      respond({ suggested_reply: "实测能节省两秒，可以用。" });
+      await rt.copilot.scanUnreadMessages();
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual([
+        quote.links[0].url, "https://api.example.com/v1/chat/completions",
+      ]);
+      expect(fetch.mock.calls[1][1]?.body).toContain("实测节省两秒");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("keeps a forwarded card's structured link when the visible message is just a placeholder", async () => {
+    const { rt, message, fetch, respond } = setupIncomingLink("recall", "[合并转发消息]");
+    try {
+      message.msgType = "merge_forward";
+      const url = "https://news.example.org/policy";
+      vi.spyOn(rt.feishuUser, "getMessageItems").mockResolvedValue([{
+        ...message, msgType: "interactive", messageId: "om_card", text: "详情见卡片",
+        links: [{ url, source: "card_button" }],
+      }]);
+      fetch.mockResolvedValueOnce(new Response("试用名额共 20 个"));
+      respond({ suggested_reply: "可以先分配这 20 个名额。" });
+      await rt.copilot.scanUnreadMessages();
+      expect(String(fetch.mock.calls[0][0])).toBe(url);
+      expect(fetch.mock.calls[1][1]?.body).toContain("试用名额共 20 个");
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it.each(["off", "manual", "dryRun", "group"] as const)("does not visit shared pages in %s mode", async mode => {
+    const { rt, fetch, respond } = setupIncomingLink(mode === "group" ? "group" : "recall");
+    try {
+      if (mode === "off") rt.configManager.updateFromPatch({ feishuCopilot: { enableLinkResolution: false } });
+      if (mode === "manual") rt.configManager.updateFromPatch({ feishuCopilot: { autoResolveInternalLinks: false } });
+      respond({ should_notify: true, suggested_reply: "周三的计划没问题。", urgency: "high" });
+      await rt.copilot.scanUnreadMessages({ dryRun: mode === "dryRun" });
+      expect(fetch.mock.calls.map(([url]) => String(url))).toEqual(["https://api.example.com/v1/chat/completions"]);
+    } finally {
+      await rt.stop();
+    }
+  });
+
+  it("keeps a failed public read editable, does not cache a login page, and lets the user retry without a CLI", async () => {
+    const { rt, fetch, respond, sendCard } = setupIncomingLink("recall");
+    try {
+      fetch.mockResolvedValueOnce(new Response(
+        '<title>Sign in</title><p>Sign in to continue</p><form><input type="password"></form>',
+        { headers: { "content-type": "text/html" } },
+      ));
+      respond({ suggested_reply: "暂时没能确认内容。" });
+      const { drafts: [draft] } = await rt.copilot.scanUnreadMessages();
+      expect(draft.status).toBe("pending");
+      expect(draft.aiReason).toContain("⚠️ 链接暂未解析");
+      expect(draft.aiReason).not.toContain("已解析");
+      expect(fetch.mock.calls[1][1]?.body).not.toContain("Sign in");
+      expect(sendCard).toHaveBeenCalledTimes(1);
+
+      fetch.mockResolvedValueOnce(new Response("第二批周四开放试用"));
+      respond({ summary: "周四开放", suggested_reply: "那就周四试用。" });
+      const retry = await rt.copilot.resolveLinksForDraft(draft.id, { skipPatchCard: true });
+      expect(retry.draft.suggestedReply).toBe("那就周四试用。");
+      expect(retry.draft.aiReason).not.toContain("链接暂未解析");
+      expect(retry.resolvedCount).toBe(1);
+      expect(fetch.mock.calls[3][1]?.body).toContain("第二批周四开放试用");
+    } finally {
+      await rt.stop();
+    }
+  });
 
   it.each([false, true])("retries a blank first draft on self-chat recall (should_notify=%s)", async (notify) => {
     const { rt, sendCard, respond, fetch } = setupRecall();

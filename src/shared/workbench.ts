@@ -3,10 +3,12 @@ export type DueBucket = import("./commitments.js").CommitmentBucket;
 export interface DailyPriorities {
   dateLabel: string;
   open: number;
+  waitingForOthers?: number;
+  deliveries?: number;
   overdue: number;
   today: number;
   tomorrow: number;
-  focus: Array<{ kind: "task" | "reply" | "command"; id: number; title: string; reason: string; updatedAt: string }>;
+  focus: Array<{ kind: "task" | "reply" | "command"; id: number; title: string; reason: string; updatedAt: string; waitingForOthers?: boolean }>;
 }
 export interface WorkItem {
   kind: QueueKind;
@@ -18,10 +20,13 @@ export interface WorkItem {
   priority: string;
   digest?: "queued" | "sent" | "none";
   dueBucket?: DueBucket;
+  waitingForOthers?: boolean;
+  needsReview?: boolean;
   dueText?: string;
 }
 
 export interface Workbench {
+  matters?: { active: number; attention: number; highlights: Array<{ id: number; title: string; attention: string }> };
   valueReport?: import("./valueReport.js").ValueReport;
   briefing?: DailyPriorities;
   counts: Record<QueueKind, number>;

@@ -27,6 +27,187 @@ const draft = (messageText: string) => rt.memory.buildDraftMemoryContext({
   chatName: "测试部门", senderName: "同事", chatType: "group", messageText,
 });
 
+const rulesText = "记住：客户端及UE相关的问题，优先定位Client工程。策划配置表相关问题定位Client下的DataSrc目录";
+
+function registerProjects() {
+  const rootPath = path.join(dir, "Client");
+  for (const folder of ["App", "DataSrc", "DataSrcOld"]) {
+    fs.mkdirSync(path.join(rootPath, folder), { recursive: true });
+    fs.writeFileSync(path.join(rootPath, folder, "Rewards.ts"), "export const RewardAmount = 10;\n");
+  }
+  fs.writeFileSync(path.join(rootPath, "App", "Fallback.ts"), "export const OtherValue = 5;\n");
+  const client = rt.projects.addAndIndexProject({ rootPath, name: "Client" });
+  const other = path.join(dir, "Other");
+  fs.mkdirSync(other);
+  const server = rt.projects.addAndIndexProject({
+    rootPath: other, name: "Other", aliases: ["客户端", "UE", "策划配置表"], boundChats: ["测试部门"],
+  });
+  return { client, server };
+}
+
+describe("自然语言记忆和工程定位", () => {
+  it("classifies a mixed command, previews it without writes and rejects partial or conflicting saves", () => {
+    const text = "记住：星桥 是发布平台。星桥项目使用 UE5；我喜欢回复先说结论\n策划配置表问题优先查 Client/DataSrc";
+    expect(command(text, true)).toMatchObject({ status: "preview" });
+    expect(command(text + "。只有标题")?.status).toBe("error");
+    expect(command(text + "。项目事实：API_KEY=example-test-only")?.status).toBe("error");
+    expect(rt.storage.listMemories()).toHaveLength(0);
+    const result = command(text)!;
+    expect(result.items?.map(m => m.category)).toEqual(["term", "fact", "preference", "project_rule"]);
+    expect(result.message).toContain("待生效");
+    expect(command(text)?.status).toBe("unchanged");
+    expect(command("记住：我喜欢长回复。策划配置表问题优先查 Other 工程")?.status).toBe("error");
+    expect(rt.storage.listMemories()).toHaveLength(4);
+    expect(draft("星桥项目使用什么引擎？").promptBlock).toContain("星桥项目使用 UE5");
+    expect(draft("你好").promptBlock).toContain("我喜欢回复先说结论");
+    expect(draft("策划配置表").promptBlock).not.toContain("Client/DataSrc");
+    expect(command("记住：发布分支是 main")?.item?.category).toBe("fact");
+    expect(command("记住：以后回复时先给结论")?.item?.category).toBe("preference");
+    expect(command("记住：术语：分支 是开发线")?.item?.category).toBe("term");
+    expect(command("记住：项目事实：代码评审日为周五")?.item?.category).toBe("fact");
+    expect(command("记住：偏好：简洁明了")?.item?.category).toBe("preference");
+    expect(command("记住：我希望以后回答时优先查看资料")?.item?.category).toBe("preference");
+    expect(command("记住：我习惯先看 Client 工程")?.item?.category).toBe("preference");
+    expect(command("记住：客户端与 UE 的问题，优先在 Client 工程中排查")?.item)
+      .toMatchObject({ category: "project_rule", title: "客户端、UE", content: "Client" });
+    expect(command("记住：遇到客户端问题，优先去 Client 工程查")?.item)
+      .toMatchObject({ category: "project_rule", title: "客户端", content: "Client" });
+  });
+
+  it("applies both original rules to project selection, indexed hits, real filename and content searches", async () => {
+    const { client, server } = registerProjects();
+    const result = command(rulesText)!;
+    expect(result.message).toContain("已记住 2 条工程定位规则");
+    expect(result.message).not.toContain("待生效");
+    expect(result.items).toMatchObject([
+      { title: "客户端、UE", content: "Client", category: "project_rule" },
+      { title: "策划配置表", content: "Client/DataSrc", category: "project_rule" },
+    ]);
+    for (const message of ["客户端崩溃", "ue 报错", "UE怎么打包", "UE5.4 怎么打包"]) {
+      expect(draft(message).matchedProjects[0].project.id).toBe(client.id);
+    }
+    expect(draft("queue 为空").matchedProjects.some(p => p.project.lookupRule)).toBe(false);
+    const instruction = "客户端的策划配置表里 Rewards.ts 有哪些奖励？";
+    const ctx = draft(instruction);
+    expect(ctx.matchedProjects[0].matchedFiles[0].relPath).toBe("DataSrc/Rewards.ts");
+    expect(ctx.projectHint).toContain("Client/DataSrc");
+    expect(ctx.promptBlock).toContain("优先查找 Client/DataSrc");
+    const [project] = rt.aiCommands.resolveCandidateProjects({ instruction, chatName: "测试部门" });
+    expect(project).toMatchObject({ id: client.id, rootPath: client.rootPath, lookupRule: { directory: "DataSrc" } });
+    expect(rt.aiCommands.resolveCandidateProjects({ instruction, explicitProjectId: server.id })[0].id).toBe(server.id);
+    expect((await rt.projects.findFilesInProject(project, "Rewards", "", 1))).toEqual(["DataSrc/Rewards.ts"]);
+    const hits = await rt.projects.searchInProject(project, "RewardAmount");
+    expect(hits[0].relPath).toBe("DataSrc/Rewards.ts");
+    expect(hits).toHaveLength(3);
+    expect((await rt.projects.searchInProject(project, "OtherValue"))[0].relPath).toBe("App/Fallback.ts");
+    expect(await rt.projects.findFilesInProject(project, "Rewards", "App")).toEqual(["App/Rewards.ts"]);
+    expect((await rt.projects.searchInProject(project, "RewardAmount", { subPath: "App" }))[0].relPath).toBe("App/Rewards.ts");
+    expect(rt.storage.getLocalProject(client.id)?.lookupRule).toBeUndefined();
+    expect(draft("客户端崩溃").matchedProjects[0].project.lookupRule?.directory).toBe("");
+  });
+
+  it("keeps the preferred folder in a draft investigation with preselected IDs and in AI tasks", async () => {
+    const { client } = registerProjects();
+    command(rulesText);
+    rt.configManager.updateFromPatch({
+      ai: { enabled: true, provider: "openai", baseUrl: "https://api.example.com/v1", apiKey: "sk-test", model: "mock" },
+      aiCommand: { engine: "codex_cli" },
+    });
+    const question = "帮我排查策划配置表里的奖励数量";
+    const response = (message: object) => new Response(JSON.stringify({ choices: [{ message }] }));
+    const fetchSpy = vi.spyOn(globalThis, "fetch")
+      .mockResolvedValueOnce(response({ content: null, tool_calls: [{
+        id: "find", type: "function", function: { name: "search_code", arguments: JSON.stringify({ project: "Client", query: "RewardAmount" }) },
+      }] }))
+      .mockResolvedValueOnce(response({ content: JSON.stringify({ summary: "已核实", analysis: "ok", locations: [] }) }));
+    const investigation = await rt.investigator.investigate({ question, projectIds: [client.id], engine: "openai_tools" });
+    expect(investigation.ok).toBe(true);
+    expect(String(fetchSpy.mock.calls[0][1]?.body)).toContain("优先查找 Client/DataSrc");
+    const evidence = String(fetchSpy.mock.calls[1][1]?.body);
+    expect(evidence).toContain("DataSrc/Rewards.ts:1");
+    expect(evidence.indexOf("DataSrc/Rewards.ts:1")).toBeLessThan(evidence.indexOf("App/Rewards.ts:1"));
+    const run = vi.spyOn(rt.aiCommands, "runLocalCliAgent").mockResolvedValue({
+      sessionId: "mock", text: JSON.stringify({ summary: "已核实", analysis: "ok", verification: "", changed_files: [] }),
+    });
+    const task = await rt.aiCommands.enqueueCommand({
+      feishuMessageId: "code-rule", sourceChannel: "console", chatId: "console", chatName: "测试部门",
+      chatType: "p2p", isBotDm: true, rawText: "/ai " + question, sendCard: false,
+    });
+    await rt.aiCommands.waitForIdle();
+    expect(task).toMatchObject({ taskMode: "code", projectId: client.id });
+    expect(run.mock.calls[0][0]).toMatchObject({ cwd: client.rootPath, prompt: expect.stringContaining("优先查找 Client/DataSrc") });
+  }, 20000);
+
+  it("returns a private rule receipt from the bot, without executing a task, and reports inactive targets in the UI", async () => {
+    rt.configManager.updateFromPatch({ aiCommand: { enabled: true, allowBareBotDm: true } });
+    vi.spyOn(rt.feishuUser, "getSafeStatus").mockReturnValue({
+      ...rt.feishuUser.getSafeStatus(), authorized: true, tokenValid: true, openId: "ou_me",
+    });
+    const send = vi.spyOn(rt.feishu, "sendCard").mockResolvedValue("om_rule");
+    const enqueue = vi.spyOn(rt.aiCommands, "enqueueCommand").mockResolvedValue(null);
+    const deliver = (message_id: string, chat_type = "p2p", open_id = "ou_me") => rt.copilot.handleWsMessageReceive({
+      sender: { sender_id: { open_id }, sender_type: "user" },
+      message: { message_id, chat_id: "oc_dm", chat_type, message_type: "text", content: JSON.stringify({ text: rulesText }) },
+    });
+    await deliver("group", "group");
+    await deliver("foreign", "p2p", "ou_other");
+    expect(rt.storage.activeProjectRules()).toHaveLength(0);
+    await deliver("owner");
+    await deliver("owner");
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send.mock.calls[0][1]).toEqual({ receiveId: "ou_me", receiveIdType: "open_id" });
+    expect(JSON.stringify(send.mock.calls[0][0])).toContain("已记住 2 条工程定位规则");
+    expect(enqueue).not.toHaveBeenCalled();
+    const app = createApp(rt);
+    const list = async () => (await app.request("/api/memory/items?category=project_rule")).json();
+    expect(await list()).toMatchObject({ inactiveRuleIds: expect.arrayContaining(rt.storage.activeProjectRules().map(m => m.id)) });
+    registerProjects();
+    expect(await list()).toMatchObject({ inactiveRuleIds: [] });
+  });
+
+  it("keeps rules scoped to live, uniquely registered targets and survives restart, edits and backup", async () => {
+    expect(command(rulesText)?.message).toContain("待生效");
+    const { client } = registerProjects();
+    const snapshot = parseBackup({ schemaVersion: 1, ...rt.storage.exportMemoryBackupData() }, "replace");
+    await rt.stop();
+    rt = new CyberStarRuntime({ dataDir: dir });
+    const route = () => draft("策划配置表").matchedProjects[0]?.project.lookupRule?.directory;
+    expect(route()).toBe("DataSrc");
+    const rule = rt.storage.activeProjectRules().find(r => r.title === "策划配置表")!;
+    rt.storage.updateMemory(rule.id, { content: "Client/App" });
+    expect(route()).toBe("App");
+    rt.storage.updateMemory(rule.id, { status: "archived" });
+    expect(route()).toBeUndefined();
+    rt.storage.updateMemory(rule.id, { status: "open" });
+    expect(route()).toBe("App");
+    rt.storage.deleteMemory(rule.id);
+    expect(route()).toBeUndefined();
+    rt.storage.importMemoryBackupData(snapshot, "merge");
+    expect(route()).toBe("DataSrc");
+    rt.storage.updateLocalProject(client.id, { enabled: false });
+    expect(route()).toBeUndefined();
+    rt.storage.updateLocalProject(client.id, { enabled: true });
+    rt.configManager.updateFromPatch({ memory: { injectIntoTasks: false } });
+    expect(rt.aiCommands.resolveCandidateProjects({ instruction: "策划配置表" })[0].lookupRule).toBeUndefined();
+    expect(route()).toBe("DataSrc");
+    rt.configManager.updateFromPatch({ memory: { enabled: false } });
+    expect(rt.projects.matchProjectsForMessage({ messageText: "策划配置表" })[0].project.lookupRule).toBeUndefined();
+  });
+
+  it("blocks unsafe and ambiguous destinations without persisting unrelated rules or reading new roots", () => {
+    const { client, server } = registerProjects();
+    for (const path of ["Client/../Other", "D:\\Client\\DataSrc", "Client/.git", "/etc", "Client/.env"]) {
+      expect(command("记住：客户端问题定位Client工程。配置表问题优先查 " + path)?.status).toBe("error");
+    }
+    expect(rt.storage.activeProjectRules()).toHaveLength(0);
+    expect(command("记住：配置表问题优先查 Client/Missing")?.message).toContain("待生效");
+    expect(draft("配置表").matchedProjects.some(p => p.project.lookupRule)).toBe(false);
+    rt.storage.updateLocalProject(server.id, { name: client.name });
+    expect(command("记住：客户端问题优先查 Client 工程")?.message).toContain("待生效");
+    expect(draft("客户端").matchedProjects.some(p => p.project.lookupRule)).toBe(false);
+  });
+});
+
 describe("术语库", () => {
   it("persists definitions and updates just the URL, with exact case-insensitive name matching", async () => {
     const first = command(remember);

@@ -3,7 +3,7 @@ import {
   ArrowRight, CheckCircle2, ChevronDown, ChevronRight, Circle, Clock3,
   FlaskConical, Layers3, ListChecks, MessageSquareText, Orbit, Play, Plus, RefreshCw,
   SquareTerminal, Zap, Activity, Inbox, Settings2, Send, ShieldCheck, CircleAlert, ChartColumn,
-  Check, Undo2, X, CalendarClock, Star, UserRound,
+  Check, Undo2, X, CalendarClock, Star, UserRound, Radar,
 } from "lucide-react";
 import type { EventRecord, OverviewResponse, SafeAppConfig } from "../../shared/schemas.js";
 import type { QueueKind, Workbench, WorkItem } from "../../shared/workbench.js";
@@ -177,6 +177,22 @@ export function OverviewPage({ overview, config, recentEvents, onRefresh, onNavi
         <WorkQueue {...{ work, tabs, total, nextStep, onRefresh, onToast, onNavigate }} domain={config.feishu.domain}
           notificationMode={config.feishuCopilot.notificationMode} />
         <div className="desk-side">
+          <section className="surface">
+            <button className="line-title" onClick={() => onNavigate("/matters")}>
+              <Radar />事项托管
+              <span className="muted ml-auto">{work.matters?.active || 0} 项跟进中</span><ChevronRight />
+            </button>
+            {work.matters?.highlights.map(item =>
+              <button className="service-row" key={item.id} onClick={() => onNavigate("/matters#matter-" + item.id)}>
+                <span className="truncate">{item.title}</span>
+                <span className="ml-auto shrink-0 text-amber-700 dark:text-amber-300">{item.attention}</span><ChevronRight />
+              </button>)}
+            <div className="daily-activity">
+              <button onClick={() => onNavigate("/memory#commitments-mine")}><strong>{(briefing?.open ?? 0) - (briefing?.waitingForOthers ?? 0)}</strong>谁在等我</button>
+              <button onClick={() => onNavigate("/memory#commitments-theirs")}><strong>{briefing?.waitingForOthers ?? 0}</strong>我在等谁</button>
+              <button onClick={() => onNavigate("/matters#new")}><strong>＋</strong>新建托管</button>
+            </div>
+          </section>
           {nextStep && !guideOpen && <button className="step" aria-current="step" onClick={() => onNavigate(nextStep[2])}>
             <b>下一步</b>{nextStep[0]}<ChevronRight className="ml-auto" />
           </button>}
@@ -330,12 +346,12 @@ function WorkQueue({ work, tabs, total, domain, nextStep, onRefresh, onToast, on
         const {icon: Icon, name} = kinds[item.kind];
         const isReply = item.kind === "reply";
         const expanded = isReply && preview === item.id;
-        const action = isReply ? "我已处理" : "完成待办";
+        const action = isReply ? "我已处理" : item.needsReview ? "查看交付" : item.waitingForOthers ? "确认收到" : "完成待办";
         const open = () => onNavigate(itemTarget(item));
         const bucket = item.dueBucket;
-        const canPostpone = item.kind === "task" && (bucket === "overdue" || bucket === "today") && item.dueText;
+        const canPostpone = item.kind === "task" && !item.needsReview && (bucket === "overdue" || bucket === "today") && item.dueText;
         const reason = focus.get(item);
-        const secondary = item.state === "failed" || canPostpone ? name : reason || name;
+        const secondary = item.state === "failed" || item.waitingForOthers || canPostpone ? name : reason || name;
         return <div className="queue-record" key={item.kind + item.id}>
           {index === 0 && focus.size > 0 && <h3 className="queue-group first"><Star />今日优先</h3>}
           {index === focus.size && focus.size > 0 && <h3 className="queue-group">其他待处理</h3>}
@@ -365,9 +381,9 @@ function WorkQueue({ work, tabs, total, domain, nextStep, onRefresh, onToast, on
                 aria-label={"顺延到明天 · " + item.title} onClick={() => void mark(item, "postpone")}>
                 <CalendarClock />顺延到明天
               </button>}
-              <button disabled={busy} className="queue-action queue-finish" onClick={() => void mark(item, "complete")}
+              <button disabled={busy} className="queue-action queue-finish" onClick={() => item.needsReview ? open() : void mark(item, "complete")}
                 aria-label={action + " · " + item.title} title={isReply ? "移出待处理，不发送消息" : action}>
-                <Check />{action}
+                {item.needsReview ? <ChevronRight /> : <Check />}{action}
               </button>
             </div>}
           </div>

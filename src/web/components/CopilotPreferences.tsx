@@ -478,19 +478,19 @@ export function CopilotPreferences({
                   {toggle(
                     "enableLinkResolution",
                     "解析消息中的链接",
-                    "使用本机工具只读查看相关文档和表格。",
+                    "只读获取公开网页、X 帖子和工作文档，供副驾起草回复。",
                   )}
                   {toggle(
                     "autoResolveInternalLinks",
-                    "自动解析工作链接",
-                    "仅针对单聊、@我 和用表情唤回的消息。",
+                    "起草前自动读取链接",
+                    "单聊、群里 @我 和表情捞回时，每次最多读取 2 个链接。访问公开网页时不携带登录凭据。",
                     !c.enableLinkResolution,
                   )}
                 </div>
                 {((c.enableLinkResolution && c.autoResolveInternalLinks) ||
                   invalid("linkResolverDomains")) && (
                   <div className="mt-4">
-                    <Field title="其他自动解析域名（可选）">
+                    <Field title="交给本地 Agent 解析的其他可信域名（可选）">
                       <input
                         className={field}
                         {...attrs("linkResolverDomains")}

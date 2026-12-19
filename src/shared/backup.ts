@@ -9,12 +9,28 @@ import {
 const requiredText = z.string().trim().min(1);
 const text = z.string().optional();
 const count = z.number().int().nonnegative().optional();
+const signal = z.enum(["progress", "blocked", "review"]);
+const matterBackup = z.object({
+  title: requiredText.min(2).max(120), goal: z.string().max(300), dueText: z.string(),
+  keywords: z.array(requiredText.min(2).max(60)).min(1).max(8),
+  commitmentIndexes: z.array(z.number().int().nonnegative()).max(20),
+  status: z.enum(["active", "paused", "done"]), signal,
+  createdAt: z.string().datetime(), updatedAt: z.string().datetime(),
+  events: z.array(z.object({
+    source: z.enum(["message", "command", "proposal", "commitment", "manual", "system", "git"]),
+    ref: z.string(), label: z.string(), text: z.string(), at: z.string().datetime(), chatId: text, signal,
+  })).min(1).max(60),
+});
+export type MatterBackup = z.infer<typeof matterBackup>;
 const contents = z.object({
   schemaVersion: z.literal(1),
   exportedAt: text,
   config: z.record(z.unknown()).optional(),
+  matters: z.array(matterBackup).optional(),
   memories: z.array(z.object({
     title: requiredText, content: text, contactName: text, chatId: text, chatName: text,
+    direction: z.enum(["mine", "theirs"]).optional(), counterpartyId: text,
+    delivery: z.object({ messageId: requiredText, text: requiredText, at: z.string().datetime() }).optional(),
     category: MemoryCategorySchema.optional(), sourceType: MemorySourceTypeSchema.optional(),
     sourceRef: text, dueText: text, status: MemoryStatusSchema.optional(), importance: UrgencySchema.optional(),
     tags: z.array(z.string()).optional(), createdAt: text, updatedAt: text,

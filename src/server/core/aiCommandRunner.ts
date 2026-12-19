@@ -34,6 +34,7 @@ import {
   type LocalResolverEngine,
 } from "./linkResolver.js";
 import { isSensitiveOrIgnoredFile, type LocalProjectIndex } from "./projectIndex.js";
+import { lookupHint } from "./projectRules.js";
 import {
   assertSafeWindowsCmdArgs,
   extractBalancedJsonObject,
@@ -1683,6 +1684,23 @@ export class AiCommandRunner {
       }
     }
 
+    // Keep explicit choices and verified paths first, then apply remembered rules
+    // before weaker signals such as a filename shared by several repositories.
+    const matched = this.projectIndex.matchProjectsForMessage({
+      chatName: opts.linkedDraft?.chatName || opts.chatName,
+      senderName: opts.linkedDraft?.senderName,
+      messageText: combinedText,
+      ruleText: [opts.instruction, opts.linkedDraft?.originalText].filter(Boolean).join("\n"),
+      useRules: this.configManager.config.memory.injectIntoTasks,
+      limit: 3,
+    });
+    for (const { project } of matched) {
+      if (!project.lookupRule) continue;
+      const idx = ordered.findIndex(p => p.id === project.id);
+      if (idx >= 0) ordered[idx] = project;
+      else ordered.push(project);
+    }
+
     // 3) Indexed file basename hits (catches Windows absolute paths like D:\...\SampleConfigChecker.java)
     if (basenames.length > 0) {
       const scoredByFile: Array<{ project: LocalProjectRecord; hits: number }> = [];
@@ -1709,12 +1727,6 @@ export class AiCommandRunner {
     }
 
     // 5) Standard projectIndex scoring (chat bindings + aliases + symbols)
-    const matched = this.projectIndex.matchProjectsForMessage({
-      chatName: opts.linkedDraft?.chatName || opts.chatName,
-      senderName: opts.linkedDraft?.senderName,
-      messageText: combinedText,
-      limit: 3,
-    });
     for (const m of matched) {
       pushUnique(m.project);
     }
@@ -1851,6 +1863,7 @@ export class AiCommandRunner {
       return [
         `### 工程 ${idx + 1}: ${p.name} (${meta})`,
         `本地路径: ${p.rootPath}`,
+        lookupHint(p),
         p.description ? `简介: ${p.description}` : "",
         agentsGuide
           ? `工程指南 (${agentsGuide.fileName}):\n<project_agents_md project="${p.name}">\n${agentsGuide.content}\n</project_agents_md>`
@@ -2342,7 +2355,7 @@ export class AiCommandRunner {
     extraSystemPrompt?: string;
     imagePaths?: string[];
   }): { resumePrompt: string; fallbackPrompt: string } {
-    const knowledge = this.taskKnowledge(opts.cmd, opts.followUpText);
+    const knowledge = [this.taskKnowledge(opts.cmd, opts.followUpText), ...opts.projects.map(lookupHint)].filter(Boolean).join("\n");
     const imgLine =
       opts.imagePaths && opts.imagePaths.length > 0
         ? `\n附带图片文件：${opts.imagePaths.join(" , ")}`
@@ -3048,7 +3061,7 @@ export class AiCommandRunner {
         status: "completed",
         summary: `CyberStar ${cmdCfg.prefix} 代码与动作执行助手使用指南`,
         analysis:
-          "在机器人私聊中可用「记住：术语 是 含义」「查询：术语」「更新：术语 改为 新含义」「忘记：术语」管理本机术语库。\n\n" +
+          "在机器人私聊中用「记住：」添加术语、项目事实、个人偏好和工程定位规则，例如「记住：配置表问题优先查 Client/DataSrc」。术语支持「查询：术语」「更新：术语 改为 新含义」「忘记：术语」。\n\n" +
           `在任意飞书会话发送以 \`${cmdCfg.prefix}\` 开头的消息（或在 CyberStar 机器人私聊中直接发消息），CyberStar 会自动判断任务类型：\n` +
           `- **办公/表格动作模式**：只读核验飞书多维表格/文档/任务及本机硬件信息 → 先推送「待确认执行方案卡片」→ 你点「✅ 确认并执行」后再实际写入并回读验收。\n` +
           `- **代码修复模式**：自动关联本地工程与副驾草稿 → 排查改代码并跑测试 → 推送 Diff 卡片供你确认 Commit/Push。\n\n` +

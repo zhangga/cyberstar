@@ -14,7 +14,7 @@ import {
   type Urgency,
 } from "../../shared/schemas.js";
 import { formatBriefingEventLines } from "./calendarHelper.js";
-import { getCommitmentTiming } from "../../shared/commitments.js";
+import { commitmentCardTitle, getCommitmentTiming } from "../../shared/commitments.js";
 import { recapTrendRows, type ValueReport } from "../../shared/valueReport.js";
 import { extractLinksFromText } from "./feishuUser.js";
 import { selectManualResolvableLinks } from "./linkResolver.js";
@@ -1116,6 +1116,7 @@ export class FeishuClient {
     payload: DailyCard,
     asOf: Date,
     trendDays: TrendDays = 1,
+    privateTarget = false,
   ): Array<Record<string, unknown>> {
     const { openCommitments, helpedIds = [] } = payload;
     const cardKind = "weekdayLabel" in payload ? "morning" : "recap";
@@ -1136,18 +1137,18 @@ export class FeishuClient {
 
     actionable.forEach((m, idx) => {
       const icon = m.importance === "high" ? "🔴" : "📌";
-      const who = m.contactName ? `（${m.contactName}）` : "";
+      const title = commitmentCardTitle(m, !privateTarget).replace(/[<>\[\]*_\r\n]/g, " ");
       const due = m.dueText ? ` · ⏰ ${getCommitmentTiming(m, asOf).label}` : "";
       const helped = helpedIds.includes(m.id);
       els.push({
         tag: "markdown",
-        content: `${idx + 1}. ${icon} **${m.title}**${who}${due}` +
+        content: `${idx + 1}. ${icon} **${title}**${due}` +
           (helped ? "\n<font color='green'>「差点忘了」已记录</font>" : ""),
       });
       const target: Record<string, string> = { memoryId: String(m.id), expectedUpdatedAt: m.updatedAt, cardKind };
       if (trendDays !== 1) target.days = String(trendDays);
       const buttons: DailyButton[] = [
-        { label: "已完成", primary: true, value: { action: "memory_mark_done", ...target } },
+        { label: m.delivery ? "验收完成" : "已完成", primary: true, value: { action: "memory_mark_done", ...target } },
         { label: "改到明天", value: { action: "memory_snooze_tomorrow", ...target } },
       ];
       if (!helped) buttons.push({ label: "差点忘了", value: { action: "memory_helped", ...target } });
@@ -1156,8 +1157,7 @@ export class FeishuClient {
 
     if (total > actionable.length) {
       const restLines = openCommitments.slice(interactive, visible).map((m, idx) => {
-        const who = m.contactName ? `（${m.contactName}）` : "";
-        return `${interactive + idx + 1}. ${m.title}${who}`;
+        return `${interactive + idx + 1}. ${commitmentCardTitle(m, !privateTarget).replace(/[<>\[\]*_\r\n]/g, " ")}`;
       });
       const hidden = total - actionable.length - restLines.length;
       if (hidden > 0) {
@@ -1174,7 +1174,7 @@ export class FeishuClient {
 
   static buildMemoryRecapCard(
     recap: MemoryRecapPayload,
-    opts: { consoleUrl?: string; trendDays?: TrendDays } = {},
+    opts: { consoleUrl?: string; trendDays?: TrendDays; privateTarget?: boolean } = {},
   ): Record<string, unknown> {
     const elements: Array<Record<string, unknown>> = [];
     const days = recap.valueReport ? opts.trendDays ?? 1 : 1;
@@ -1192,7 +1192,7 @@ export class FeishuClient {
 
     elements.push({ tag: "hr" });
     const asOf = new Date(recap.dateLabel + "T12:00:00");
-    elements.push(...FeishuClient.buildInteractiveCommitmentElements(recap, Number.isNaN(asOf.getTime()) ? new Date() : asOf, days));
+    elements.push(...FeishuClient.buildInteractiveCommitmentElements(recap, Number.isNaN(asOf.getTime()) ? new Date() : asOf, days, opts.privateTarget));
 
     if (recap.recentContacts.length > 0) {
       const contactLine = recap.recentContacts
@@ -1300,6 +1300,7 @@ export class FeishuClient {
       const lines = plan.focus.map((item, index) => {
         // Never put a local AI instruction or a private message summary into a group card.
         const title = item.kind === "command" ? `AI 任务 #${item.id}` :
+          item.waitingForOthers && !opts.privateTarget ? `承诺 #${item.id}` :
           item.kind === "reply" && !opts.privateTarget ? `飞书回复 #${item.id}` : item.title;
         return `${index + 1}. ${title.replace(/[<>\[\]*_\r\n]/g, " ").slice(0, 64)} · ${item.reason}`;
       });
@@ -1307,6 +1308,10 @@ export class FeishuClient {
         ? "**今日优先**\n" + lines.join("\n") : "暂时没有需要优先处理的事项。" });
     }
 
+    if (opts.privateTarget && briefing.matters?.attention) {
+      const lines = briefing.matters.highlights.map(m => "- " + m.title.replace(/[<>\[\]*_\r\n]/g, " ").slice(0, 64) + " · " + m.attention);
+      elements.push({ tag: "markdown", content: "**托管事项需关注（" + briefing.matters.attention + "）**\n" + lines.join("\n") });
+    }
     elements.push({ tag: "hr" });
 
     if (briefing.calendarConnected) {
@@ -1330,7 +1335,7 @@ export class FeishuClient {
     }
 
     elements.push({ tag: "hr" });
-    elements.push(...FeishuClient.buildInteractiveCommitmentElements(briefing, briefingDate));
+    elements.push(...FeishuClient.buildInteractiveCommitmentElements(briefing, briefingDate, 1, opts.privateTarget));
 
     if (opts.consoleUrl) {
       elements.push({

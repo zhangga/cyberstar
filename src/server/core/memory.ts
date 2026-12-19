@@ -17,6 +17,9 @@ import type { ConfigManager } from "../config.js";
 import { selectReplyExamples, type Storage } from "../storage.js";
 import { describeConversationStyle } from "./conversationStyle.js";
 import { applyKnowledgeCommand, parseKnowledgeCommand, termQuestion } from "./knowledge.js";
+import { lookupHint } from "./projectRules.js";
+import { captureCounterpartyPromise, observeDeliveries } from "./counterpartyCommitments.js";
+import type { FeishuUserChatItem, FeishuUserMessageItem } from "./feishuUser.js";
 import type { AITriageClient } from "./ai.js";
 import type { EventBus } from "./bus.js";
 import { formatWeekdayZh } from "./calendarHelper.js";
@@ -28,7 +31,7 @@ import type { LocalProjectIndex } from "./projectIndex.js";
 const LAST_RECAP_DATE_KV = "memory_last_recap_date";
 const LAST_MORNING_BRIEFING_DATE_KV = "memory_last_morning_briefing_date";
 
-const ACTION = /发(?:给|送|[你您我]|群里|出来?|到|一?份|报告|文档|方案|邮件|版)|给[你您我]|回[你您]|回复|反馈|确认|核对|同步|跟进|安排|提交|交付|搞定|处理|看一?下|过一?遍|评审|上线|合并|排查|修复|解决|整理|更新|补充|完成|给.{0,6}(?:结果|结论|答复)|再[发回看改]|发[。！!~～]*$/;
+const ACTION = /发(?:给|送|[你您我]|群里|出来?|到|一?[份个]|报告|文档|方案|邮件|版)|给[你您我]|回[你您]|回复|反馈|确认|核对|同步|跟进|安排|提交|交付|提供|上传|搞定|处理|看一?下|过一?遍|评审|上线|合并|排查|修复|解决|整理|更新|补充|完成|给.{0,6}(?:结果|结论|答复)|再[发回看改]|发[。！!~～]*$/;
 const QUESTION = /[?？]|[吗么呢][。！!~～]*$|(?:能不能|能否|可不可以|要不要|什么时候|怎么|谁来|是否|几点|啥时候|请问|对不对|行不行)/;
 const NOT_A_PROMISE = /(?:已经|刚刚|不用|不必|无需|别再|不要|不能|没法|没时间|来不及|不确定|不一定|不保证|恐怕|可能|也许|如果|要是|帮我|麻烦你|请你|你来|你负责|你把)|(?:已|刚|不|不会|没|不想)(?:发|回|提|看|改|处理|确认|完成|同步|解决|修复|提交|给|跟进|安排|上线)|了[。！!~～]*$/;
 const OTHER_ACTOR = /^(?:你|您|他|她|对方|大家|请|麻烦)|(?:发给?|回复?|给)我|(?<![给发回向帮跟和])(?:你|您|他|她|对方|大家)(?:今天|明天|明早|后天|下周|会|再|先|去|能|要|也|帮|有空|负责|把|发|提|回|给|处理|确认|看|改)/;
@@ -46,6 +49,31 @@ function promiseStatement(reply: string): string {
     if (explicit || findCommitmentDueText(clean)) return clean;
   }
   return "";
+}
+
+// Apply stricter actor and tense checks to unprompted incoming messages than
+// to a known reply. A dated request, status update or quote isn't a promise.
+function isCounterpartyPromise(clean: string): boolean {
+  if (!promiseStatement(clean) ||
+      /(?:表示|争取|尽量|希望|需要|想让|想请|想问|不了|暂时|未能|无法|还没|尚未|刚|昨天|上周|谢谢|辛苦|例如|比如|“|「|"|https?:\/\/|给[你您]的|[已没不](?:把|提供|上传))/.test(clean) ||
+      /^(?:之前|我(?:听说|说|之前|忘了|漏了|在等))/.test(clean)) return false;
+  const due = findCommitmentDueText(clean);
+  const start = due && clean.startsWith(due) ? clean.slice(due.length).trim() : clean;
+  const toMe = /(?:给|回|发|帮|向)[你您]/.test(clean);
+  if (!/^我(?!们|的)/.test(start)) return toMe && /^(?:再|会|先|把|给|回|发|帮|向)/.test(start);
+  return Boolean(due || toMe || /^我(?:来|会|负责|先|马上|稍后|去|这边|跟进|处理|安排|整理|修复|提交|同步|确认|更新|反馈)/.test(clean));
+}
+
+function incomingParts(text: string, grouped = false): { statement: string; rest: string } {
+  let statement = "";
+  const rest: string[] = [];
+  for (const part of text.split(/(?<=[。？！?!；;\n])|[，,](?=\s*(?:麻烦|请|你|您|帮我))/)) {
+    const body = grouped ? part.trim().replace(/^[^：:\s]{1,40}:\s+/, "") : part.trim();
+    const clean = body.replace(/^@\S+\s+/, "").replace(/^(?:好的?|收到|没问题)[，,\s]+/, "").trim();
+    if (clean && isCounterpartyPromise(clean)) statement ||= clean;
+    else rest.push(part);
+  }
+  return { statement, rest: rest.join(" ").trim() };
 }
 
 function localDateKey(d = new Date()): string {
@@ -249,11 +277,12 @@ export class MemoryCore {
     try {
       const result = applyKnowledgeCommand(this.storage, command, opts.dryRun);
       if (result.status === "created" || result.status === "updated" || result.status === "forgotten") {
-        this.bus.emit({ type: "memory", data: { event: "term_" + result.status, id: result.item?.id } });
+        const event = result.items ? "memory_created" : "term_" + result.status;
+        this.bus.emit({ type: "memory", data: { event, id: result.item?.id } });
       }
       return result;
     } catch (err) {
-      return { status: "error", message: err instanceof Error ? err.message : "术语操作失败，请稍后重试。" };
+      return { status: "error", message: err instanceof Error ? err.message : "记忆操作失败，请稍后重试。" };
     }
   }
 
@@ -436,11 +465,13 @@ export class MemoryCore {
         commitment: "待办/承诺",
         fact: "事实记忆",
         term: "术语解释",
+        project_rule: "工程定位规则",
         preference: "个人偏好",
         contact_note: "人物备忘",
       };
       const lines = memories.map((m) => {
-        const statusTag = m.category === "commitment" && m.status === "open" ? "未闭环" : "";
+        const statusTag = m.category === "commitment" && m.status === "open"
+          ? m.direction === "theirs" ? (m.delivery ? "对方承诺，待我验收" : "等待对方兑现") : "未闭环" : "";
         const due = m.dueText ? `（截止：${m.dueText.slice(0, 32)}）` : "";
         const tag = statusTag ? `${catLabel[m.category]}·${statusTag}` : catLabel[m.category];
         const titleClean = m.title.trim().slice(0, 80);
@@ -473,7 +504,8 @@ export class MemoryCore {
                 )
                 .join("、")}`
             : "";
-        return `- 工程 ${hit.project.name}${branch}${desc}${filesStr}`;
+        const hint = lookupHint(hit.project);
+        return `- 工程 ${hit.project.name}${branch}${desc}${hint ? "\n  " + hint : ""}${filesStr}`;
       });
       sections.push(
         `【可能关联的本地工程（仅提供路径与模块参考，不含源码）】\n${projLines.join("\n")}`,
@@ -489,10 +521,9 @@ export class MemoryCore {
 
       const primary = matchedProjects[0];
       const topFiles = primary.matchedFiles.slice(0, 2).map((f) => f.relPath);
-      projectHint =
-        topFiles.length > 0
-          ? `📁 关联工程：${primary.project.name}（${topFiles.join("、")}）`
-          : `📁 关联工程：${primary.project.name}`;
+      const directory = primary.project.lookupRule?.directory;
+      projectHint = `📁 关联工程：${primary.project.name}${directory ? "/" + directory : ""}` +
+        (topFiles.length ? `（${topFiles.join("、")}）` : "");
     }
 
     const rawPromptBlock = sections.join("\n\n");
@@ -627,19 +658,51 @@ export class MemoryCore {
     this.bus.emit({ type: "memory", data: { event: "memory_created", id: saved.id } });
   }
 
-  /**
-   * Capture commitments / asks from high-priority incoming Feishu messages.
-   */
+  /** Inspect individual messages before unread grouping changes the speaker,
+   * timing or text. Only use the scanner's already authorized local window. */
+  observeIncomingCommitments(chat: FeishuUserChatItem, messages: FeishuUserMessageItem[], selfId: string): void {
+    const { enabled, autoExtractCommitments } = this.configManager.config.memory;
+    if (!enabled || !autoExtractCommitments || !selfId) return;
+    const own = new Set(messages.filter(m => m.senderId === selfId).map(m => m.messageId));
+    const incoming = messages.filter(m => m.senderId !== selfId && !m.mentionedAll &&
+      !m.mentions?.some(mention => mention.id && mention.id !== selfId));
+    let count = 0;
+    for (const m of incoming) {
+      if (chat.chatType === "group" && !(m.mentionedMe || (m.parentId && own.has(m.parentId)))) continue;
+      const { statement } = incomingParts(m.text);
+      if (statement && captureCounterpartyPromise(this.storage, {
+        chatId: chat.chatId, chatName: chat.name, contactName: m.senderName || (chat.chatType === "p2p" ? chat.name : "群成员"),
+        senderId: m.senderId, messageId: m.messageId, at: new Date(m.createdAtMs), statement,
+      })) count++;
+    }
+    count += observeDeliveries(this.storage, chat.chatId, incoming);
+    if (count) this.bus.emit({ type: "memory", data: { event: "counterparty_updated", count } });
+  }
+
+  /** Capture high-priority requests separately from the sender's promises. */
   async onIncomingImportantDraft(
     draft: CopilotDraftRecord,
-    opts: { allowSimulated?: boolean } = {},
+    opts: { allowSimulated?: boolean; messagesObserved?: boolean } = {},
   ): Promise<MemoryRecord[]> {
     const cfg = this.configManager.config.memory;
     if (!cfg.enabled || !cfg.autoExtractCommitments) return [];
     if (!opts.allowSimulated && draft.feishuMessageId.startsWith("sim_")) return [];
-    if (draft.urgency !== "high") return [];
-
-    return this.extractAndStoreFromDraft(draft, "incoming");
+    const { statement, rest } = incomingParts(draft.originalText, draft.chatType === "group");
+    const saved: MemoryRecord[] = [];
+    if (statement && !opts.messagesObserved && (draft.chatType === "p2p" || draft.addressed)) {
+      const item = captureCounterpartyPromise(this.storage, {
+        chatId: draft.chatId, chatName: draft.chatName, contactName: draft.senderName || draft.chatName,
+        messageId: draft.feishuMessageId, senderId: draft.senderId, at: new Date(draft.messageCreatedAt), statement,
+      });
+      if (item) {
+        saved.push(item);
+        this.bus.emit({ type: "memory", data: { event: "memory_created", id: item.id } });
+      }
+    }
+    if (draft.urgency === "high" && (!statement || REQUEST.test(rest))) {
+      saved.push(...await this.extractAndStoreFromDraft(statement ? { ...draft, originalText: rest } : draft, "incoming"));
+    }
+    return saved;
   }
 
   private async extractAndStoreFromDraft(
@@ -697,7 +760,9 @@ export class MemoryCore {
       } else if (direction === "sent") {
         // The model sees both sides and can mistakenly restate a request as
         // a promise, even when the only response is a clarification question.
-        if (!heuristic && (!finalReply || QUESTION.test(finalReply) || NOT_A_PROMISE.test(finalReply) || OTHER_ACTOR.test(finalReply) ||
+        if (incomingParts(draft.originalText, draft.chatType === "group").statement) {
+          items = [...fallback, ...items.filter(item => item.category !== "commitment")];
+        } else if (!heuristic && (!finalReply || QUESTION.test(finalReply) || NOT_A_PROMISE.test(finalReply) || OTHER_ACTOR.test(finalReply) ||
             /^(?:收到|好的?|嗯嗯?|了解|谢谢|没问题)[。!！~～]*$/.test(finalReply.trim()))) {
           items = items.filter(item => item.category !== "commitment");
         } else if (heuristic && !items.some(item => item.category === "commitment")) {
@@ -711,7 +776,7 @@ export class MemoryCore {
       const otherPrefix = (sent ? "incoming:" : "sent:") + draft.id + ":";
       const prior = [0, 1, 2].map(i => this.storage.getMemoryBySourceRef(otherPrefix + i))
         .filter((m): m is MemoryRecord => m !== null && m.chatId === draft.chatId);
-      const priorCommitments = prior.filter(m => m.category === "commitment");
+      const priorCommitments = prior.filter(m => m.category === "commitment" && m.direction !== "theirs");
       const incomingAt = new Date(draft.messageCreatedAt);
       const base = sent ? observedAt ?? new Date(draft.updatedAt) : incomingAt;
       const saved: MemoryRecord[] = [];
@@ -860,6 +925,7 @@ export class MemoryCore {
     const { host, port } = this.configManager.config.server;
     const safeHost = host === "0.0.0.0" || host === "::" ? "127.0.0.1" : host;
     const card = FeishuClient.buildMemoryRecapCard(recap, {
+      privateTarget: this.configManager.config.feishu.receiveIdType !== "chat_id",
       consoleUrl: `http://${safeHost}:${port}`,
     });
 
@@ -962,6 +1028,7 @@ export class MemoryCore {
     return {
       helpedIds: this.storage.activity.helpedIds(openCommitments.map(m => m.id)),
       priorities: board.briefing,
+      matters: this.storage.matters.summary(now),
       dateLabel: localDateKey(now),
       weekdayLabel: formatWeekdayZh(now),
       pendingDrafts: board.counts.reply,

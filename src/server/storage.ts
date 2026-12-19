@@ -1,7 +1,9 @@
 import type { QueueKind, WorkItem, Workbench, DueBucket, DailyPriorities } from "../shared/workbench.js";
 import { getCommitmentTiming, compareCommitments } from "../shared/commitments.js";
+import { MatterStore } from "./core/matters.js";
 import { prioritizeDay } from "./core/dailyPriorities.js";
 import { validateTerm } from "./core/knowledge.js";
+import { validateProjectRule } from "./core/projectRules.js";
 import { AssistantActivity } from "./core/assistantActivity.js";
 import { AI_COMMAND_FILTERS } from "../shared/aiCommandFilters.js";
 import { isEditedReplySample, normalizeReplyText, stripAiGeneratedTag } from "../shared/replyTag.js";
@@ -181,6 +183,7 @@ export function selectReplyExamples(samples: ReplySampleRecord[], maxSamples: nu
 export class Storage {
   readonly dbPath: string;
   readonly activity: AssistantActivity;
+  readonly matters: MatterStore;
   private db: DatabaseSync;
 
   constructor(dbPath: string) {
@@ -196,6 +199,7 @@ export class Storage {
     }
     this.initSchema();
     this.activity = new AssistantActivity(this.db);
+    this.matters = new MatterStore(this.db, id => this.getMemory(id), nextRevision);
     this.activity.syncDeadlines(this.openCommitments(new Date(), true));
   }
 
@@ -344,6 +348,8 @@ export class Storage {
       CREATE INDEX IF NOT EXISTS idx_memories_created ON memories(created_at DESC);
       CREATE UNIQUE INDEX IF NOT EXISTS idx_active_terms ON memories(title COLLATE NOCASE)
         WHERE category = 'term' AND status = 'open';
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_active_project_rules ON memories(title COLLATE NOCASE)
+        WHERE category = 'project_rule' AND status = 'open';
 
       CREATE TABLE IF NOT EXISTS memory_search_tokens (
         token TEXT NOT NULL,
@@ -531,6 +537,12 @@ export class Storage {
     `);
 
     // Idempotent schema migrations for existing DBs
+    const memoryFields = this.db.prepare("PRAGMA table_info(memories)").all();
+    for (const [column, fallback] of [["direction", "mine"], ["counterparty_id", ""], ["delivery", ""]]) {
+      if (!memoryFields.some(field => field.name === column)) {
+        this.db.exec(`ALTER TABLE memories ADD COLUMN ${column} TEXT NOT NULL DEFAULT '${fallback}'`);
+      }
+    }
     const cols = this.db.prepare("PRAGMA table_info(copilot_drafts)").all() as Array<{
       name?: string;
     }>;
@@ -788,7 +800,17 @@ export class Storage {
     if (developer) collect(this.db, "command", "ai_commands", "status='awaiting_confirm'",
       "instruction", "coalesce(nullif(project_name,''),'AI 任务')");
     if (includeMeego) collect(this.db, "proposal", "meego_proposals", "status='pending'", "work_item_name", "project_name");
-    const briefing = prioritizeDay(queue, this.openCommitments(now, true), now);
+    const tasks = this.openCommitments(now, true);
+    const origins = new Map<string, number>();
+    const replies = queue.filter(item => item.kind === "reply").map(item => item.id);
+    if (replies.length && tasks.some(t => t.sourceRef.startsWith("counterparty:"))) {
+      // One group draft may combine several messages. Only use the IDs internally for ranking.
+      const ids = replies.map(() => "?").join(",");
+      const sources = this.db.prepare(`SELECT feishu_message_id, draft_id FROM copilot_seen_messages WHERE draft_id IN (${ids})
+        UNION ALL SELECT feishu_message_id, id FROM copilot_drafts WHERE id IN (${ids})`).all(...replies, ...replies);
+      for (const source of sources) origins.set("counterparty:" + source.feishu_message_id, Number(source.draft_id));
+    }
+    const briefing = prioritizeDay(queue, tasks, now, origins);
     recent.sort((a,b) => b.time.localeCompare(a.time));
     return { counts, today, briefing, queue, recent: recent.slice(0,5) };
   }
@@ -1519,6 +1541,11 @@ export class Storage {
     return {
       id: Number(r.id),
       category: String(r.category ?? "fact") as MemoryCategory,
+      ...(r.category === "commitment" ? {
+        direction: r.direction === "theirs" ? "theirs" as const : "mine" as const,
+        ...(r.counterparty_id ? { counterpartyId: String(r.counterparty_id) } : {}),
+        ...(r.delivery && r.direction === "theirs" ? { delivery: JSON.parse(String(r.delivery)) } : {}),
+      } : {}),
       title: String(r.title ?? ""),
       content: String(r.content ?? ""),
       contactName: String(r.contact_name ?? ""),
@@ -1649,20 +1676,25 @@ export class Storage {
       updatedAt?: string;
     },
   ): MemoryRecord {
-    const now = new Date().toISOString();
-    const createdAt = input.createdAt || now;
-    const updatedAt = input.updatedAt || now;
-    const cleanTags = Array.from(new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean)));
-    return this.transaction(() => {
+    return this.insertMemories([input])[0];
+  }
+
+  insertMemories(inputs: Parameters<Storage["insertMemory"]>[0][]): MemoryRecord[] {
+    return this.transaction(() => inputs.map(input => {
+      const now = new Date().toISOString();
+      const createdAt = input.createdAt || now;
+      const updatedAt = input.updatedAt || now;
+      const cleanTags = Array.from(new Set((input.tags ?? []).map((t) => t.trim()).filter(Boolean)));
       if (input.category === "term") this.checkTerm(input);
+      if (input.category === "project_rule") this.checkProjectRule(input);
       const res = this.db
         .prepare(
           `
           INSERT INTO memories (
             category, title, content, contact_name, chat_id, chat_name,
             source_type, source_ref, due_text, status, importance, tags,
-            created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            created_at, updated_at, direction, counterparty_id, delivery
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
           `,
         )
         .run(
@@ -1680,9 +1712,13 @@ export class Storage {
           JSON.stringify(cleanTags),
           createdAt,
           updatedAt,
+          input.direction ?? "mine",
+          input.counterpartyId ?? "",
+          input.direction === "theirs" && input.delivery ? JSON.stringify(input.delivery) : "",
         );
       const record: MemoryRecord = {
         ...input,
+        ...(input.category === "commitment" ? { direction: input.direction ?? "mine" } : {}),
         title: input.title.trim(),
         content: input.content.trim(),
         contactName: input.contactName.trim(),
@@ -1698,7 +1734,7 @@ export class Storage {
       this.syncMemorySearchTokens(record);
       this.activity.commitment(record);
       return record;
-    });
+    }));
   }
 
   getMemory(id: number): MemoryRecord | null {
@@ -1709,10 +1745,25 @@ export class Storage {
   }
 
   getActiveTerm(name: string): MemoryRecord | null {
-    const row = this.db.prepare(
-      "SELECT * FROM memories WHERE category='term' AND status='open' AND title=? COLLATE NOCASE",
-    ).get(name.trim());
+    return this.getActiveKnowledge("term", name);
+  }
+
+  getActiveKnowledge(category: MemoryCategory, title: string, content?: string): MemoryRecord | null {
+    const row = this.db.prepare(`SELECT * FROM memories WHERE category=? AND status='open'
+      AND title=? COLLATE NOCASE AND chat_id='' AND chat_name='' AND contact_name=''
+      AND (? IS NULL OR content=?) LIMIT 1`).get(category, title.trim(), content ?? null, content ?? null);
     return row ? this.mapMemoryRow(row) : null;
+  }
+
+  activeProjectRules(): MemoryRecord[] {
+    return this.db.prepare("SELECT * FROM memories WHERE category='project_rule' AND status='open' ORDER BY id DESC")
+      .all().map(row => this.mapMemoryRow(row));
+  }
+
+  private checkProjectRule(item: Omit<MemoryRecord, "id" | "createdAt" | "updatedAt">, id?: number) {
+    validateProjectRule(item);
+    const old = item.status === "open" && this.getActiveKnowledge("project_rule", item.title);
+    if (old && old.id !== id) throw new Error("该关键词已有工程定位规则，请先编辑或归档旧规则。");
   }
 
   private checkTerm(item: Omit<MemoryRecord, "id" | "createdAt" | "updatedAt">, id?: number): void {
@@ -1733,6 +1784,9 @@ export class Storage {
       Pick<
         MemoryRecord,
         | "category"
+        | "direction"
+        | "counterpartyId"
+        | "delivery"
         | "title"
         | "content"
         | "contactName"
@@ -1757,12 +1811,20 @@ export class Storage {
         : existing.tags,
       updatedAt,
     };
+    if (next.category !== "commitment") {
+      delete next.direction;
+      delete next.counterpartyId;
+    } else {
+      next.direction ??= "mine";
+    }
+    if (next.direction !== "theirs" || !next.delivery) delete next.delivery;
     this.transaction(() => {
       if (next.category === "term") {
         next.title = next.title.trim();
         next.content = next.content.trim();
         this.checkTerm(next, id);
       }
+      if (next.category === "project_rule") this.checkProjectRule(next, id);
       this.db
         .prepare(
           `
@@ -1778,6 +1840,9 @@ export class Storage {
             status = ?,
             importance = ?,
             tags = ?,
+            direction = ?,
+            counterparty_id = ?,
+            delivery = ?,
             updated_at = ?
           WHERE id = ?
           `,
@@ -1794,11 +1859,15 @@ export class Storage {
           next.status,
           next.importance,
           JSON.stringify(next.tags),
+          next.direction ?? "mine",
+          next.counterpartyId ?? "",
+          next.delivery ? JSON.stringify(next.delivery) : "",
           next.updatedAt,
           id,
         );
       this.syncMemorySearchTokens(next);
       this.activity.commitment(next, existing);
+      if (existing.category === "commitment") this.matters.onCommitment(next, existing);
     });
     return next;
   }
@@ -1812,7 +1881,7 @@ export class Storage {
   openCommitments(now = new Date(), summaryOnly = false): MemoryRecord[] {
     // Rank all open deadlines before applying any presentation limits.
     const fields = summaryOnly
-      ? "id,category,status,substr(title,1,140) AS title,importance,due_text,created_at,updated_at,contact_name,source_ref"
+      ? "id,category,status,substr(title,1,140) AS title,importance,due_text,created_at,updated_at,contact_name,source_ref,direction,delivery"
       : "*";
     const rows = this.db.prepare(`SELECT ${fields} FROM memories WHERE category='commitment' AND status='open'`)
       .all().map(row => this.mapMemoryRow(row));
@@ -1832,6 +1901,7 @@ export class Storage {
       limit?: number;
       orderByImportance?: boolean;
       dueBucket?: DueBucket;
+      direction?: MemoryRecord["direction"];
     } = {},
   ): MemoryRecord[] {
     const clauses: string[] = [];
@@ -1844,6 +1914,10 @@ export class Storage {
     if (opts.category && opts.category !== "all") {
       clauses.push("category = ?");
       params.push(opts.category);
+    }
+    if (opts.direction) {
+      clauses.push("category = 'commitment' AND direction = ?");
+      params.push(opts.direction);
     }
     if (opts.status && opts.status !== "all") {
       clauses.push("status = ?");
@@ -1866,6 +1940,7 @@ export class Storage {
         (!terms.length || opts.dueBucket)) {
       const now = new Date();
       const tasks = this.openCommitments(now).filter(task => {
+        if (opts.direction && task.direction !== opts.direction) return false;
         if (opts.dueBucket && getCommitmentTiming(task, now).bucket !== opts.dueBucket) return false;
         if (!terms.length) return true;
         const text = [task.title, task.content, task.contactName, task.chatName, task.dueText, ...task.tags].join(" ").toLowerCase();
@@ -2090,6 +2165,8 @@ export class Storage {
 
     const scored: Array<{ rec: MemoryRecord; score: number }> = [];
     for (const rec of poolById.values()) {
+      // Routing rules are applied by LocalProjectIndex, never as free-form instructions.
+      if (rec.category === "project_rule") continue;
       if (rec.category === "term") {
         const name = rec.title.toLowerCase();
         let pos = text.indexOf(name);
@@ -3856,6 +3933,7 @@ export class Storage {
   }
 
   exportMemoryBackupData(): {
+    matters: import("../shared/backup.js").MatterBackup[];
     memories: Array<Omit<MemoryRecord, "id">>;
     contactProfiles: Array<Omit<ContactProfileRecord, "id">>;
     replySamples: Array<Omit<ReplySampleRecord, "id">>;
@@ -3871,6 +3949,7 @@ export class Storage {
       .all() as Array<Record<string, unknown>>;
 
     return {
+      matters: this.matters.exportBackup(new Map(memRows.map((row, i) => [Number(row.id), i]))),
       memories: memRows.map((r) => {
         const { id: _id, ...rest } = this.mapMemoryRow(r);
         return rest;
@@ -3889,6 +3968,7 @@ export class Storage {
   importMemoryBackupData(
     input: {
       memories?: Array<Partial<Omit<MemoryRecord, "id">>>;
+      matters?: import("../shared/backup.js").MatterBackup[];
       contactProfiles?: Array<Partial<Omit<ContactProfileRecord, "id">>>;
       replySamples?: Array<Partial<Omit<ReplySampleRecord, "id">>>;
     },
@@ -3896,6 +3976,7 @@ export class Storage {
     persistConfig?: () => void,
   ): {
     importedMemories: number;
+    importedMatters?: number;
     importedContacts: number;
     importedSamples: number;
   } {
@@ -3908,14 +3989,15 @@ export class Storage {
       }
 
       let importedMemories = 0;
-      const existingMemKeys = new Set<string>();
+      const existingMemKeys = new Map<string, number>();
+      const memoryIds = new Map<number, number>();
       if (mode === "merge") {
         const curRows = this.db
-          .prepare("SELECT category, title, contact_name, created_at FROM memories")
+          .prepare("SELECT id, category, title, contact_name, created_at, direction FROM memories")
           .all() as Array<Record<string, unknown>>;
         for (const r of curRows) {
-          existingMemKeys.add(
-            `${r.category ?? ""}|${r.title ?? ""}|${r.contact_name ?? ""}|${r.created_at ?? ""}`,
+          existingMemKeys.set(
+            JSON.stringify([r.category, r.title, r.contact_name, r.created_at, r.direction]), Number(r.id),
           );
         }
       }
@@ -3925,17 +4007,18 @@ export class Storage {
         INSERT INTO memories (
           category, title, content, contact_name, chat_id, chat_name,
           source_type, source_ref, due_text, status, importance, tags,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          created_at, updated_at, direction, counterparty_id, delivery
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `,
       );
-      for (const m of input.memories ?? []) {
+      for (const [index, m] of (input.memories ?? []).entries()) {
         const title = String(m.title ?? "").trim();
         if (!title) continue;
         const category =
           m.category === "commitment" ||
           m.category === "fact" ||
           m.category === "term" ||
+          m.category === "project_rule" ||
           m.category === "preference" ||
           m.category === "contact_note"
             ? m.category
@@ -3944,9 +4027,12 @@ export class Storage {
         const now = new Date().toISOString();
         const createdAt = String(m.createdAt || now);
         const updatedAt = String(m.updatedAt || createdAt);
-        const key = `${category}|${title}|${contactName}|${createdAt}`;
-        if (mode === "merge" && existingMemKeys.has(key)) continue;
-        existingMemKeys.add(key);
+        const key = JSON.stringify([category, title, contactName, createdAt, m.direction ?? "mine"]);
+        const prior = existingMemKeys.get(key);
+        if (mode === "merge" && prior) {
+          memoryIds.set(index, prior);
+          continue;
+        }
 
         const status =
           m.status === "open" || m.status === "done" || m.status === "archived"
@@ -3970,7 +4056,11 @@ export class Storage {
           validateTerm({ title, content: m.content ?? "", contactName, chatId: m.chatId ?? "", chatName: m.chatName ?? "" });
           if (mode === "merge" && status === "open" && this.getActiveTerm(title)) continue;
         }
-        memInsert.run(
+        if (category === "project_rule") {
+          validateProjectRule({ title, content: m.content ?? "", contactName, chatId: m.chatId ?? "", chatName: m.chatName ?? "", sourceType });
+          if (mode === "merge" && status === "open" && this.getActiveKnowledge(category, title)) continue;
+        }
+        const inserted = memInsert.run(
           category,
           title,
           String(m.content ?? "").trim(),
@@ -3985,10 +4075,17 @@ export class Storage {
           JSON.stringify(cleanTags),
           createdAt,
           updatedAt,
+          m.direction === "theirs" ? "theirs" : "mine",
+          m.counterpartyId ?? "",
+          m.direction === "theirs" && m.delivery ? JSON.stringify(m.delivery) : "",
         );
+        const restoredId = Number(inserted.lastInsertRowid);
+        existingMemKeys.set(key, restoredId);
+        memoryIds.set(index, restoredId);
         importedMemories += 1;
       }
 
+      const importedMatters = input.matters ? this.matters.restoreBackup(input.matters, memoryIds, mode === "replace") : 0;
       let importedContacts = 0;
       const contactUpsert = this.db.prepare(
         `
@@ -4103,7 +4200,7 @@ export class Storage {
         this.activity.syncDeadlines(this.openCommitments(new Date(), true));
       }
       persistConfig?.();
-      return { importedMemories, importedContacts, importedSamples };
+      return { importedMemories, importedContacts, importedSamples, ...(input.matters ? { importedMatters } : {}) };
     });
   }
 

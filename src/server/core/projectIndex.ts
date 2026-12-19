@@ -9,6 +9,7 @@ import type {
 } from "../../shared/schemas.js";
 import type { Storage } from "../storage.js";
 import type { EventBus } from "./bus.js";
+import { lookupHint, matchProjectRules } from "./projectRules.js";
 import {
   assertSafeWindowsCmdArgs,
   isSensitiveFileName,
@@ -1175,7 +1176,21 @@ export class LocalProjectIndex {
   constructor(
     private readonly storage: Storage,
     private readonly bus: EventBus,
+    private readonly rulesEnabled: () => boolean = () => true,
   ) {}
+
+  // Each lookup gets its own candidates. A directory preference must never change the
+  // registered root, leak to another question or extend the project's access boundary.
+  candidatesForMessage(message: string, useRules = true): LocalProjectRecord[] {
+    const projects = this.storage.listLocalProjects();
+    const matches = useRules && this.rulesEnabled()
+      ? matchProjectRules(projects, this.storage.activeProjectRules(), message)
+      : undefined;
+    return projects.filter(p => p.enabled).map(p => {
+      const lookupRule = matches?.get(p.id);
+      return lookupRule ? { ...p, lookupRule } : p;
+    });
+  }
 
   addAndIndexProject(input: {
     rootPath: string;
@@ -1439,11 +1454,10 @@ export class LocalProjectIndex {
     excludeFileNames?: string[];
     profileSuggestedProjects?: string[];
     profileTopics?: string[];
+    useRules?: boolean;
+    ruleText?: string;
     limit?: number;
   }): ProjectMatchHit[] {
-    const projects = this.storage.listLocalProjects({ enabledOnly: true });
-    if (projects.length === 0) return [];
-
     const chatL = (input.chatName ?? "").trim().toLowerCase();
     const senderL = (input.senderName ?? "").trim().toLowerCase();
     let msgText = input.messageText ?? "";
@@ -1458,6 +1472,8 @@ export class LocalProjectIndex {
         }
       }
     }
+    const projects = this.candidatesForMessage(input.ruleText ?? msgText, input.useRules);
+    if (!projects.length) return [];
     const combinedL = `${chatL} ${senderL} ${msgText}`.toLowerCase();
     const msgLower = msgText.toLowerCase();
     const { codeTokens, generalTokens } = extractMessageTokens(msgText);
@@ -1616,7 +1632,10 @@ export class LocalProjectIndex {
         }
       }
 
-      fileHits.sort((a, b) => b.fScore - a.fScore || a.relPath.length - b.relPath.length);
+      const directory = project.lookupRule?.directory.toLowerCase();
+      const inDirectory = (rel: string) => Number(!!directory && rel.replace(/\\/g, "/").toLowerCase().startsWith(directory + "/"));
+      fileHits.sort((a, b) => inDirectory(b.relPath) - inDirectory(a.relPath) ||
+        b.fScore - a.fScore || a.relPath.length - b.relPath.length);
       const topFiles = fileHits.slice(0, 3);
       if (topFiles.length > 0) {
         score += Math.min(20, topFiles.reduce((acc, f) => acc + Math.min(10, f.fScore), 0));
@@ -1673,6 +1692,10 @@ export class LocalProjectIndex {
         reasons.unshift(`画像关联工程「${project.name}」`);
       }
 
+      if (project.lookupRule) {
+        score += 25;
+        reasons.unshift(lookupHint(project));
+      }
       if (score >= 8) {
         hits.push({
           project,
@@ -1688,7 +1711,8 @@ export class LocalProjectIndex {
     }
 
     return hits
-      .sort((a, b) => b.score - a.score || b.project.id - a.project.id)
+      .sort((a, b) => Number(!!b.project.lookupRule?.directory) - Number(!!a.project.lookupRule?.directory) ||
+        Number(!!b.project.lookupRule) - Number(!!a.project.lookupRule) || b.score - a.score || b.project.id - a.project.id)
       .slice(0, Math.max(1, input.limit ?? 2));
   }
 
@@ -1755,6 +1779,7 @@ export class LocalProjectIndex {
 
   getProjectDirectoryTree(project: LocalProjectRecord, maxDepth = 2, maxEntries = 55): string {
     const lines: string[] = [];
+    const preferred = project.lookupRule?.directory.split("/") ?? [];
     const walk = (dir: string, depth: number, prefix: string) => {
       if (lines.length >= maxEntries || depth > maxDepth) return;
       let entries: fs.Dirent[];
@@ -1763,7 +1788,8 @@ export class LocalProjectIndex {
       } catch {
         return;
       }
-      entries.sort((a, b) => Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
+      entries.sort((a, b) => Number(b.name === preferred[depth]) - Number(a.name === preferred[depth]) ||
+        Number(b.isDirectory()) - Number(a.isDirectory()) || a.name.localeCompare(b.name));
       for (const ent of entries) {
         if (lines.length >= maxEntries) break;
         if (ent.isSymbolicLink()) continue;
@@ -1819,6 +1845,13 @@ export class LocalProjectIndex {
     subPath = "",
     limit = 40,
   ): Promise<string[]> {
+    if (!subPath.trim() && project.lookupRule?.directory) {
+      const base = { ...project, lookupRule: undefined };
+      const first = await this.findFilesInProject(base, namePattern, project.lookupRule.directory, limit);
+      if (first.length >= limit) return first;
+      const rest = await this.findFilesInProject(base, namePattern, "", limit);
+      return [...new Set([...first, ...rest])].slice(0, limit);
+    }
     const cleanSub = subPath.replace(/^[/\\]+/, "").replace(/\\/g, "/").replace(/\/+$/, "");
     const searchRoot = path.resolve(project.rootPath, cleanSub);
     const check = resolveSafePathInsideRoot(project.rootPath, searchRoot);
@@ -1869,6 +1902,14 @@ export class LocalProjectIndex {
     const cleanQuery = query.trim();
     if (!cleanQuery) return [];
     const limit = Math.max(1, Math.min(opts.limit ?? 25, 60));
+    if (!opts.subPath?.trim() && project.lookupRule?.directory) {
+      const base = { ...project, lookupRule: undefined };
+      const first = await this.searchInProject(base, query, { ...opts, subPath: project.lookupRule.directory });
+      if (first.length >= limit) return first;
+      const rest = await this.searchInProject(base, query, opts);
+      const seen = new Set(first.map(h => h.relPath + ":" + h.line));
+      return first.concat(rest.filter(h => !seen.has(h.relPath + ":" + h.line))).slice(0, limit);
+    }
     const cleanSub = (opts.subPath ?? "").replace(/^[/\\]+/, "").replace(/\\/g, "/").replace(/\/+$/, "");
     const searchRoot = path.resolve(project.rootPath, cleanSub);
     const check = resolveSafePathInsideRoot(project.rootPath, searchRoot);
@@ -2016,6 +2057,20 @@ export class LocalProjectIndex {
       endLine: e,
       content: numbered,
     };
+  }
+
+  /** Tracking only inspects local Git HEAD. Never fall back to a network SVN query. */
+  async recentGitCommits(project: LocalProjectRecord) {
+    if (!project.enabled || !fs.existsSync(path.join(project.rootPath, ".git"))) return [];
+    const result = await runSubprocessCapture("git",
+      ["--no-pager", "log", "-n", "100", "--no-show-signature", "--format=%H%x09%ct%x09%s"],
+      project.rootPath, 8_000);
+    if (result.code !== 0) return [];
+    return result.stdout.split(/\r?\n/).flatMap(line => {
+      const parsed = /^([a-f0-9]{40,64})\t(\d{1,11})\t(.+)$/.exec(line);
+      if (!parsed || Number(parsed[2]) * 1000 > Date.now()) return [];
+      return [{ hash: parsed[1], at: new Date(Number(parsed[2]) * 1000).toISOString(), subject: parsed[3] }];
+    });
   }
 
   /**
@@ -2271,11 +2326,9 @@ export class LocalProjectIndex {
     if (!rawQuery) return [];
     const limit = Math.max(1, Math.min(opts.limit ?? 40, 100));
 
-    const projects = opts.projectId
-      ? [this.storage.getLocalProject(opts.projectId)].filter(
-          (p): p is LocalProjectRecord => Boolean(p),
-        )
-      : this.storage.listLocalProjects({ enabledOnly: true });
+    const projects = this.candidatesForMessage(rawQuery)
+      .filter(p => !opts.projectId || p.id === opts.projectId)
+      .sort((a, b) => Number(!!b.lookupRule) - Number(!!a.lookupRule));
 
     const hits: ProjectCodeSearchHit[] = [];
 

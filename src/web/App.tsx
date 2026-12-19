@@ -18,6 +18,9 @@ const AiCommandPage = lazy(() =>
 const MemoryPage = lazy(() =>
   import("./pages/MemoryPage").then((m) => ({ default: m.MemoryPage })),
 );
+const MattersPage = lazy(() =>
+  import("./pages/MattersPage").then((m) => ({ default: m.MattersPage })),
+);
 const PluginsPage = lazy(() =>
   import("./pages/PluginsPage").then((m) => ({ default: m.PluginsPage })),
 );
@@ -34,6 +37,7 @@ const VALID_TABS: ReadonlySet<NavTab> = new Set([
   "copilot",
   "ai-commands",
   "memory",
+  "matters",
   "plugins",
   "rules",
   "settings",
@@ -351,12 +355,16 @@ export function App() {
             )}
             {tab === "memory" && (
               <MemoryPage
+                onNavigate={navigate}
                 config={config}
                 onConfigSaved={onConfigSaved}
                 refreshSignal={memorySignal}
                 onReloadApp={reloadApp}
                 onToast={pushToast}
               />
+            )}
+            {tab === "matters" && (
+              <MattersPage config={config} refreshSignal={memorySignal} onNavigate={navigate} onToast={pushToast} />
             )}
             {tab === "plugins" && (
               <PluginsPage

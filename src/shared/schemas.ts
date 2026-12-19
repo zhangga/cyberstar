@@ -28,6 +28,7 @@ export const MemoryCategorySchema = z.enum([
   "commitment",
   "fact",
   "term",
+  "project_rule",
   "preference",
   "contact_note",
 ]);
@@ -641,6 +642,10 @@ export interface DaemonServiceStatus {
 
 export interface MemoryRecord {
   id: number;
+  /** Existing requests and promises belong to the user unless explicitly marked otherwise. */
+  direction?: "mine" | "theirs";
+  counterpartyId?: string;
+  delivery?: { messageId: string; text: string; at: string };
   category: MemoryCategory;
   title: string;
   content: string;
@@ -661,6 +666,7 @@ export interface KnowledgeReply {
   status: "created" | "updated" | "found" | "unchanged" | "forgotten" | "preview" | "error";
   message: string;
   item?: MemoryRecord;
+  items?: MemoryRecord[];
 }
 
 export interface ReplySampleRecord {
@@ -809,6 +815,8 @@ export interface LocalProjectRecord {
   id: number;
   name: string;
   rootPath: string;
+  /** Only attached to a matched candidate for the current question. Never persisted on the project. */
+  lookupRule?: { keyword: string; directory: string };
   description: string;
   techStack: string[];
   gitBranch: string;
@@ -912,6 +920,7 @@ export interface NetworkProbeResult {
 }
 
 export interface MorningBriefingPayload {
+  matters?: import("./workbench.js").Workbench["matters"];
   helpedIds?: number[];
   priorities?: import("./workbench.js").DailyPriorities;
   dateLabel: string;
@@ -1033,6 +1042,7 @@ export interface CyberStarBackupPayload {
     ai: Omit<AIConfig, "apiKey"> & { apiKey: "" };
   };
   memories: Array<Omit<MemoryRecord, "id">>;
+  matters?: import("./backup.js").MatterBackup[];
   contactProfiles: Array<Omit<ContactProfileRecord, "id">>;
   replySamples: Array<Omit<ReplySampleRecord, "id">>;
 }
@@ -1041,6 +1051,7 @@ export interface BackupRestoreResult {
   ok: boolean;
   mode: "merge" | "replace";
   importedMemories: number;
+  importedMatters?: number;
   importedContacts: number;
   importedSamples: number;
   configUpdated: boolean;
@@ -1056,7 +1067,7 @@ export interface ResolvedLinkSummary {
   keyPoints: string[];
   actionItems: string[];
   toolUsed: string;
-  engine: "codex_cli" | "agy_cli" | "cache";
+  engine: "codex_cli" | "agy_cli" | "web" | "cache";
   cached: boolean;
   ok: boolean;
   error?: string;

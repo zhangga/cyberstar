@@ -739,7 +739,7 @@ export function AiCommandPage({
             <summary className="cursor-pointer font-medium">如何从飞书发起任务</summary>
             <p className="mt-2 leading-relaxed">
               在机器人私聊或此处的自动识别模式下，不指定工程或草稿，即可输入「记住：星桥 是团队发布平台」或「查询：星桥」。
-              术语指令在本机处理，不创建任务，也不会向通知群发卡片。
+              用「记住：」添加术语、事实、偏好或工程定位规则。记忆指令在本机处理，不创建任务或通知群聊。
             </p>
             <p className="mt-2 leading-relaxed">
               在会话里发送 <code>{activePrefix} 帮我查下最近提交</code>

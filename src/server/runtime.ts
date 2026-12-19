@@ -43,6 +43,8 @@ export class CyberStarRuntime {
   private maintenanceTimer: ReturnType<typeof setInterval> | null = null;
   private briefingTimer: ReturnType<typeof setInterval> | null = null;
   private briefingRun?: Promise<void>;
+  private gitTimer?: ReturnType<typeof setInterval>;
+  private gitRun?: Promise<void>;
 
   constructor(opts: { dataDir?: string; loadEnv?: boolean; secretCipher?: SecretCipher } = {}) {
     const shouldLoadEnv = opts.loadEnv ?? !process.env.VITEST;
@@ -66,7 +68,20 @@ export class CyberStarRuntime {
     );
     this.ai = new AITriageClient(() => this.configManager.config.ai);
     this.bus = new EventBus(this.configManager, this.storage, this.feishu, this.ai);
-    this.projects = new LocalProjectIndex(this.storage, this.bus);
+    this.bus.subscribe(({ type, data }) => {
+      const config = this.configManager.config;
+      if (!config.memory.enabled || !data || typeof data !== "object") return;
+      const { command, proposal, action } = data as {
+        command?: import("../shared/schemas.js").AiCommandRecord;
+        proposal?: import("../shared/schemas.js").MeegoProposalRecord;
+        action?: string;
+      };
+      if ((type === "ai_command" && command && config.ui.mode === "developer" && this.storage.matters.observeCommand(command)) ||
+          (type === "meego" && config.extensions.bytedance && action === "analyzed" && proposal && this.storage.matters.observeProposal(proposal))) {
+        this.bus.emit({ type: "memory", data: { event: "matter_progress" } });
+      }
+    });
+    this.projects = new LocalProjectIndex(this.storage, this.bus, () => this.configManager.config.memory.enabled);
     this.investigator = new ProjectInvestigator(this.configManager, this.storage, this.projects);
     this.linkResolver = new LinkResolverService(
       () => this.configManager.config.ai,
@@ -194,6 +209,22 @@ export class CyberStarRuntime {
     return { logRotated, deletedDrafts, deletedEvents, deletedAiCommands };
   }
 
+  async checkMatterProjects(shouldStop = () => false): Promise<void> {
+    const enabled = () => !shouldStop() && this.configManager.config.memory.enabled &&
+      this.configManager.config.ui.mode === "developer";
+    if (!enabled()) return;
+    for (const id of this.storage.matters.watchedProjects()) {
+      if (!enabled()) return;
+      const project = this.storage.getLocalProject(id);
+      if (!project?.enabled) continue;
+      const commits = await this.projects.recentGitCommits(project);
+      if (!enabled() || !this.storage.getLocalProject(id)?.enabled) continue;
+      if (this.storage.matters.observeGit(project, commits)) {
+        this.bus.emit({ type: "memory", data: { event: "matter_progress" } });
+      }
+    }
+  }
+
   async start(): Promise<void> {
     try {
       this.runMaintenance();
@@ -211,6 +242,16 @@ export class CyberStarRuntime {
       this.maintenanceTimer.unref?.();
     }
     await this.plugins.startAll();
+    if (!this.gitTimer) {
+      const scan = () => {
+        this.gitRun ??= this.checkMatterProjects(() => !this.gitTimer)
+          .catch(() => console.warn("[CyberStar] 未能检查托管事项的本地提交，将在下次重试"))
+          .finally(() => { this.gitRun = undefined; });
+      };
+      this.gitTimer = setInterval(scan, 5 * 60_000);
+      this.gitTimer.unref?.();
+      scan();
+    }
     // Local commitments are useful even without a successful unread-message scan.
     if (!this.briefingTimer) {
       const tick = () => {
@@ -234,6 +275,9 @@ export class CyberStarRuntime {
   }
 
   async stop(): Promise<void> {
+    if (this.gitTimer) clearInterval(this.gitTimer);
+    this.gitTimer = undefined;
+    await this.gitRun;
     if (this.briefingTimer) clearInterval(this.briefingTimer);
     this.briefingTimer = null;
     await this.briefingRun;

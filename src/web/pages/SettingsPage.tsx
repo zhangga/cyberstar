@@ -341,7 +341,7 @@ export function SettingsPage({
       a.remove();
       URL.revokeObjectURL(url);
       onToast(
-        `已导出备份（${data.memories.length} 条记忆 / ${data.contactProfiles.length} 个联系人画像 / ${data.replySamples.length} 条回复样本，不含密钥）`,
+        `已导出备份（${data.memories.length} 条记忆 / ${data.matters?.length ?? 0} 项托管 / ${data.contactProfiles.length} 个联系人画像 / ${data.replySamples.length} 条回复样本，不含密钥）`,
         "ok",
       );
     } catch (err) {
@@ -382,7 +382,7 @@ export function SettingsPage({
       setPendingBackup(null);
       await refreshAfterWrite("备份已导入");
       onToast(
-        `恢复完成（${res.mode === "replace" ? "覆盖" : "合并"}）：导入 ${res.importedMemories} 条记忆、${res.importedContacts} 个联系人、${res.importedSamples} 条样本` + connectionNotice(res.preservedConnections),
+        `恢复完成（${res.mode === "replace" ? "覆盖" : "合并"}），已导入 ${res.importedMemories} 条记忆、${res.importedMatters ?? 0} 项托管、${res.importedContacts} 个联系人、${res.importedSamples} 条样本` + connectionNotice(res.preservedConnections),
         "ok",
       );
     } catch (err) {
@@ -868,7 +868,7 @@ export function SettingsPage({
           </section>
           <section className={panel}>
             <h2 className="text-base font-semibold">数字记忆与配置迁移</h2>
-            <p className={`${hint} mt-1`}>备份包含记忆、联系人画像、回复样本和配置，请妥善保管。飞书密钥、AI API Key 和授权令牌不会导出或被恢复覆盖。恢复时保留本机的企业扩展和工单巡检开关。</p>
+            <p className={`${hint} mt-1`}>备份包含记忆、托管事项和进展原文、联系人画像、回复样本和配置，请妥善保管。飞书密钥、AI API Key 和授权令牌不会导出或被恢复覆盖。恢复时保留本机的企业扩展和工单巡检开关。导入的未完成事项会暂停，需重新选择本地工程。</p>
             {changed && <p className="mt-2 text-sm text-amber-700 dark:text-amber-300">备份只包含已保存的配置。导入前请先保存或撤销其他分区的修改。</p>}
             <div className="mt-4 flex flex-wrap items-center gap-2">
               <button type="button" disabled={locked} className={primary} id="export-backup" onClick={() => void handleExportBackup()}>
@@ -896,7 +896,8 @@ export function SettingsPage({
           pendingBackup
             ? `备份时间：${pendingBackup.exportedAt || "未知"}\n包含：${pendingBackup.memories?.length ?? 0} 条记忆、${pendingBackup.contactProfiles?.length ?? 0} 个联系人画像、${pendingBackup.replySamples?.length ?? 0} 条风格样本。\n${
                 restoreMode === "replace"
-                  ? "覆盖模式将先清空本机现有记忆、联系人与样本，再导入备份（本机已保存的密钥不受影响）。"
+                  ? "覆盖模式将先清空本机现有记忆、联系人与样本，再导入备份（本机已保存的密钥不受影响）。" +
+                    (pendingBackup.matters ? "本机托管事项将替换为备份中的 " + pendingBackup.matters.length + " 项。" : "旧版备份不覆盖托管事项，原承诺关联会失效。")
                   : "合并模式将合并记忆与样本。同名同会话的联系人画像可能更新。"
               }${pendingBackup.config ? "\n将同时恢复备份中的规则和非密钥配置。" + connectionNotice(preservedConnections(config, pendingBackup.config)) : ""}`
             : ""
