@@ -63,8 +63,16 @@ for (const dir of ["src", "public", "promo/src"]) {
 const fixtureHosts = new Set([
   "localhost", "127.0.0.1", "169.254.169.254", "1.1.1.1", "93.184.216.34",
   "en.wikipedia.org", "notion.so",
+  "x.com", "twitter.com", "mobile.twitter.com", "publish.x.com",
   "feishu.cn", "www.feishu.cn", "project.feishu.cn", "accounts.feishu.cn", "accounts.larkoffice.com",
   "applink.feishu.cn", "applink.larksuite.com", "acme.feishu.cn", "acme.larkoffice.com",
+]);
+// Only the link rejection tests need these enterprise, local, redirect and DNS
+// targets. Match the exact literals without allowing private ranges or suffixes.
+const blockedLinkFixtures = new Set([
+  "https://meego.feishu.cn", "https://code.byted.org",
+  "http://localhost.", "https://10.0.0.1", "http://[::ffff:127.0.0.1]", "http://internal", "https://site.local",
+  "http://192.168.1.1", "10.1.2.3",
 ]);
 const fixtureDomain = /(?:^|\.)(?:example\.(?:com|net|org)|example|invalid|test)$/;
 const documentationIp = /^(?:192\.0\.2|198\.51\.100|203\.0\.113)\.\d{1,3}$/;
@@ -78,6 +86,7 @@ for (const entry of readdirSync("tests", { recursive: true })) {
   for (const [i, line] of lines.entries()) {
     if (realIdShape.test(line)) report(`${file}:${i + 1}`, "Use an obviously synthetic fixture ID");
     for (const [literal] of line.matchAll(hostLiteral)) {
+      if (entry === "linkAndCardParsing.test.ts" && blockedLinkFixtures.has(literal)) continue;
       const host = URL.parse(literal.includes("://") ? literal : `https://${literal}`)?.hostname;
       if (!fixtureHosts.has(host) && !fixtureDomain.test(host) && !documentationIp.test(host)) {
         report(`${file}:${i + 1}`, "Use an example domain or a reviewed public test host");
